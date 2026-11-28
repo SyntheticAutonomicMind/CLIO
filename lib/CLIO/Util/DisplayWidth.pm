@@ -11,6 +11,7 @@ use Exporter 'import';
 
 our @EXPORT_OK = qw(
     display_width
+    pad_to
     is_wide
     is_zero_width
     is_regional_indicator
@@ -22,9 +23,10 @@ CLIO::Util::DisplayWidth - Terminal column width of a Unicode string
 
 =head1 SYNOPSIS
 
-    use CLIO::Util::DisplayWidth qw(display_width);
+    use CLIO::Util::DisplayWidth qw(display_width pad_to);
 
     my $cols = display_width("check \x{2705}");   # 8, not 7
+    my $cell = pad_to("\x{65e5}\x{672c}\x{8a9e}", 10);  # 10 columns from 3 characters
 
 =head1 DESCRIPTION
 
@@ -187,6 +189,37 @@ sub display_width {
     }
 
     return $width;
+}
+
+=head2 pad_to
+
+Arguments: $str (string), $cols (number), $style (optional: 'left' default, or 'right')
+Returns: $str padded with spaces so it occupies exactly $cols terminal columns
+
+C<sprintf("%-18s", ...) pads by character count, which is the wrong measure
+for any name that can contain a Wide codepoint or an emoji. A provider
+display name, a model id, a filename: all three can. Padding by display
+width keeps the column edge where the layout expects it.
+
+If the string is already wider than C<$cols> it is returned unchanged -
+truncation is a separate decision and this function does not make it
+silently. Callers that need a hard ceiling truncate first.
+
+Control sequences are not stripped or accounted for, same as
+L</display_width>: pad the plain text, then colorize the result.
+
+=cut
+
+sub pad_to {
+    my ($str, $cols, $style) = @_;
+    $str  = '' unless defined $str;
+    $cols = 0  unless defined $cols && $cols =~ /\A[0-9]+\z/;
+    $style ||= 'left';
+
+    my $fill = $cols - display_width($str);
+    return $str if $fill <= 0;
+
+    return $style eq 'right' ? (' ' x $fill) . $str : $str . (' ' x $fill);
 }
 
 1;

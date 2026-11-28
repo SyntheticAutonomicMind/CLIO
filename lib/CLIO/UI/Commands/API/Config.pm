@@ -12,6 +12,7 @@ use Carp qw(croak);
 use CLIO::Core::Logger qw(log_debug log_warning);
 use CLIO::Util::JSON qw(decode_json);
 use CLIO::Providers qw(provider_exists);
+use CLIO::Util::DisplayWidth qw(pad_to display_width);
 
 =head1 NAME
 
@@ -2705,8 +2706,40 @@ sub display_providers {
 
     my @providers = CLIO::Providers::list_providers();
     my $current = $self->{config}->get('provider') || '';
+    my @custom = $self->{config}->list_custom_providers();
 
-    $self->writeline("  " . $self->colorize('[gateway] routes to models made by other labs - see /api provider <name>', 'DIM'), markdown => 0);
+    # Column widths are computed from the rows about to print rather than
+    # fixed, so a longer provider name added later widens the column instead
+    # of overrunning the auth column. Both the id and the display name get a
+    # column: the id is what the user types into /api set provider, the name
+    # is what the service calls itself. They diverge whenever a provider is
+    # rebranded (uberllm renders as "MartLLM") and a list showing only the
+    # id is then unrecognisable to someone looking for the brand.
+    #
+    # Widths are measured in terminal columns, matching how pad_to fills
+    # them. Registry ids are ASCII, but a custom alias name is user-supplied
+    # and can carry a Wide codepoint.
+    my ($id_w, $name_w) = (0, 0);
+    for my $name (@providers) {
+        my $provider = CLIO::Providers::get_provider($name);
+        next unless $provider;
+        $id_w = display_width($name) if display_width($name) > $id_w;
+        my $display = $provider->{name} || '';
+        my $dw = display_width($display);
+        $name_w = $dw if $display ne $name && $dw > $name_w;
+    }
+    for my $cp (@custom) {
+        my $n = $cp->{name} // '';
+        $id_w = display_width($n) if display_width($n) > $id_w;
+    }
+    # Floor of 8 keeps a one- or two-provider list from collapsing.
+    $id_w   = 8  if $id_w   < 8;
+    $name_w = 8  if $name_w < 8;
+
+    # The hint names the left column explicitly. The right column is the
+    # provider's display name, which is NOT accepted by these commands, so a
+    # bare "<name>" here would invite people to type the brand they can see.
+    $self->writeline("  " . $self->colorize('[gateway] routes to models made by other labs - see /api provider <id> (left column)', 'DIM'), markdown => 0);
     $self->writeline("", markdown => 0);
 
     for my $name (@providers) {
@@ -2731,14 +2764,21 @@ sub display_providers {
 
         my $auth_req = $self->_format_auth_requirement($provider);
 
-        # Pad name first (plain text), then colorize, to avoid ANSI codes breaking alignment
-        my $padded_name = sprintf("%-18s", $name);
+        # Pad plain text first (by display width, not character count), then
+        # colorize, to avoid ANSI codes breaking alignment. A name identical
+        # to the id is left out rather than printed twice; the column is
+        # still consumed so the auth column stays aligned either way.
+        my $padded_name = pad_to($name, $id_w);
+        my $display_col = ($display eq $name) ? '' : pad_to($display, $name_w);
         my $gw_tag = $self->_gateway_tag($name);
-        $self->writeline("  " . $auth_status . $self->colorize($padded_name, 'USER') . " " . $self->colorize($auth_req, 'DIM') . $gw_tag . $marker, markdown => 0);
+
+        my $line = "  " . $auth_status . $self->colorize($padded_name, 'USER') . ' ';
+        $line .= $display_col eq '' ? ' ' x $name_w : $self->colorize($display_col, 'DIM');
+        $line .= ' ' . $self->colorize($auth_req, 'DIM') . $gw_tag . $marker;
+        $self->writeline($line, markdown => 0);
     }
 
     # Show custom provider aliases (if any)
-    my @custom = $self->{config}->list_custom_providers();
     if (@custom) {
         $self->writeline("", markdown => 0);
         $self->display_command_header("CUSTOM PROVIDERS (" . scalar(@custom) . ")");
@@ -2754,8 +2794,8 @@ sub display_providers {
                 : $self->colorize("  ", 'DIM');
 
             my $base = $self->colorize($cp->{base_provider}, 'DATA');
-            my $padded_name = sprintf("%-18s", $name);
-            $self->writeline("  " . $auth_status . $self->colorize($padded_name, 'USER') . " " . $self->colorize("alias for $base", 'DIM') . $marker, markdown => 0);
+            my $padded_name = pad_to($name, $id_w);
+            $self->writeline("  " . $auth_status . $self->colorize($padded_name, 'USER') . ' ' . (' ' x $name_w) . ' ' . $self->colorize("alias for $base", 'DIM') . $marker, markdown => 0);
         }
         $self->writeline("", markdown => 0);
         $self->display_system_message("Add: /api provider add <name> <base-provider> [api-key]");
