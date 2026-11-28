@@ -58,6 +58,7 @@ sub build_payload_for {
 # Test 1: Adaptive mode puts effort in output_config, NOT in thinking
 {
     my $body = build_payload_for(
+        model    => 'claude-sonnet-5-5',
         thinking => { enabled => 1, mode => 'adaptive', effort => 'xhigh' },
     );
     is($body->{thinking}{type}, 'adaptive',
@@ -131,14 +132,19 @@ sub build_payload_for {
         'thinking disabled: output_config absent');
 }
 
-# Test 7: Adaptive mode forces temperature=1 and drops top_k (existing invariant)
+# Test 7: Sampling parameters are never injected under API version 2026-10-21
+#
+# The pre-2026-10-21 rule was "thinking requires temperature=1". That value
+# is now a 400 on the first-party API, so the invariant is the opposite:
+# neither temperature nor top_k is sent on the current version, even with
+# thinking enabled.
 {
     my $body = build_payload_for(
         thinking   => { enabled => 1, mode => 'adaptive', effort => 'high' },
         max_tokens => 16000,
     );
-    is($body->{temperature}, 1,
-        'adaptive: temperature forced to 1');
+    is($body->{temperature}, undef,
+        'adaptive: temperature omitted (rejected by 2026-10-21)');
     is($body->{top_k}, undef,
         'adaptive: top_k dropped (incompatible with thinking)');
 }

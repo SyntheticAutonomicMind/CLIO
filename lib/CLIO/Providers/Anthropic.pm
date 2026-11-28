@@ -9,6 +9,7 @@ use utf8;
 use parent 'CLIO::Providers::Base';
 use CLIO::Util::JSON qw(encode_json decode_json);
 use CLIO::Core::Logger qw(log_debug log_warning);
+use CLIO::Core::AnthropicAuth;
 # JSON::PP is loaded for the boolean constant (JSON::PP::true) which
 # CLIO::Util::JSON::encode_json serializes as JSON `true` (a plain Perl
 # 1 is serialized as `1`, not `true`). Use the empty import list to avoid
@@ -31,6 +32,7 @@ Supports:
 - Tool calling (tool_use/tool_result content blocks)
 - Extended thinking (thinking content blocks)
 - Vision (image input)
+- API key, OAuth bearer token, and Workload Identity Federation auth
 - Custom headers via ANTHROPIC_CUSTOM_HEADERS config
 - Proxy endpoints via ANTHROPIC_BASE_URL config
 
@@ -40,7 +42,7 @@ Supports:
     
     my $provider = CLIO::Providers::Anthropic->new(
         api_key => 'sk-ant-...',
-        model => 'claude-sonnet-4-20250514',
+        model => 'claude-sonnet-5-5',
     );
     
     my $request = $provider->build_request($messages, $tools, $options);
@@ -54,16 +56,14 @@ Anthropic's Messages API differs from OpenAI in several ways:
 3. Tool calls are 'tool_use' content blocks in the response
 4. Tool results are 'tool_result' content blocks in user messages
 5. Streaming uses different event types (content_block_start/delta/stop)
-6. Auth uses 'x-api-key' header instead of 'Authorization: Bearer'
+6. Auth uses 'x-api-key' (legacy) or 'Authorization: Bearer' - see
+   CLIO::Core::AnthropicAuth for the credential precedence
 7. Requires 'anthropic-version' header
 
 =cut
 
-# Anthropic API version
-use constant ANTHROPIC_VERSION => '2023-06-01';
-
 # Default values
-use constant DEFAULT_MODEL => 'claude-sonnet-4-20250514';
+use constant DEFAULT_MODEL => 'claude-sonnet-5-5';
 use constant DEFAULT_MAX_TOKENS => 16384;
 use constant DEFAULT_API_BASE => 'https://api.anthropic.com/v1/messages';
 
@@ -71,30 +71,50 @@ sub new {
     my ($class, %opts) = @_;
     
     my $self = $class->SUPER::new(%opts);
+
+    # Provider name matters for custom aliases (e.g. an Azure AI Foundry
+    # proxy registered as 'anthropic_azure'): the credential lookup uses the
+    # per-provider key, not the anthropic default.
+    $self->{provider_name} = $opts{provider_name} // 'anthropic';
     
-    # Allow environment variable overrides for proxy/custom setups
-    # ANTHROPIC_BASE_URL overrides the configured api_base
-    # ANTHROPIC_API_KEY overrides the configured api_key
-    # ANTHROPIC_CUSTOM_HEADERS is a JSON string of additional headers
-    if ($ENV{ANTHROPIC_BASE_URL}) {
+    # Allow environment variable overrides for proxy/custom setups.
+    # ANTHROPIC_BASE_URL overrides the configured api_base of the built-in
+    # provider only: a custom alias (say an Azure AI Foundry deployment)
+    # has its own endpoint, and a globally exported base URL must not
+    # redirect its traffic. Credential resolution follows the same rule.
+    # ANTHROPIC_CUSTOM_HEADERS is a JSON string of additional headers.
+    if ($ENV{ANTHROPIC_BASE_URL} && $self->{provider_name} eq 'anthropic') {
         $self->{api_base} = $ENV{ANTHROPIC_BASE_URL};
     } else {
         $self->{api_base} //= DEFAULT_API_BASE;
     }
     
-    # Normalize api_base: if it doesn't contain a versioned path (i.e. it's
-    # just a root URL like https://proxy.example.com or
-    # https://proxy.example.com:8443), append the standard Anthropic
-    # messages path.
-    if ($self->{api_base} && $self->{api_base} !~ m{/v\d+/}) {
+    # Normalize api_base so a host, a host with a trailing slash, and a
+    # bare version prefix all resolve to the messages endpoint. Proxies
+    # are commonly pasted either way (Azure AI Foundry's full path, a
+    # gateway root, or .../v1), and a trailing slash or missing path
+    # produces a 404 that looks like a provider failure.
+    if (defined $self->{api_base} && length $self->{api_base}) {
         $self->{api_base} =~ s{/+$}{};
-        $self->{api_base} .= '/v1/messages';
-        log_debug('Anthropic', "Normalized api_base to: $self->{api_base}");
+        if ($self->{api_base} =~ m{/v\d+$}) {
+            $self->{api_base} .= '/messages';
+            log_debug('Anthropic', "Normalized api_base to: $self->{api_base}");
+        }
+        elsif ($self->{api_base} !~ m{/v\d+/}) {
+            $self->{api_base} .= '/v1/messages';
+            log_debug('Anthropic', "Normalized api_base to: $self->{api_base}");
+        }
     }
-    
-    if ($ENV{ANTHROPIC_API_KEY}) {
-        $self->{api_key} = $ENV{ANTHROPIC_API_KEY};
-    }
+
+    # Credential + protocol-version resolution. Auth precedence lives in
+    # CLIO::Core::AnthropicAuth: ANTHROPIC_AUTH_TOKEN, ANTHROPIC_API_KEY,
+    # the provider key, then Workload Identity Federation.
+    $self->{auth} = CLIO::Core::AnthropicAuth->new(
+        config        => $opts{config},
+        api_base      => $self->{api_base},
+        api_key       => $opts{api_key} // $self->{api_key},
+        provider_name => $self->{provider_name},
+    );
     
     $self->{model} //= DEFAULT_MODEL;
     $self->{max_tokens} = $opts{max_tokens} // DEFAULT_MAX_TOKENS;
@@ -104,7 +124,11 @@ sub new {
     if ($opts{custom_headers} && ref($opts{custom_headers}) eq 'HASH') {
         %all_custom_headers = %{$opts{custom_headers}};
     }
-    if ($ENV{ANTHROPIC_CUSTOM_HEADERS}) {
+    # ANTHROPIC_CUSTOM_HEADERS is a first-party escape hatch. It can carry
+    # a credential, so it is not applied to a custom alias: that request
+    # goes to a different operator's endpoint, whose own headers are
+    # configured on the provider entry.
+    if ($ENV{ANTHROPIC_CUSTOM_HEADERS} && $self->{provider_name} eq 'anthropic') {
         eval {
             my $env_headers = decode_json($ENV{ANTHROPIC_CUSTOM_HEADERS});
             if (ref($env_headers) eq 'HASH') {
@@ -159,6 +183,22 @@ sub build_request {
     
     # Resolve the effective model for this request (may differ from instance default)
     my $effective_model = $options->{model} // $self->{model};
+
+    # APIManager passes the fully qualified model ID
+    # ("anthropic/claude-sonnet-5-5", "proxy_test/claude-sonnet-5-5"). The
+    # first path segment is CLIO's routing prefix, not part of the model
+    # ID Anthropic accepts, so drop the active provider's own prefix.
+    # Only that exact prefix is removed: a proxy that genuinely names a
+    # model "anthropic/..." keeps it, because its CLIO provider name is
+    # something else and only that name is stripped.
+    if (defined $effective_model && length $effective_model) {
+        my $own_prefix = $self->{provider_name} // 'anthropic';
+        (my $bare = $effective_model) =~ s{^\Q$own_prefix\E/}{};
+        if ($bare ne $effective_model) {
+            log_debug('Anthropic', "Stripped provider prefix from model: $effective_model -> $bare");
+            $effective_model = $bare;
+        }
+    }
     
     my ($system_prompt, $conversation) = $self->_separate_system_prompt($messages);
     
@@ -207,13 +247,28 @@ sub build_request {
         $payload->{tool_choice} = { type => 'auto' };
     }
     
-    # Optional parameters
-    if (defined $options->{temperature}) {
-        $payload->{temperature} = $options->{temperature};
+    # Optional sampling parameters.
+    #
+    # Two independent gates apply:
+    #   1. API version 2026-10-21 rejects temperature/top_p/top_k outright,
+    #      even at their default values (migration guide, "Sampling
+    #      parameters are removed").
+    #   2. Claude 4.7 and later accept only defaults regardless of version.
+    # Sending either produces a 400. Both are dropped here rather than at
+    # the caller so every code path through this provider is covered.
+    my $sampling_allowed = $self->_sampling_params_allowed($effective_model);
+    if (!$sampling_allowed && (defined $options->{temperature} || defined $options->{top_p})) {
+        log_debug('Anthropic', "Dropping temperature/top_p for $effective_model "
+            . "(version=" . $self->_api_version . ", sampling=" . ($sampling_allowed ? 'allowed' : 'model-or-version-defaults-only') . ")");
     }
-    
-    if (defined $options->{top_p}) {
-        $payload->{top_p} = $options->{top_p};
+    elsif ($sampling_allowed) {
+        if (defined $options->{temperature}) {
+            $payload->{temperature} = $options->{temperature};
+        }
+
+        if (defined $options->{top_p}) {
+            $payload->{top_p} = $options->{top_p};
+        }
     }
     
     # Extended thinking support.
@@ -283,15 +338,24 @@ sub build_request {
                 # 'medium' is the default and may be omitted. Other values
                 # are forwarded verbatim so future effort levels reach
                 # the API without a CLIO update.
-                $payload->{output_config}{effort} = $thinking->{effort};
+                # Clamp to the model's documented ceiling: xhigh is rejected
+                # by 4.6 (max is its top level) and no effort parameter
+                # exists before 4.6.
+                my $effort = $self->_clamp_effort($model, $thinking->{effort});
+                $payload->{output_config}{effort} = $effort if defined $effort;
             }
         }
     }
 
-    # When thinking is enabled, Anthropic requires temperature=1 and forbids
-    # top_k. top_p is allowed but only in the range [0.95, 1]. Remove
-    # incompatible sampling parameters to avoid 400 errors.
-    if ($payload->{thinking}) {
+    # When thinking is enabled on API versions that still accept sampling
+    # parameters, Anthropic requires temperature=1 and forbids top_k. top_p
+    # is allowed but only in the range [0.95, 1]. Remove incompatible
+    # sampling parameters to avoid 400 errors.
+    #
+    # Under 2026-10-21 the parameters are rejected no matter what value they
+    # carry, so injecting temperature=1 would itself be the 400. The gate
+    # below covers both.
+    if ($payload->{thinking} && $self->_sampling_params_allowed($effective_model)) {
         $payload->{temperature} = 1;
         delete $payload->{top_k};
         if (exists $payload->{top_p} && $payload->{top_p} < 0.95) {
@@ -300,13 +364,26 @@ sub build_request {
     }
 
     $self->debug("Built Anthropic request with " . scalar(@$anthropic_messages) . " messages");
-    
-    return {
-        url => $self->{api_base},
-        method => 'POST',
-        headers => $self->get_headers($effective_model),
-        body => encode_json($payload),
+
+    # Build headers before reading _credential_error: get_headers() is what
+    # sets it. Hash-element evaluation order is unspecified, so doing both
+    # inside one literal can read the flag from the previous request.
+    my $headers = $self->get_headers($effective_model);
+
+    my $request = {
+        url     => $self->{api_base},
+        method  => 'POST',
+        headers => $headers,
+        body    => encode_json($payload),
     };
+
+    # Set when credential resolution failed (for example a WIF token
+    # exchange error). Callers should surface this instead of sending an
+    # unauthenticated request and reporting an opaque 401.
+    $request->{credential_error} = $self->{_credential_error}
+        if $self->{_credential_error};
+
+    return $request;
 }
 
 =head2 get_headers($model)
@@ -327,12 +404,46 @@ sub get_headers {
     
     $model //= $self->{model};
 
+    # Reset the credential error from any previous attempt; it is only
+    # meaningful for the request being built now.
+    $self->{_credential_error} = undef;
+
     my %headers = (
         'Content-Type' => 'application/json',
-        'x-api-key' => $self->{api_key},
-        'anthropic-version' => ANTHROPIC_VERSION,
+        'anthropic-version' => $self->_api_version,
         'Accept' => 'text/event-stream',
     );
+
+    # Credential header: x-api-key for static keys (compatible with
+    # Anthropic proxies and Azure AI Foundry), Authorization: Bearer for
+    # OAuth/WIF tokens. Exactly one of the two is ever sent.
+    my $auth = $self->{auth};
+    if ($auth) {
+        # WIF token exchange dies with the HTTP status and body on failure.
+        # Catch it here so a credential problem surfaces as a clear message
+        # instead of an exception thrown from inside header construction.
+        my $cred = eval { $auth->resolve($self->{provider_name}) };
+        if ($@) {
+            my $err = $@;
+            $err =~ s/\s+$//;
+            log_warning('Anthropic', "Credential resolution failed: $err");
+            $self->{_credential_error} = $err;
+        }
+        if ($cred) {
+            $headers{ $cred->{header} } = $cred->{value};
+        }
+        else {
+            # No credential configured. Leave the header out rather than
+            # sending `x-api-key => undef`, which serializes as an empty
+            # string and turns into an opaque 401.
+            log_debug('Anthropic', 'No Anthropic credential resolved (no env token, key, provider key, or WIF configuration)');
+        }
+    }
+    elsif (defined $self->{api_key} && length $self->{api_key}) {
+        # Fallback for callers that construct the provider without the
+        # auth helper (tests, direct use of the module).
+        $headers{'x-api-key'} = $self->{api_key};
+    }
 
     # Merge custom headers (for proxy endpoints, etc.)
     if ($self->{custom_headers} && keys %{$self->{custom_headers}}) {
@@ -340,6 +451,13 @@ sub get_headers {
             $headers{$key} = $self->{custom_headers}{$key};
         }
     }
+
+    # A proxy's custom headers can carry the credential itself. When they
+    # do, send only that form - both auth headers on one request is a 400
+    # on the first-party API and undefined behavior on proxies.
+    my %custom = map { lc($_) => 1 } keys %{$self->{custom_headers} || {}};
+    delete $headers{'x-api-key'}    if $custom{authorization};
+    delete $headers{'Authorization'} if $custom{'x-api-key'};
 
     # Interleaved thinking beta header. Required for Sonnet 4.5 / Opus 4.5 / Opus 4.1
     # (and earlier) to use thinking blocks before tool calls and to round-trip the
@@ -612,10 +730,23 @@ sub parse_stream_event {
         if ($delta && $delta->{stop_reason}) {
             # Store usage if present for later retrieval
             $self->{_final_usage} = $usage if $usage;
-            return {
+            my $stop_event = {
                 type => 'stop',
                 stop_reason => $self->_map_stop_reason($delta->{stop_reason}),
             };
+            # stop_details carries the refusal category, the model that
+            # should be tried instead, and the server-tool reason. Pass it
+            # through so the caller can explain a refusal instead of
+            # presenting an empty turn. The field sits inside `delta` on
+            # current streams; top-level is accepted too so a shape change
+            # does not silently drop it.
+            my $details = $delta->{stop_details};
+            $details = $data->{stop_details}
+                if !$details && $data->{stop_details} && ref($data->{stop_details}) eq 'HASH';
+            if ($details && ref($details) eq 'HASH') {
+                $stop_event->{stop_details} = $details;
+            }
+            return $stop_event;
         }
         
         if ($usage) {
@@ -948,9 +1079,26 @@ sub _map_stop_reason {
         'stop_sequence' => 'stop',
         'tool_use' => 'tool_calls',
         'max_tokens' => 'length',
+        # The response filled the model's context window. Truncated exactly
+        # like max_tokens, so it takes the same continuation path instead of
+        # looking like a clean turn end.
+        'model_context_window_exceeded' => 'length',
+        # A server-tool loop hit its iteration limit. Sending the assistant
+        # content back resumes it, which the orchestrator does on a
+        # 'pause_turn' with no tool calls.
+        'pause_turn' => 'pause_turn',
+        # Safety classifiers declined the request. Distinct from truncation:
+        # retrying the same prompt rarely helps, and a fallback model can.
+        'refusal' => 'refusal',
     );
 
-    return $reason_map{$anthropic_reason} // 'stop';
+    return 'stop' unless defined $anthropic_reason && length $anthropic_reason;
+    return $reason_map{$anthropic_reason} if exists $reason_map{$anthropic_reason};
+
+    # Unknown reasons used to collapse to 'stop', which reported truncation
+    # and refusals as clean completions. Preserve the raw value so callers
+    # can see what actually happened.
+    return $anthropic_reason;
 }
 
 =head2 _supports_adaptive_thinking($model)
@@ -986,6 +1134,131 @@ sub _supports_adaptive_thinking {
     return 1 if $model =~ /-(?:opus|sonnet|haiku|fable|mythos)-(?:4-(?!\d{8})(?:[6-9](?:-|$|\b)|\d{2,3}(?:-|$|\b))|5(?:-|$|\b))/i;
     return 1 if $model =~ /^claude-mythos/i;
     return 0;
+}
+
+=head2 _api_version()
+
+The anthropic-version header value this provider sends. Resolution order:
+
+  1. An explicit anthropic-version custom header (ANTHROPIC_CUSTOM_HEADERS
+     or provider config headers), because that header wins in the final
+     request when headers are merged.
+  2. CLIO::Core::AnthropicAuth's choice - 2026-10-21 for the first-party
+     API, 2023-06-01 for custom base URLs and proxies.
+  3. The current API version.
+
+Centralizing the lookup keeps the request-shaping gates (sampling
+parameters, thinking) in agreement with the header actually sent.
+
+=cut
+
+sub _api_version {
+    my ($self) = @_;
+
+    my $custom = $self->{custom_headers} || {};
+    for my $key (keys %$custom) {
+        next unless lc($key) eq 'anthropic-version';
+        my $value = $custom->{$key};
+        return $value if defined $value && length $value;
+    }
+
+    if ($self->{auth}) {
+        my $version = eval { $self->{auth}->api_version };
+        return $version if defined $version && length $version;
+    }
+
+    return CLIO::Core::AnthropicAuth::VERSION_CURRENT();
+}
+
+=head2 _api_version_at_least($version)
+
+Compare the version this provider sends against a YYYY-MM-DD version.
+Returns true when the effective version is the same or newer.
+
+=cut
+
+sub _api_version_at_least {
+    my ($self, $version) = @_;
+    my $effective = $self->_api_version // '';
+    return 0 unless $effective =~ /^\d{4}-\d{2}-\d{2}$/ && $version =~ /^\d{4}-\d{2}-\d{2}$/;
+    (my $a = $effective) =~ s/-//g;
+    (my $b = $version)   =~ s/-//g;
+    return $a >= $b ? 1 : 0;
+}
+
+=head2 _sampling_params_allowed($model)
+
+Whether temperature/top_p/top_k may be sent for this model on this
+endpoint. Two independent gates apply:
+
+  - API version 2026-10-21 rejects all three parameters, even at their
+    defaults (migration guide, "Sampling parameters are removed").
+  - Claude 4.7 and later accept only their defaults on any API version.
+
+Returns 1 when the parameters are safe to send, 0 when they must be
+dropped. Unknown models on a legacy endpoint return 1 - the parameter is
+user-requested and the proxy has not declared a restriction.
+
+=cut
+
+sub _sampling_params_allowed {
+    my ($self, $model) = @_;
+
+    return 0 if $self->_api_version_at_least('2026-10-21');
+
+    my $mcm = $self->_mcm;
+    if ($mcm) {
+        my $supported = $mcm->anthropic_supports_sampling_params($model);
+        return 0 if defined $supported && !$supported;
+    }
+
+    return 1;
+}
+
+=head2 _clamp_effort($model, $effort)
+
+Clamp an output_config.effort level to what the model documents. Returns
+undef when the model predates the effort parameter, so the caller omits
+output_config entirely instead of sending an argument the API ignores or
+rejects.
+
+=cut
+
+sub _clamp_effort {
+    my ($self, $model, $effort) = @_;
+    return undef unless defined $effort && length $effort;
+
+    my $mcm = $self->_mcm;
+    return $effort unless $mcm;
+
+    my $clamped = $mcm->anthropic_clamp_effort($model, $effort);
+    return $clamped;
+}
+
+=head2 _mcm (Internal)
+
+Lazily load ModelCapabilitiesManager. Every capability question here is
+answered by the same table the rest of CLIO uses, so the provider and the
+token-budget code cannot drift apart.
+
+Returns: the MCM instance, or undef when the module cannot be loaded.
+
+=cut
+
+sub _mcm {
+    my ($self) = @_;
+    return $self->{_mcm} if $self->{_mcm};
+
+    my $mcm;
+    eval {
+        require CLIO::Core::ModelCapabilitiesManager;
+        $mcm = CLIO::Core::ModelCapabilitiesManager->new();
+    };
+    if ($mcm && !$@) {
+        $self->{_mcm} = $mcm;
+        return $mcm;
+    }
+    return undef;
 }
 
 =head2 _needs_interleaved_thinking_beta($model)

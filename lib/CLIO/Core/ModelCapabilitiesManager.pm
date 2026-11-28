@@ -827,7 +827,12 @@ sub _fetch_provider_capabilities {
             my $method = "_fetch_${fetcher}_capabilities";
             if ($self->can($method)) {
                 log_debug('ModelCapabilitiesManager', "Using provider fetcher for ${provider}:${model}");
-                my $api_caps = $self->$method($base_provider, $model, $effective_api_base);
+                # The Anthropic fetcher needs the original name: a custom
+                # alias resolves its own endpoint and credential, and the
+                # base name would send it to the wrong host with the wrong
+                # key. Every other fetcher keys off the base provider.
+                my $fetcher_provider = $fetcher eq 'anthropic' ? $provider : $base_provider;
+                my $api_caps = $self->$method($fetcher_provider, $model, $effective_api_base);
                 if ($api_caps) {
                     return $api_caps;
                 }
@@ -837,6 +842,50 @@ sub _fetch_provider_capabilities {
                 log_debug('ModelCapabilitiesManager',
                     "Provider $provider declared fetcher '$fetcher' but method $method is missing");
             }
+        }
+    }
+
+    # 1b. Anthropic static table. The live /v1/models fetch fails in two
+    # common situations - no credential available yet (fresh config, WIF
+    # not exchanged) and Anthropic-compatible proxies that don't implement
+    # /v1/models. The docs table beats the JSON fallback because it knows
+    # the current lineup (1M context / 128K output on 4.6+).
+    if ($base_provider eq 'anthropic') {
+        my $profile = $self->anthropic_model_profile($model);
+        if ($profile) {
+            log_debug('ModelCapabilitiesManager', "Anthropic static table hit for ${model}");
+            my $caps = {
+                provider                   => $base_provider,
+                model                      => $model,
+                context_window             => $profile->{context_window},
+                max_prompt_tokens          => $profile->{context_window},
+                max_output_tokens          => $profile->{max_output_tokens},
+                supports_tools             => 1,
+                supports_streaming         => 1,
+                supports_vision            => 1,
+                supports_reasoning         => defined $profile->{reasoning_mode} ? 1 : 0,
+                supports_adaptive_thinking => ($profile->{reasoning_mode} // '') eq 'adaptive' ? 1 : 0,
+                supports_enabled_thinking  => ($profile->{reasoning_mode} // '') eq 'enabled'  ? 1 : 0,
+                requires_adaptive_thinking => 0,
+                reasoning_mode             => $profile->{reasoning_mode},
+                max_effort                 => ($profile->{efforts}
+                                                ? $profile->{efforts}->[-1]
+                                                : undef),
+                default_effort             => $profile->{default_effort},
+                supports_sampling_params   => $profile->{sampling},
+                embeddings_dimension       => undef,
+                architecture               => 'claude',
+                quantization               => undef,
+                parameters                 => undef,
+                capabilities               => [],
+                size_bytes                 => undef,
+                raw                        => { source => 'static_table' },
+            };
+            # Fable/Mythos 5 cannot disable adaptive thinking. The profile
+            # carries the mode; the requires flag lives in its own helper so
+            # the two sources stay consistent.
+            $caps->{requires_adaptive_thinking} = $self->_anthropic_requires_adaptive($model, undef);
+            return $caps;
         }
     }
 
@@ -1008,20 +1057,28 @@ sub _fetch_github_copilot_capabilities {
     };
 }
 
-=head2 _fetch_anthropic_capabilities
+=head2 _fetch_anthropic_capabilities($provider, $model, $base_url)
 
 Fetch capabilities from Anthropic API.
 
 Arguments:
-- $model: Model identifier (e.g. 'claude-sonnet-4-20250514')
+- $provider: provider name, which may be a custom alias whose base is
+             anthropic. The alias decides which endpoint and which stored
+             key are used, so a proxy never gets the first-party key.
+- $model:    model identifier (e.g. 'claude-sonnet-4-20250514')
+- $base_url: effective endpoint passed down from the caller, when known
 
 Returns:
-- Hashref with capability data
+- Hashref with capability data, or undef when no credential resolves
+  (in which case the caller falls back to the static table)
 
 =cut
 
 sub _fetch_anthropic_capabilities {
-    my ($self, $provider, $model) = @_;
+    my ($self, $provider, $model, $base_url) = @_;
+
+    $provider //= 'anthropic';
+    my $is_base = $provider eq 'anthropic';
 
     # Anthropic exposes two related endpoints:
     #   GET /v1/models/{model_id}  - rich per-model data including
@@ -1036,15 +1093,37 @@ sub _fetch_anthropic_capabilities {
     # deployment names so the per-model endpoint 404s for the configured
     # model name. Try per-model first (rich data path), fall back to LIST
     # with _find_model_in_list (case-insensitive + prefix-stripped match).
-    my ($api_key, $user_api_base);
+    my ($user_api_base, $cred, $api_version);
     eval {
         require CLIO::Core::Config;
         my $config = CLIO::Core::Config->new();
-        $api_key = $config->get_provider_key('anthropic');
-        $user_api_base = $config->get_provider_base('anthropic');
+        $user_api_base = $base_url || $config->get_provider_base($provider);
+        # ANTHROPIC_BASE_URL is the documented proxy override and takes the
+        # same precedence as it does in the Messages provider, so capability
+        # queries follow the user's endpoint instead of silently hitting the
+        # first-party API with a proxy credential. It applies to the
+        # built-in provider only; an alias has its own endpoint.
+        if ($is_base && defined $ENV{ANTHROPIC_BASE_URL} && length $ENV{ANTHROPIC_BASE_URL}) {
+            $user_api_base = $ENV{ANTHROPIC_BASE_URL};
+        }
+
+        # Credential resolution must match the Messages API path: a static
+        # key, an ANTHROPIC_AUTH_TOKEN bearer, or a WIF-exchanged token. The
+        # old code read only the configured key, so a session authenticated
+        # purely by environment or federation reported "no capabilities"
+        # and fell back to the understated provider defaults. Passing the
+        # original provider name keeps a custom alias on its own key.
+        require CLIO::Core::AnthropicAuth;
+        my $auth = CLIO::Core::AnthropicAuth->new(
+            config        => $config,
+            api_base      => $user_api_base,
+            provider_name => $provider,
+        );
+        $cred = $auth->resolve($provider);
+        $api_version = $auth->api_version;
     };
 
-    return undef unless $api_key;
+    return undef unless $cred;
 
     my $http = $self->get_http();
     my $api_base;
@@ -1066,11 +1145,13 @@ sub _fetch_anthropic_capabilities {
     # rich data path: Anthropic native returns the full capabilities
     # structure including supports_adaptive_thinking / supports_enabled_thinking.
     my $per_model_url = "$api_base/$model";
-    my $resp = $http->get($per_model_url, headers => {
-        'x-api-key' => $api_key,
-        'anthropic-version' => '2023-06-01',
-        'Accept' => 'application/json',
-    });
+    my %model_headers = (
+        $cred->{header}     => $cred->{value},
+        'anthropic-version' => $api_version // '2023-06-01',
+        'Accept'            => 'application/json',
+    );
+
+    my $resp = $http->get($per_model_url, headers => \%model_headers);
 
     if ($resp->{success}) {
         my $data = eval { decode_json($resp->{content}) };
@@ -1090,11 +1171,7 @@ sub _fetch_anthropic_capabilities {
     # Use _find_model_in_list to handle case-insensitive and prefix-
     # stripped matches (response may have 'anthropic/claude-sonnet-4-6'
     # while caller passes 'claude-sonnet-4-6', or vice versa).
-    my $list_resp = $http->get($api_base, headers => {
-        'x-api-key' => $api_key,
-        'anthropic-version' => '2023-06-01',
-        'Accept' => 'application/json',
-    });
+    my $list_resp = $http->get($api_base, headers => \%model_headers);
 
     unless ($list_resp->{success}) {
         log_debug('ModelCapabilitiesManager', "Anthropic models list also failed: HTTP $list_resp->{status}");
@@ -1148,6 +1225,13 @@ sub _parse_anthropic_per_model_response {
     # context window.
     my $max_output = $data->{max_tokens};
     my $context_window = $data->{max_input_tokens};
+
+    # Static table before provider defaults: a sparse response from a new
+    # model otherwise inherits the 200K/64K default, which understates every
+    # 4.6+ model and starves the prompt budget.
+    my $profile = $self->anthropic_model_profile($data->{id} // $requested_model);
+    $max_output     //= $profile->{max_output_tokens} if $profile;
+    $context_window //= $profile->{context_window}    if $profile;
 
     require CLIO::Providers;
     my $pdef = CLIO::Providers::get_provider('anthropic');
@@ -1208,6 +1292,7 @@ sub _build_anthropic_caps_from_list_entry {
 
     require CLIO::Providers;
     my $pdef = CLIO::Providers::get_provider('anthropic');
+    my $profile = $self->anthropic_model_profile($entry->{id} // $requested_model);
 
     # Field-name flexibility. Anthropic native uses max_input_tokens/
     # max_tokens; OpenAI-style proxies use context_window/
@@ -1216,10 +1301,12 @@ sub _build_anthropic_caps_from_list_entry {
     my $context_window = $entry->{max_input_tokens}
                        || $entry->{context_window}
                        || $entry->{context_length}
+                       || ($profile ? $profile->{context_window} : undef)
                        || ($pdef ? $pdef->{max_context_tokens} : undef);
     my $max_output = $entry->{max_tokens}
                    || $entry->{max_output_tokens}
                    || $entry->{max_completion_tokens}
+                   || ($profile ? $profile->{max_output_tokens} : undef)
                    || ($pdef ? $pdef->{max_output_tokens} : undef);
 
     # If the LIST response includes capabilities.thinking, surface the
@@ -1311,6 +1398,12 @@ sub _anthropic_model_reasoning_mode {
     my ($self, $model) = @_;
     return undef unless defined $model && length $model;
 
+    # Exact/static table first: it carries the documented mode for every
+    # current model and survives aliases that don't contain a family token
+    # (for example a proxy deployment named after a project).
+    my $profile = $self->anthropic_model_profile($model);
+    return $profile->{reasoning_mode} if $profile && $profile->{reasoning_mode};
+
     # Family detection. Anthropic family names (sonnet, opus, haiku,
     # fable, mythos) are unique to Anthropic - safe to use as the
     # family indicator regardless of provider config. This lets
@@ -1365,6 +1458,341 @@ sub _anthropic_requires_adaptive {
     return 1 if defined $model && $model =~ /^claude-mythos-preview(?:-|$|\b)/i;
 
     return 0;
+}
+
+# Static capability table for the Claude API lineup. Used when the live
+# /v1/models fetch is unavailable (no key yet, proxy without the endpoint,
+# offline) and as the authority for parameters the list endpoint does not
+# report - sampling support, effort range and the default effort level.
+#
+# Sources: platform.claude.com models overview (context/output), effort
+# levels table, and the 2026-10-21 migration guide (sampling removal).
+# Keep this table in sync when Anthropic ships a new generation.
+#
+# sampling    - 1: temperature/top_p/top_k accepted on 2023-06-01
+#               0: model only accepts defaults (Claude 4.7 and later)
+# efforts     - output_config.effort levels the model accepts, lowest to
+#               highest; undef when the model predates the parameter.
+#               The sets differ: Opus 4.6 and Sonnet 4.6 take max but not
+#               xhigh, while 4.7+ take both.
+# default_effort - the API default when effort is omitted
+my $EFFORTS_FULL = [qw(low medium high xhigh max)];
+my $EFFORTS_NO_XHIGH = [qw(low medium high max)];
+
+my %ANTHROPIC_MODEL_TABLE = (
+    'claude-fable-5-2'  => { context_window => 1_000_000, max_output_tokens => 131_072, reasoning_mode => 'adaptive', sampling => 0, efforts => $EFFORTS_FULL, default_effort => 'high' },
+    'claude-fable-5-1'  => { context_window => 1_000_000, max_output_tokens => 131_072, reasoning_mode => 'adaptive', sampling => 0, efforts => $EFFORTS_FULL, default_effort => 'high' },
+    'claude-fable-5'    => { context_window => 1_000_000, max_output_tokens => 131_072, reasoning_mode => 'adaptive', sampling => 0, efforts => $EFFORTS_FULL, default_effort => 'high' },
+    'claude-mythos-5-2' => { context_window => 1_000_000, max_output_tokens => 131_072, reasoning_mode => 'adaptive', sampling => 0, efforts => $EFFORTS_FULL, default_effort => 'high' },
+    'claude-mythos-5-1' => { context_window => 1_000_000, max_output_tokens => 131_072, reasoning_mode => 'adaptive', sampling => 0, efforts => $EFFORTS_FULL, default_effort => 'high' },
+    'claude-mythos-5'   => { context_window => 1_000_000, max_output_tokens => 131_072, reasoning_mode => 'adaptive', sampling => 0, efforts => $EFFORTS_FULL, default_effort => 'high' },
+    'claude-opus-5-5'   => { context_window => 1_000_000, max_output_tokens => 131_072, reasoning_mode => 'adaptive', sampling => 0, efforts => $EFFORTS_FULL, default_effort => 'medium' },
+    'claude-opus-5'     => { context_window => 1_000_000, max_output_tokens => 131_072, reasoning_mode => 'adaptive', sampling => 0, efforts => $EFFORTS_FULL, default_effort => 'high' },
+    'claude-opus-4-8'   => { context_window => 1_000_000, max_output_tokens => 131_072, reasoning_mode => 'adaptive', sampling => 0, efforts => $EFFORTS_FULL, default_effort => 'high' },
+    'claude-opus-4-7'   => { context_window => 1_000_000, max_output_tokens => 131_072, reasoning_mode => 'adaptive', sampling => 0, efforts => $EFFORTS_FULL, default_effort => 'high' },
+    'claude-opus-4-6'   => { context_window => 1_000_000, max_output_tokens => 131_072, reasoning_mode => 'adaptive', sampling => 1, efforts => $EFFORTS_NO_XHIGH, default_effort => 'high' },
+    'claude-opus-4-5'   => { context_window =>   200_000, max_output_tokens =>  64_000, reasoning_mode => 'enabled',  sampling => 1, efforts => undef, default_effort => undef },
+    'claude-opus-4-1'   => { context_window =>   200_000, max_output_tokens =>  32_000, reasoning_mode => 'enabled',  sampling => 1, efforts => undef, default_effort => undef },
+    'claude-opus-4'     => { context_window =>   200_000, max_output_tokens =>  32_000, reasoning_mode => 'enabled',  sampling => 1, efforts => undef, default_effort => undef },
+    'claude-sonnet-5-5' => { context_window => 1_000_000, max_output_tokens => 131_072, reasoning_mode => 'adaptive', sampling => 0, efforts => $EFFORTS_FULL, default_effort => 'high' },
+    'claude-sonnet-5'   => { context_window => 1_000_000, max_output_tokens => 131_072, reasoning_mode => 'adaptive', sampling => 0, efforts => $EFFORTS_FULL, default_effort => 'high' },
+    'claude-sonnet-4-6' => { context_window => 1_000_000, max_output_tokens => 131_072, reasoning_mode => 'adaptive', sampling => 1, efforts => $EFFORTS_NO_XHIGH, default_effort => 'high' },
+    'claude-sonnet-4-5' => { context_window =>   200_000, max_output_tokens =>  64_000, reasoning_mode => 'enabled',  sampling => 1, efforts => undef, default_effort => undef },
+    'claude-haiku-5-5'  => { context_window => 1_000_000, max_output_tokens => 131_072, reasoning_mode => 'adaptive', sampling => 0, efforts => $EFFORTS_FULL, default_effort => 'medium' },
+    'claude-haiku-4-5'  => { context_window =>   200_000, max_output_tokens =>  64_000, reasoning_mode => 'enabled',  sampling => 1, efforts => undef, default_effort => undef },
+    'claude-3-7-sonnet' => { context_window =>   200_000, max_output_tokens =>  64_000, reasoning_mode => 'enabled',  sampling => 1, efforts => undef, default_effort => undef },
+);
+
+=head2 _normalize_anthropic_model (Internal)
+
+Reduce a model identifier to the bare Claude API name so the static table
+and the generation heuristics can match it.
+
+Handles:
+  anthropic/claude-sonnet-5-5          (OpenRouter-style prefix)
+  global.anthropic.claude-sonnet-5-5   (Bedrock inference profile)
+  anthropic.claude-sonnet-5-5-v1:0     (Bedrock endpoint suffix)
+  claude-sonnet-4-5-20250929           (dated snapshot)
+  deployment names that embed a Claude ID, e.g. "my-proxy-claude-opus-5-5"
+
+Returns: lowercased bare model name, or the lowercased input when no
+Claude ID is present.
+
+=cut
+
+sub _normalize_anthropic_model {
+    my ($self, $model) = @_;
+    return undef unless defined $model && length $model;
+
+    my $m = lc $model;
+    $m =~ s/^\s+|\s+$//g;
+
+    # Keep everything from the last "claude-" occurrence. This strips cloud
+    # prefixes and leaves proxy deployment names that embed a Claude ID.
+    if ($m =~ /(claude-[\w.\-]+)$/) {
+        $m = $1;
+    }
+
+    $m =~ s/-v\d+(?::\d+)?$//;      # Bedrock version suffix
+    $m =~ s/-latest$//;
+    $m =~ s/-\d{8}$//;              # dated snapshot suffix
+    $m =~ s/-+$//;
+    return $m;
+}
+
+=head2 anthropic_model_ids
+
+Return the static Claude model IDs, newest first, grouped by family in
+lineup order (fable, mythos, opus, sonnet, haiku). Used as the offline
+fallback for C</api models> when the live C</v1/models> call is
+unavailable - no credential yet, a proxy without the endpoint, or a
+network failure - so the user still sees the current lineup.
+
+=cut
+
+sub anthropic_model_ids {
+    my ($self) = @_;
+
+    my @family_order = qw(fable mythos opus sonnet haiku);
+    my %family_rank  = map { $family_order[$_] => $_ } 0 .. $#family_order;
+
+    my @ids = keys %ANTHROPIC_MODEL_TABLE;
+    my %key = map { $_ => [ _anthropic_sort_key($_) ] } @ids;
+
+    return sort {
+        my ($ra, $pa) = @{ $key{$a} };
+        my ($rb, $pb) = @{ $key{$b} };
+        $ra <=> $rb
+            || _anthropic_version_desc($pa, $pb)
+            || $a cmp $b;
+    } @ids;
+}
+
+# Sort key for a static-table ID: family rank plus the numeric version
+# components, so "5-5" sorts above "5", which sorts above "4-8".
+sub _anthropic_sort_key {
+    my ($id) = @_;
+
+    my @family_order = qw(fable mythos opus sonnet haiku);
+    my %family_rank  = map { $family_order[$_] => $_ } 0 .. $#family_order;
+
+    if ($id =~ /^claude-([a-z]+)((?:-\d+)*)$/ && exists $family_rank{$1}) {
+        my ($family, $version) = ($1, $2);
+        my @parts = grep { length } split /-/, $version;
+        return ($family_rank{$family}, \@parts);
+    }
+
+    # Legacy names (claude-3-7-sonnet) sort after the modern families.
+    return (scalar(@family_order), []);
+}
+
+# Newest first: compare version components numerically, treating a
+# missing component as 0 so "5-5" precedes "5".
+sub _anthropic_version_desc {
+    my ($pa, $pb) = @_;
+
+    my $n = @$pa > @$pb ? scalar @$pa : scalar @$pb;
+    for my $i (0 .. $n - 1) {
+        my $delta = ($pb->[$i] // 0) <=> ($pa->[$i] // 0);
+        return $delta if $delta;
+    }
+    return 0;
+}
+
+=head2 anthropic_model_profile($model)
+
+Return the static profile for a Claude model:
+
+  { context_window, max_output_tokens, reasoning_mode,
+    sampling, efforts, default_effort }
+
+C<efforts> is an arrayref of accepted C<output_config.effort> levels, or
+undef for models that predate the parameter.
+
+Exact table hits win. Otherwise the generation is inferred from the model
+name so a newly shipped snapshot still gets sane limits instead of a
+200K/64K understatement. Returns undef when the name carries no recognizable
+Claude generation.
+
+Custom proxy deployments whose name embeds a Claude ID (for example
+"proxy-sonnet-5-5") are matched too.
+
+=cut
+
+sub anthropic_model_profile {
+    my ($self, $model) = @_;
+
+    my $m = $self->_normalize_anthropic_model($model);
+    return undef unless defined $m;
+    return { %{ $ANTHROPIC_MODEL_TABLE{$m} } } if $ANTHROPIC_MODEL_TABLE{$m};
+
+    # claude-mythos and any 5-series family are adaptive-only, 1M/128K.
+    if ($m =~ /^claude-mythos/ || $m =~ /-(?:opus|sonnet|haiku|fable|mythos)-5(?:-|$)/) {
+        return {
+            context_window    => 1_000_000,
+            max_output_tokens => 131_072,
+            reasoning_mode    => 'adaptive',
+            sampling          => 0,
+            efforts           => $EFFORTS_FULL,
+            default_effort    => 'high',
+        };
+    }
+
+    # 4.7 and later: 1M/128K, adaptive, defaults-only sampling.
+    # 4.10+ is treated the same way (2+ digit minor versions are >= 10).
+    if ($m =~ /-(?:opus|sonnet|haiku|fable|mythos)-4-(?!\d{8})([7-9]|\d{2,})(?:-|$)/) {
+        return {
+            context_window    => 1_000_000,
+            max_output_tokens => 131_072,
+            reasoning_mode    => 'adaptive',
+            sampling          => 0,
+            efforts           => $EFFORTS_FULL,
+            default_effort    => 'high',
+        };
+    }
+
+    # 4.6: 1M/128K, adaptive, still accepts sampling, effort up to max.
+    if ($m =~ /-(?:opus|sonnet|haiku)-4-6(?:-|$)/) {
+        return {
+            context_window    => 1_000_000,
+            max_output_tokens => 131_072,
+            reasoning_mode    => 'adaptive',
+            sampling          => 1,
+            efforts           => $EFFORTS_NO_XHIGH,
+            default_effort    => 'high',
+        };
+    }
+
+    # 4.5 generation: 200K/64K, manual thinking, no effort parameter.
+    if ($m =~ /-(?:opus|sonnet|haiku)-4-5(?:-|$)/) {
+        return {
+            context_window    => 200_000,
+            max_output_tokens => 64_000,
+            reasoning_mode    => 'enabled',
+            sampling          => 1,
+            efforts           => undef,
+            default_effort    => undef,
+        };
+    }
+
+    # Opus 4.1 / 4.0: 200K/32K, manual thinking, no effort parameter.
+    if ($m =~ /-opus-4(?:-1)?(?:-\d{8})?(?:-|$)/) {
+        return {
+            context_window    => 200_000,
+            max_output_tokens => 32_000,
+            reasoning_mode    => 'enabled',
+            sampling          => 1,
+            efforts           => undef,
+            default_effort    => undef,
+        };
+    }
+
+    # Sonnet 4: 200K/64K. Same generation as Opus 4 but a larger output
+    # ceiling, so it does not share the stroke above.
+    if ($m =~ /-sonnet-4(?:-\d{8})?(?:-|$)/) {
+        return {
+            context_window    => 200_000,
+            max_output_tokens => 64_000,
+            reasoning_mode    => 'enabled',
+            sampling          => 1,
+            efforts           => undef,
+            default_effort    => undef,
+        };
+    }
+
+    return undef;
+}
+
+=head2 anthropic_supports_sampling_params($model)
+
+Whether temperature/top_p/top_k may be sent for this model. Claude 4.7 and
+later accept only their defaults, and API version 2026-10-21 rejects the
+parameters regardless of model. Returns undef when the model is unknown and
+the caller should rely on the API version alone.
+
+=cut
+
+sub anthropic_supports_sampling_params {
+    my ($self, $model) = @_;
+    my $profile = $self->anthropic_model_profile($model);
+    return undef unless $profile;
+    return $profile->{sampling} ? 1 : 0;
+}
+
+=head2 anthropic_supported_efforts($model)
+
+The output_config.effort levels the model accepts, lowest to highest, or
+undef when the model predates the effort parameter. The sets are not
+nested: Opus 4.6 and Sonnet 4.6 accept max but reject xhigh, so callers
+must check membership rather than compare against the top level.
+
+=cut
+
+sub anthropic_supported_efforts {
+    my ($self, $model) = @_;
+    my $profile = $self->anthropic_model_profile($model);
+    return undef unless $profile && $profile->{efforts};
+    return [ @{ $profile->{efforts} } ];
+}
+
+=head2 anthropic_default_effort($model)
+
+The effort level the API assumes when output_config.effort is omitted
+(medium on Opus 5.5 and Haiku 5.5, high elsewhere). Returns undef for models
+that do not support effort.
+
+=cut
+
+sub anthropic_default_effort {
+    my ($self, $model) = @_;
+    my $profile = $self->anthropic_model_profile($model);
+    return undef unless $profile;
+    return $profile->{default_effort};
+}
+
+my %ANTHROPIC_EFFORT_RANK = (
+    low    => 1,
+    medium => 2,
+    high   => 3,
+    xhigh  => 4,
+    max    => 5,
+);
+
+=head2 anthropic_clamp_effort($model, $effort)
+
+Clamp a requested effort level to the highest level the model accepts at or
+below the request. Returns that level, or undef when the model does not
+support effort at all. Unknown effort strings are passed through unchanged
+so the API returns its own validation error rather than CLIO silently
+guessing.
+
+Example: 'xhigh' on Sonnet 4.6 (low/medium/high/max) returns 'high' -
+clamping to the model's nominal maximum would have produced 'max', which is
+wrong in the other direction.
+
+=cut
+
+sub anthropic_clamp_effort {
+    my ($self, $model, $effort) = @_;
+    return undef unless defined $effort && length $effort;
+
+    my $supported = $self->anthropic_supported_efforts($model);
+    return undef unless $supported && @$supported;
+
+    my $wanted = lc $effort;
+    return $effort if grep { $_ eq $wanted } @$supported;
+
+    my $rank = $ANTHROPIC_EFFORT_RANK{$wanted};
+    return $effort unless defined $rank;
+
+    my ($clamped) = reverse grep {
+        defined $ANTHROPIC_EFFORT_RANK{$_} && $ANTHROPIC_EFFORT_RANK{$_} < $rank
+    } @$supported;
+    return $effort unless defined $clamped;
+
+    log_debug('ModelCapabilitiesManager',
+        "Clamping effort '$effort' -> '$clamped' for $model (supported: " . join('/', @$supported) . ")");
+    return $clamped;
 }
 
 =head2 _fetch_google_capabilities
@@ -3254,10 +3682,25 @@ sub _ensure_reasoning_mode {
     my $mode;
     my $provider_default;
 
+    # Registry lookups below need the base provider: a custom alias
+    # (e.g. 'nimo' -> llama.cpp, 'anthropic_azure' -> anthropic) is not in
+    # the registry. The caller passes the alias so the credential and
+    # endpoint stay correct, so resolve it here for name lookups only.
+    my $registry_provider = $provider;
+    unless (CLIO::Providers::provider_exists($registry_provider)) {
+        $registry_provider = eval {
+            require CLIO::Core::Config;
+            my $config = CLIO::Core::Config->new();
+            $config->can('resolve_custom_provider')
+                ? ($config->resolve_custom_provider($provider) // $provider)
+                : $provider;
+        } // $provider;
+    }
+
     if (my $family_mode = $self->_anthropic_model_reasoning_mode($model)) {
         $mode = $family_mode;
     }
-    elsif ($provider_default = CLIO::Providers::default_reasoning_mode($provider)) {
+    elsif ($provider_default = CLIO::Providers::default_reasoning_mode($registry_provider)) {
         $mode = $provider_default;
     }
     # MiniMax: M3 uses adaptive, M2.x uses enabled. Specific model
@@ -3267,8 +3710,8 @@ sub _ensure_reasoning_mode {
     # identity is matched against the registry's display name rather
     # than a hardcoded regex - the registry is the source of truth
     # for "this provider is MiniMax".
-    elsif (CLIO::Providers::provider_exists($provider)) {
-        my $pdef = CLIO::Providers::get_provider($provider);
+    elsif (CLIO::Providers::provider_exists($registry_provider)) {
+        my $pdef = CLIO::Providers::get_provider($registry_provider);
         if (($pdef->{name} // '') =~ /MiniMax/i) {
             if ($model =~ /-?M3(\b|-)/i || $model =~ /M3(?:\.|$)/i) {
                 $mode = 'adaptive';

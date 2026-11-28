@@ -2525,6 +2525,30 @@ sub display_config {
     $self->display_key_value("API Base", $api_base . $session_tag->('api_base'), 16);
     $self->display_key_value("API Key",  $display_key . $session_tag->('api_key'), 16);
 
+    # Anthropic resolves credentials from several places (environment
+    # bearer token, environment key, configured key, Workload Identity
+    # Federation) and picks the protocol version from the endpoint. Show
+    # which one a request will actually use so a 401 does not require
+    # guessing, and so the version in effect is visible.
+    my $base_provider = eval { $self->{config}->resolve_custom_provider($provider) } // $provider;
+    if ($provider && $provider ne 'not set' && $base_provider eq 'anthropic') {
+        my $cred_line = eval {
+            require CLIO::Core::AnthropicAuth;
+            require CLIO::Providers;
+            my $def = CLIO::Providers::get_provider($base_provider) || {};
+            my $endpoint = $def->{api_base} // 'https://api.anthropic.com/v1/messages';
+            my $auth = CLIO::Core::AnthropicAuth->new(
+                config        => $self->{config},
+                api_base      => $api_base ne 'not set' ? $api_base : $endpoint,
+                api_key       => $self->{config}->get_provider_key($provider),
+                provider_name => $provider,
+            );
+            $auth->describe($provider);
+        };
+        $cred_line = 'unavailable' if !defined $cred_line || $@;
+        $self->display_key_value("Credential", $cred_line, 16);
+    }
+
     # Show thinking settings
     my $thinking = $self->{config}->get('show_thinking') ? 'on' : 'off';
     my $effort    = $self->{config}->get('thinking_effort') // 'medium';

@@ -19,7 +19,7 @@ binmode(STDOUT, ':encoding(UTF-8)');
 binmode(STDERR, ':encoding(UTF-8)');
 
 use lib './lib';
-use Test::More tests => 43;
+use Test::More tests => 49;
 use JSON::PP qw(encode_json decode_json);
 
 use_ok('CLIO::Providers::Anthropic');
@@ -36,9 +36,14 @@ use_ok('CLIO::Compat::HTTP');
     ok(!$provider_def->{endpoint}{auth_value} || $provider_def->{endpoint}{auth_value} !~ /^Bearer/,
        'auth_value is not Bearer prefix');
     ok($provider_def->{endpoint}{anthropic}, 'anthropic flag is set');
-    is(ref($provider_def->{endpoint}{extra_headers}), 'HASH', 'extra_headers is a hashref');
-    is($provider_def->{endpoint}{extra_headers}{'anthropic-version'}, '2023-06-01',
-       'anthropic-version header is set');
+    # No static anthropic-version: AnthropicAuth picks 2026-10-21 for
+    # api.anthropic.com and 2023-06-01 for proxies. A hardcoded header in
+    # extra_headers is passed to the native provider as a custom header,
+    # which overrides that decision and breaks Anthropic-compatible
+    # proxies (Azure AI Foundry among them).
+    ok(!$provider_def->{endpoint}{extra_headers}
+        || !$provider_def->{endpoint}{extra_headers}{'anthropic-version'},
+       'no static anthropic-version (version is resolved per endpoint)');
 }
 
 # ── Group 2: Anthropic provider instantiation ─────────────────────────
@@ -97,6 +102,76 @@ use_ok('CLIO::Compat::HTTP');
         );
         is($p->{api_base}, 'https://proxy.example.com:8443/v1/messages',
            'constructor root URL normalized');
+    }
+
+    # Azure AI Foundry is documented with the full messages path. A
+    # trailing slash is a common paste artifact and must not produce
+    # .../messages/ and a 404.
+    {
+        delete local $ENV{ANTHROPIC_BASE_URL};
+        my $p = CLIO::Providers::Anthropic->new(
+            api_key => 'sk-test',
+            api_base => 'https://my-resource.services.ai.azure.com/anthropic/v1/messages',
+        );
+        is($p->{api_base},
+           'https://my-resource.services.ai.azure.com/anthropic/v1/messages',
+           'Azure AI Foundry messages URL preserved');
+    }
+    {
+        delete local $ENV{ANTHROPIC_BASE_URL};
+        my $p = CLIO::Providers::Anthropic->new(
+            api_key => 'sk-test',
+            api_base => 'https://my-resource.services.ai.azure.com/anthropic/v1/messages/',
+        );
+        is($p->{api_base},
+           'https://my-resource.services.ai.azure.com/anthropic/v1/messages',
+           'trailing slash stripped from proxy URL');
+    }
+    {
+        delete local $ENV{ANTHROPIC_BASE_URL};
+        my $p = CLIO::Providers::Anthropic->new(
+            api_key => 'sk-test',
+            api_base => 'https://my-resource.services.ai.azure.com/anthropic/v1',
+        );
+        is($p->{api_base},
+           'https://my-resource.services.ai.azure.com/anthropic/v1/messages',
+           'bare version prefix completed with /messages');
+    }
+    {
+        # A gateway that exposes only the bare host, as the docs suggest
+        # for Azure "Anthropic Messages API" SDK base_url values.
+        delete local $ENV{ANTHROPIC_BASE_URL};
+        my $p = CLIO::Providers::Anthropic->new(
+            api_key => 'sk-test',
+            api_base => 'https://my-resource.services.ai.azure.com/anthropic',
+        );
+        is($p->{api_base},
+           'https://my-resource.services.ai.azure.com/anthropic/v1/messages',
+           'gateway prefix without a version is completed');
+    }
+
+    # The proxy must keep the legacy version and x-api-key after
+    # normalization, whatever form the base was given in.
+    {
+        delete local $ENV{ANTHROPIC_BASE_URL};
+        my $p = CLIO::Providers::Anthropic->new(
+            api_key => 'sk-azure-key',
+            api_base => 'https://my-resource.services.ai.azure.com/anthropic/v1/messages/',
+        );
+        my $req = $p->build_request(
+            [{ role => 'user', content => 'hi' }],
+            undef,
+            { model => 'claude-sonnet-4-5', max_tokens => 256, temperature => 0.2 },
+        );
+        is($req->{headers}{'x-api-key'}, 'sk-azure-key',
+           'proxy request keeps x-api-key');
+        is($req->{headers}{'anthropic-version'}, '2023-06-01',
+           'proxy request uses the legacy protocol version');
+        my $body = ref $req->{body} eq 'HASH'
+            ? $req->{body}
+            : decode_json($req->{body});
+        is($body->{temperature}, 0.2,
+           'proxy request keeps sampling parameters');
     }
 }
 

@@ -89,7 +89,7 @@ for my $name (@CLOUD_NAMES) {
     # max_context_tokens in provider-defaults.json, which override the
     # DEFAULT_CONTEXT_WINDOW (128000) fallback. Every other cloud provider
     # falls back to the constant.
-    my $expected = ($name eq 'anthropic')        ? 200000
+    my $expected = ($name eq 'anthropic')        ? 1000000
                 : ($name eq 'minimax')          ? 1000000
                 : ($name eq 'openrouter')       ? 200000
                 : ($name eq 'cheaperinference') ? 400000

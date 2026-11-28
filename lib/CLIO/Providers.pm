@@ -685,28 +685,26 @@ my %PROVIDERS = (
     anthropic => {
         name => 'Anthropic',
         api_base => 'https://api.anthropic.com/v1/messages',
-        model => 'claude-sonnet-4-20250514',
+        model => 'claude-sonnet-5-5',
         requires_auth => 'apikey',
         third_party_gateway => 0,
         supports_tools => 1,
         supports_streaming => 1,
         supports_reasoning => 1,
         supports_vision => 1,
-        max_context_tokens => 200000,
+        max_context_tokens => 1_000_000,
         # Anthropic supports automatic prompt caching via top-level
         # cache_control (set in Providers/Anthropic.pm build_request).
         # The flag also tells APIManager not to strip cache_control
         # from messages if any are added in the OpenAI-compatible path.
         supports_cache_control => 1,
-        # Claude 4.5/4.6 default output is 64K per platform.claude.com
-        # Models overview (verified 2026-07-31). Haiku 4.5 is also 64K.
-        # Sonnet 5+/Fable 5/Opus 5 default is 128K. With the
-        # `output-128k-2025-02-19` beta header Claude 4.5 reaches 128K,
-        # and with `output-300k-2026-03-24` the latest models reach
-        # 300K. The Anthropic native API exposes per-model max via
-        # /v1/models/{id}; when reachable, MCM uses that exact value
-        # instead of this 64K default.
-        max_output_tokens => 64000,
+        # Defaults track the current lineup: Claude 4.6 and later are
+        # 1M context / 128K output (platform.claude.com models overview,
+        # verified 2026-11-20). The per-model static table in
+        # ModelCapabilitiesManager is authoritative for older models
+        # (4.5 and earlier are 200K/64K or 200K/32K). The native API
+        # also exposes exact limits via /v1/models/{id} when reachable.
+        max_output_tokens => 131_072,
         native_api => 1,
         provider_module => 'CLIO::Providers::Anthropic',
         capability_fetcher => 'anthropic',
@@ -721,9 +719,13 @@ my %PROVIDERS = (
             # provider-defaults.json governs this.
             auth_header => 'x-api-key',
             auth_value_format => '{api_key}',
-            extra_headers => {
-                'anthropic-version' => '2023-06-01',
-            },
+            # No static 'anthropic-version' here. The version depends on
+            # the endpoint: api.anthropic.com takes 2026-10-21, while
+            # Anthropic-compatible proxies (Azure AI Foundry, gateways)
+            # only implement 2023-06-01. CLIO::Core::AnthropicAuth owns
+            # that decision and the native provider asks it per request.
+            # Set ANTHROPIC_CUSTOM_HEADERS or config anthropic_version to
+            # force a value.
         },
     },
     

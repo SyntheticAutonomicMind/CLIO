@@ -21,16 +21,39 @@ decide whether the model's last response looks like a genuine final
 answer or a premature stop that warrants a nudge (continuation prompt)
 before retrying.
 
-The only case it guards against is the one it was designed for: the
-model emits thinking/reasoning (or goes silent) with no visible content
-and no tool calls after previously being active in the workflow. In that
-situation the API reports finish_reason=stop but the model never
-actually finished — it just emitted its chain-of-thought and stopped.
+Three conditions can block completion:
+
+=over 4
+
+=item Truncation (C<api_truncated>)
+
+The provider reported C<finish_reason=length> (or C<content_filter>)
+because the output token ceiling was reached. The response is real but
+incomplete, so a continuation with a smaller output budget lets the
+model finish.
+
+=item Paused server-tool turn (C<paused_turn>)
+
+The provider reported C<pause_turn> - a server-side tool loop hit its
+iteration limit. Sending the assistant content back continues the loop.
+
+=item Empty response after tool activity (C<empty_response>)
+
+The model emitted thinking/reasoning (or went silent) with no visible
+content and no tool calls after previously being active in the workflow.
+The API reports finish_reason=stop but the model never actually
+finished - it just emitted its chain-of-thought and stopped.
+
+=back
+
+A refusal (C<finish_reason=refusal>) is recorded but does not block:
+safety classifiers decline deterministically, so a nudge repeats the
+same request. The turn ends with the refusal note instead.
 
 A bounded retry budget (default 2) limits how many nudges are injected.
 When the budget is exhausted, the workflow ends and whatever content
 exists (partial or empty) is returned as the final answer. The gate
-never surfaces errors to the user — it is an internal mechanism.
+never surfaces errors to the user - it is an internal mechanism.
 
 =cut
 
@@ -105,6 +128,30 @@ sub evaluate {
         push @blockers, 'api_truncated';
         push @reasons,  'api_truncated';
         push @evidence, "finish_reason=content_filter";
+    }
+
+    # ── Layer 1b: model refusal ──────────────────────────────────────
+    # Anthropic safety classifiers decline with stop_reason=refusal and a
+    # normal empty content array. This is not truncation - nudging the model
+    # to "continue" repeats the same request and burns a retry budget on a
+    # deterministic decline. Record it so the turn is treated as final and
+    # the refusal note (built by APIManager) is what the user sees.
+    elsif (defined $finish_reason && $finish_reason eq 'refusal') {
+        push @reasons, 'model_refusal';
+        my $details = $api_response->{stop_details} || {};
+        my $category = $details->{category};
+        push @evidence, "finish_reason=refusal"
+            . (defined $category && length $category ? " (category=$category)" : '');
+    }
+
+    # ── Layer 1c: paused server-tool turn ────────────────────────────
+    # pause_turn means a server-side tool loop hit its iteration limit; the
+    # documented recovery is to send the assistant content back to continue.
+    # That is exactly what the continuation path does.
+    elsif (defined $finish_reason && $finish_reason eq 'pause_turn') {
+        push @blockers, 'paused_turn';
+        push @reasons,  'paused_turn';
+        push @evidence, "finish_reason=pause_turn (server tool loop paused)";
     }
 
     # ── Layer 2: Empty response after tool activity ─────────────────
@@ -215,6 +262,9 @@ sub _build_continuation {
         $msg = "Your previous response was cut short by the output token limit. "
              . "Continue from where you left off and produce only the remaining "
              . "content or tool calls needed to finish. Do not repeat what was already written.";
+    }
+    elsif ($b{paused_turn}) {
+        $msg = "Continue from where you paused.";
     }
     elsif ($b{empty_response}) {
         $msg = "Your previous response was empty after tool activity. "

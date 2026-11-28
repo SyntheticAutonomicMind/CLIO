@@ -389,18 +389,20 @@ my $mcm = CLIO::Core::ModelCapabilitiesManager->new();
         '_build_anthropic_caps_from_list_entry has POD');
 }
 
-# Test 20: Anthropic provider default max_context_tokens is 200000
+# Test 20: Anthropic provider defaults track the current lineup
 # (verifies the fallback to provider defaults yields the right value
 # for proxy-list responses with no metadata)
 {
     require CLIO::Providers;
     my $pdef = CLIO::Providers::get_provider('anthropic');
-    is($pdef->{max_context_tokens}, 200000, 'Anthropic provider default max_context_tokens=200000');
-    # Updated 2026-07-31: Claude 4.5+ default output is 64K. The Anthropic
-    # native API exposes the actual per-model max via /v1/models, but the
-    # Providers.pm default is used when the API is unreachable or the
-    # model is new and not yet in the response.
-    is($pdef->{max_output_tokens}, 64000, 'Anthropic provider default max_output_tokens=64000');
+    is($pdef->{max_context_tokens}, 1_000_000,
+        'Anthropic provider default max_context_tokens=1000000');
+    # Updated 2026-11-20: Claude 4.6+ is 128K output. The per-model static
+    # table in ModelCapabilitiesManager is authoritative for older models
+    # (4.5 and earlier), and the native API exposes exact limits via
+    # /v1/models when reachable; this provider default covers the rest.
+    is($pdef->{max_output_tokens}, 131_072,
+        'Anthropic provider default max_output_tokens=131072');
 }
 
 # ========================================================================

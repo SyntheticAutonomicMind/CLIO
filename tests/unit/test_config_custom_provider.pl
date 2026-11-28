@@ -78,7 +78,7 @@ subtest 'set_provider accepts a custom alias (used to return 0)' => sub {
         'provider set to the custom alias (not silently left as openai)');
     is($config->{config}{api_key}, 'sk-proxy-123',
         'custom alias API key loaded into api_key');
-    is($config->{config}{model}, 'proxy_04/claude-sonnet-4-20250514',
+    is($config->{config}{model}, 'proxy_04/claude-sonnet-5-5',
         'default model prefixed with the alias, not the base provider');
     is($config->resolve_custom_provider('proxy_04'), 'anthropic',
         'alias still resolves to its base provider anthropic');

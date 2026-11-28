@@ -361,8 +361,9 @@ for my $entry (
 }
 
 # ── Group 8: Verify Anthropic native provider's own build_request ───
-# When Anthropic gets thinking enabled, it forces temperature=1 and
-# removes top_k. This is provider-side logic, not the central pipeline.
+# API version 2026-10-21 rejects sampling parameters outright, so the
+# first-party endpoint sends none of them. On a legacy-version endpoint
+# (proxy) the pre-2026-10-21 thinking rules still apply.
 {
     require CLIO::Providers::Anthropic;
     my $p = CLIO::Providers::Anthropic->new(api_key => 'sk-test');
@@ -380,12 +381,41 @@ for my $entry (
     );
 
     my $body = decode_json($req->{body});
-    is($body->{temperature}, 1,
-        'anthropic build_request forces temperature=1 when thinking enabled');
+    ok(!exists $body->{temperature},
+        'anthropic 2026-10-21: no temperature even with thinking enabled');
     ok(!exists $body->{top_k},
-        'anthropic build_request removes top_k when thinking enabled');
+        'anthropic 2026-10-21: no top_k');
+    ok(!exists $body->{top_p},
+        'anthropic 2026-10-21: no top_p');
+}
+
+# Legacy-version endpoint keeps the old thinking rules.
+{
+    require CLIO::Providers::Anthropic;
+    my $p = CLIO::Providers::Anthropic->new(
+        api_key  => 'sk-test',
+        api_base => 'https://proxy.example.com/v1/messages',
+    );
+    my $req = $p->build_request(
+        [{ role => 'user', content => 'hi' }],
+        [],
+        {
+            model       => 'claude-sonnet-4-5',
+            max_tokens  => 8192,
+            temperature => 0.5,
+            top_p       => 0.7,
+            top_k       => 25,
+            thinking    => { enabled => 1, mode => 'enabled', budget_tokens => 4096 },
+        },
+    );
+
+    my $body = decode_json($req->{body});
+    is($body->{temperature}, 1,
+        'legacy proxy: thinking forces temperature=1');
+    ok(!exists $body->{top_k},
+        'legacy proxy: thinking removes top_k');
     is($body->{top_p}, 0.95,
-        'anthropic build_request clamps top_p to >=0.95 when thinking enabled');
+        'legacy proxy: thinking clamps top_p to >= 0.95');
 }
 
 print "\nAll cross-provider sampling tests passed!\n";

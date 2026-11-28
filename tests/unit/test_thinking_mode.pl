@@ -192,8 +192,28 @@ sub build_payload {
         'Anthropic adaptive (medium): display=summarized');
     ok(!$body->{output_config} || !$body->{output_config}{effort},
         'Anthropic adaptive (medium): output_config.effort omitted (default)');
+    ok(!exists $body->{temperature},
+        'Anthropic adaptive (medium): no temperature on 2026-10-21');
+}
+
+# Legacy-version endpoint keeps the temperature=1 rule for thinking.
+{
+    my $proxy = CLIO::Providers::Anthropic->new(
+        api_key  => 'test-key',
+        api_base => 'https://proxy.example.com/v1/messages',
+    );
+    my $req = $proxy->build_request(
+        [{ role => 'user', content => 'hi' }],
+        undef,
+        {
+            model      => 'claude-sonnet-4-6',
+            max_tokens => 16000,
+            thinking   => { enabled => 1, mode => 'adaptive', effort => 'medium' },
+        },
+    );
+    my $body = decode_json($req->{body});
     is($body->{temperature}, 1,
-        'Anthropic adaptive (medium): temperature forced to 1');
+        'Anthropic adaptive (medium), legacy proxy: temperature forced to 1');
 }
 
 # Adaptive mode with xhigh

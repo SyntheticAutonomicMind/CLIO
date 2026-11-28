@@ -2243,8 +2243,14 @@ sub get_model_capabilities {
             # Pass the resolved base provider and the actual api_base so MCM
             # can query the correct server (critical for custom provider aliases
             # like "nimo" where the api_base differs from the base provider's).
-            my $caps = $mcm->get_capabilities($mcm_provider, $api_model, $api_base);
-            log_debug('APIManager', "MCM get_capabilities for $mcm_provider/$api_model (api_base=$api_base): " . ($caps ? "found" : "undef"));
+            # Pass the original provider name, not the resolved base: MCM
+            # resolves aliases itself, and the alias is what selects the
+            # credential and the endpoint. Passing the base name here made
+            # an Anthropic alias ('anthropic_azure' -> 'anthropic') resolve
+            # the base provider's key (or ANTHROPIC_AUTH_TOKEN) and send it
+            # to the alias's host - a credential leak into the proxy.
+            my $caps = $mcm->get_capabilities($eff_provider, $api_model, $api_base);
+            log_debug('APIManager', "MCM get_capabilities for $eff_provider/$api_model (api_base=$api_base): " . ($caps ? "found" : "undef"));
             if ($caps) {
                 # Cache stores RAW caps (without overrides). Overrides applied
                 # at get_model_capabilities return point so runtime changes
@@ -6685,11 +6691,15 @@ sub _get_native_provider {
     # Resolve API key for the native provider. When routing cross-provider
     # (e.g., using a NVIDIA model while the main provider is GitHub Copilot),
     # $self->{api_key} contains the main provider's key, not the target's.
-    # Load the target provider's key from config.
+    # Load the target provider's key from config, and never fall back to the
+    # main provider's key: that credential belongs to a different endpoint
+    # and sending it to the target host is a leak (the target rejects it
+    # anyway). An empty key lets the provider module resolve its own
+    # credential or report a clear authentication error.
     my $native_api_key = $self->{api_key};
-    if ($target_provider && $self->{config}) {
-        my $target_key = $self->{config}->get_provider_key($target_provider);
-        $native_api_key = $target_key if $target_key;
+    if ($target_provider && $self->{config}
+        && $target_provider ne ($self->{config}->get('provider') // '')) {
+        $native_api_key = $self->{config}->get_provider_key($target_provider) // '';
     }
     
     my $provider = $module->new(
@@ -6698,6 +6708,11 @@ sub _get_native_provider {
         model => $self->get_current_model(),
         debug => $self->{debug},
         custom_headers => \%custom_headers,
+        # Custom aliases (e.g. an Anthropic-compatible Azure AI Foundry
+        # deployment registered as 'anthropic_azure') must resolve
+        # credentials and the protocol version against their own
+        # provider entry, not the anthropic default.
+        provider_name => $provider_name,
     );
     
     log_debug('APIManager', "Using native provider: $module");
@@ -6840,6 +6855,20 @@ sub _send_native_streaming {
     );
     $build_opts{temperature} = $opts{temperature} if defined $opts{temperature};
     my $request = $provider->build_request($messages, $tools, \%build_opts);
+
+    # A native provider reports credential failures separately from HTTP
+    # errors. Surface the real cause instead of sending the request
+    # unauthenticated and reporting an opaque 401.
+    if ($request && $request->{credential_error}) {
+        my $err = $request->{credential_error};
+        $err =~ s/\s+$//;
+        log_debug('APIManager', "Native provider credential error: $err");
+        return {
+            success    => 0,
+            error      => $err,
+            error_type => 'authentication',
+        };
+    }
     
     # Initialize tracking
     my $start_time = time();
@@ -6859,6 +6888,8 @@ sub _send_native_streaming {
     # Allows stashing SSE errors for proper handling after streaming completes
     my %ns = (
         _sse_error => undef,
+        _stop_reason => undef,
+        _stop_details => undef,
         model => $full_model,
     );
     
@@ -6982,6 +7013,22 @@ sub _send_native_streaming {
                     # include it. Cache reads are not counted toward ITPM and
                     # don't need to be tracked here.
                     $usage_tracking{cache_creation_input_tokens} += ($event->{cache_creation_input_tokens} // 0);
+                }
+                elsif ($type eq 'stop') {
+                    # Every native provider emits its own stop event with a
+                    # normalized stop_reason (Anthropic: end_turn/tool_use/
+                    # max_tokens/refusal/..., Google: STOP/MAX_TOKENS/...,
+                    # NVIDIA: finish_reason). It used to be dropped here and
+                    # the result hardcoded finish_reason='stop', which
+                    # reported max_tokens truncation as a clean completion and
+                    # skipped the continuation path entirely.
+                    $ns{_stop_reason} = $event->{stop_reason}
+                        if defined $event->{stop_reason} && length $event->{stop_reason};
+                    $ns{_stop_details} = $event->{stop_details}
+                        if $event->{stop_details} && ref($event->{stop_details}) eq 'HASH';
+                    # Some providers report usage on the stop event.
+                    $usage_tracking{input_tokens}  += ($event->{input_tokens} // 0);
+                    $usage_tracking{output_tokens} += ($event->{output_tokens} // 0);
                 }
             }
         });
@@ -7226,6 +7273,7 @@ sub _send_native_streaming {
                 my @retry_tool_calls;
                 my $retry_current_tool_call;
                 my $retry_token_count = 0;
+                my $retry_stop_reason;
                 my $retry_buffer = '';
                 my %retry_usage_tracking = (
                         input_tokens                => 0,
@@ -7294,6 +7342,13 @@ sub _send_native_streaming {
                                     };
                                     return;  # No content/tool_calls to extract from this chunk
                                 }
+                                elsif ($type eq 'stop') {
+                                    # Same truncation signal as the primary
+                                    # stream - without it a max_tokens retry
+                                    # would look like a completed turn.
+                                    $retry_stop_reason = $event->{stop_reason}
+                                        if defined $event->{stop_reason} && length $event->{stop_reason};
+                                }
                                 elsif ($type eq 'usage') {
                                     $retry_usage_tracking{input_tokens} += ($event->{input_tokens} // 0);
                                     $retry_usage_tracking{output_tokens} += ($event->{output_tokens} // 0);
@@ -7339,7 +7394,7 @@ sub _send_native_streaming {
                         cache_creation_input_tokens   => $retry_usage_tracking{cache_creation_input_tokens} || 0,
                         total_tokens                  => ($retry_usage_tracking{input_tokens} || 0) + ($retry_usage_tracking{output_tokens} || $retry_token_count),
                     },
-                    finish_reason => (@retry_tool_calls ? 'tool_calls' : 'stop'),
+                    finish_reason => (@retry_tool_calls ? 'tool_calls' : ($retry_stop_reason // 'stop')),
                     _self_corrected_mode => $correct_mode,  # marker for callers/debugging
                 };
                 $retry_result->{tool_calls} = \@retry_tool_calls if @retry_tool_calls;
@@ -7431,6 +7486,32 @@ sub _send_native_streaming {
 
     # Build result
     my $duration = time() - $start_time;
+    # Tool calls win: a provider can report end_turn on the same turn it
+    # emits a tool_use block, and the orchestrator must run the tools.
+    my $finish_reason = @tool_calls
+        ? 'tool_calls'
+        : ($ns{_stop_reason} // 'stop');
+
+    # A refusal arrives as HTTP 200 with empty content. Presenting an empty
+    # assistant turn tells the user nothing; name the refusal and the
+    # category instead. The explanation text comes from the API and is
+    # explicitly unstable, so it is displayed, never parsed.
+    if ($finish_reason eq 'refusal'
+        && !length($accumulated_content // '')
+        && !@tool_calls) {
+        my $details = $ns{_stop_details} || {};
+        my $category = $details->{category};
+        my $explanation = $details->{explanation};
+        my $note = '[Claude declined this request';
+        $note .= " (category: $category)" if defined $category && length $category;
+        $note .= ']';
+        $note .= ' ' . $explanation if defined $explanation && length $explanation;
+        $note .= ' Retry with a different prompt or another model.' if !$explanation;
+        $accumulated_content = $note;
+        log_debug('APIManager', "Native refusal: category=" . ($category // 'null')
+            . " explanation=" . ($explanation // 'null'));
+    }
+
     my $result = {
         success => 1, content => $accumulated_content,
         metrics => { ttft => ($first_token_time ? $first_token_time - $start_time : $duration),
@@ -7442,8 +7523,9 @@ sub _send_native_streaming {
             cache_creation_input_tokens    => $usage_tracking{cache_creation_input_tokens} || 0,
             total_tokens                   => ($usage_tracking{input_tokens} || 0) + ($usage_tracking{output_tokens} || $token_count),
         },
-        finish_reason => (@tool_calls ? 'tool_calls' : 'stop'),
+        finish_reason => $finish_reason,
     };
+    $result->{stop_details} = $ns{_stop_details} if $ns{_stop_details};
     $result->{tool_calls} = \@tool_calls if @tool_calls;
 
     # Capture thinking blocks (with signature / redacted_thinking / thoughtSignature)

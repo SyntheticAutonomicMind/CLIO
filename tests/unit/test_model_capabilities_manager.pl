@@ -198,4 +198,30 @@ subtest 'set_reasoning_mode - persists across MCM instances' => sub {
         'Learned mode persists across MCM instances');
 };
 
+subtest 'anthropic static table - offline model list' => sub {
+    my $mcm = CLIO::Core::ModelCapabilitiesManager->new(
+        cache_file => File::Temp->new(SUFFIX => '.json')->filename,
+        cache_ttl  => 3600,
+    );
+
+    my @ids = $mcm->anthropic_model_ids;
+    ok(scalar(@ids) >= 15, 'static table covers the lineup');
+    is((grep { $_ eq 'claude-sonnet-5-5' } @ids), 1,
+        'current default model is listed');
+
+    # Newest first within a family: 5-5 above 4-8, and a bare major
+    # version below its point releases.
+    my %pos = map { $ids[$_] => $_ } 0 .. $#ids;
+    ok($pos{'claude-opus-5-5'} < $pos{'claude-opus-4-8'},
+        'newer family version sorts first');
+    ok($pos{'claude-opus-4-8'} < $pos{'claude-opus-4'},
+        'point release sorts above the bare major');
+    ok($pos{'claude-sonnet-5'} < $pos{'claude-sonnet-4-5'},
+        'sonnet 5 sorts above sonnet 4.5');
+
+    # Every listed ID must resolve to a usable profile.
+    my @missing = grep { !$mcm->anthropic_model_profile($_) } @ids;
+    is_deeply(\@missing, [], 'every listed model has a capability profile');
+};
+
 done_testing();

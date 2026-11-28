@@ -9,7 +9,7 @@
 | Provider | Short Name | Auth Type | Routes |
 |----------|------------|-----------|--------|
 | **GitHub Copilot** | `github_copilot` | OAuth | Own |
-| **Anthropic** | `anthropic` | API Key | Own |
+| **Anthropic** | `anthropic` | API key, OAuth token, Workload Identity Federation | Own |
 | **OpenAI** | `openai` | API Key | Own |
 | **Google Gemini** | `google` | API Key | Own |
 | **DeepSeek** | `deepseek` | API Key | Own |
@@ -239,7 +239,125 @@ export ANTHROPIC_API_KEY=sk-ant-...your-key...
 export ANTHROPIC_CUSTOM_HEADERS='{"X-Custom-Auth":"token123"}'
 ```
 
-**Available model families:** Claude Sonnet, Claude Opus, Claude Haiku. Use `/api models` for the current list.
+Register a proxy as its own provider when you switch between it and the
+first-party API, or when you want the proxy key stored separately:
+
+```bash
+/api provider add anthropic_azure anthropic sk-proxy-... https://my-resource.services.ai.azure.com/anthropic/v1/messages
+/api set provider anthropic_azure
+/config save
+```
+
+`/api set base <url>` applies to the provider that is currently selected, so
+switch providers first if you set the base in a separate step.
+
+A custom provider alias uses its own key before any Anthropic environment
+variable, so an exported `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` is
+never sent to the proxy. If no key is configured for the alias, CLIO reports
+an authentication error rather than sending the first-party credential to a
+different operator; configure a key for the alias with
+`/api set key`. An alias that points at `api.anthropic.com` still uses the
+environment. `ANTHROPIC_BASE_URL` and `ANTHROPIC_CUSTOM_HEADERS` are
+first-party overrides too and do not apply to an alias, which has its own
+endpoint and headers. Proxies get `anthropic-version: 2023-06-01` and
+`x-api-key` unless you override either.
+
+**Authentication:**
+
+CLIO sends exactly one credential per request, chosen in this order:
+
+| Order | Source | Header sent |
+|-------|--------|-------------|
+| 1 | `ANTHROPIC_AUTH_TOKEN` environment variable | `Authorization: Bearer` |
+| 2 | `ANTHROPIC_API_KEY` environment variable | `x-api-key` |
+| 3 | Agent key from `/api set key` | `x-api-key` |
+| 4 | Workload Identity Federation | `Authorization: Bearer` |
+
+An OAuth access token (any key starting with `sk-ant-oat`) is always sent as
+`Authorization: Bearer`, whichever source it came from. Static keys are sent
+as `x-api-key` so Anthropic-compatible proxies keep working. Set
+`anthropic_auth_style` to `bearer` to send a static key as a bearer token
+instead (some gateways require it):
+
+```bash
+/config set anthropic_auth_style bearer
+```
+
+**Workload Identity Federation:**
+
+For CI and cloud workloads with no long-lived secret, CLIO exchanges an
+identity-provider JWT for a short-lived Anthropic access token using the
+RFC 7523 `jwt-bearer` grant against `/v1/oauth/token`. Configure it with
+environment variables (names match the official SDKs):
+
+```bash
+export ANTHROPIC_IDENTITY_TOKEN_FILE=/var/run/secrets/anthropic/token.jwt
+export ANTHROPIC_FEDERATION_RULE_ID=fdrl_...
+export ANTHROPIC_ORGANIZATION_ID=00000000-0000-0000-0000-000000000000
+export ANTHROPIC_SERVICE_ACCOUNT_ID=svac_...  # optional
+export ANTHROPIC_WORKSPACE_ID=wrkspc_...    # optional
+```
+
+If your platform injects the JWT as a string instead of a file, set
+`ANTHROPIC_IDENTITY_TOKEN` to the token itself. The file wins when both are
+set, because the file is the form that rotates. The federation rule decides
+which service account the token acts as, so `ANTHROPIC_SERVICE_ACCOUNT_ID` is
+only a consistency check; the exchange works without it. `ANTHROPIC_WORKSPACE_ID`
+is required when the rule is enabled for more than one workspace.
+
+The same values can live in configuration as `anthropic_identity_token_file`,
+`anthropic_identity_token`, `anthropic_federation_rule_id`,
+`anthropic_organization_id`, `anthropic_service_account_id`, and
+`anthropic_workspace_id`. The identity token file is re-read on every exchange
+(projected Kubernetes tokens rotate), and the access token is cached. A
+refresh is attempted two minutes before expiry; if that exchange fails and the
+cached token is still valid, the cached token keeps serving requests and the
+exchange is retried on the next call. Once the cached token expires, a failed
+exchange fails the request with the exchange reason instead of sending an
+unauthenticated call that returns an opaque 401.
+
+An exported `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`, and any key stored
+with `/api set key`, take precedence over federation. Anthropic documents the
+environment-key override as intentional, and CLIO keeps a stored key ahead of
+federation for the same reason: an explicitly configured credential should not
+silently stop being used. Run `/api show` to see which credential is in effect
+and remove the stored key when you migrate to federation.
+
+There is no published device authorization flow for the Claude API. The
+`ant auth login --no-browser` command in Anthropic's first-party CLI is a
+device-style prompt inside that CLI, not an OAuth device grant the API
+exposes. `ANTHROPIC_AUTH_TOKEN` and WIF are the non-interactive paths.
+
+**API version:**
+
+CLIO sends `anthropic-version: 2026-10-21` to `api.anthropic.com` and
+`anthropic-version: 2023-06-01` to any other host (proxies, gateways, Azure
+AI Foundry), because those services validate the header against the version
+they implement. Force a specific value when needed:
+
+```bash
+/config set anthropic_version 2023-06-01
+```
+
+API version `2026-10-21` rejects `temperature`, `top_p` and `top_k` on the
+Messages API. CLIO omits all three on that version. On `2023-06-01` they are
+sent, and models that reject them (Claude 4.7 and later) get none.
+
+**Model list and limits:**
+
+`/api models` reads the live catalogue from `/v1/models`. When that call is
+unavailable - no credential yet, a proxy that does not implement the
+endpoint, or the network - the current lineup comes from a built-in table
+instead of an error, so you can still pick a model. The table is also what
+supplies context and output limits for the current generation: Claude 4.6
+and later are 1,000,000 context and 131,072 output; 4.5 and earlier are
+200,000 context and 64,000 or 32,000 output. The live per-model endpoint
+wins when it answers.
+
+Per-model reasoning mode, accepted `output_config.effort` levels, and
+whether `temperature`/`top_p`/`top_k` are accepted come from the same
+table, so a model behind a proxy that publishes no metadata still gets
+the right request shape.
 
 > **Note:** Anthropic is a native API provider (not OpenAI-compatible). CLIO handles the format translation automatically.
 

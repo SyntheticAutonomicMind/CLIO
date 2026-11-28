@@ -154,11 +154,31 @@ sub handle_models {
     my @all_models;
 
     require CLIO::Providers;
-    my @providers = CLIO::Providers::list_providers();
 
-    for my $provider_name (@providers) {
-        my $provider_def = CLIO::Providers::get_provider($provider_name);
-        next unless $provider_def;
+    # Built-in providers first, then user-registered custom providers. A
+    # custom provider (e.g. an Anthropic-compatible Azure deployment
+    # registered as 'anthropic_azure') reuses its base provider's
+    # definition and supplies its own name, endpoint and key, so it gets
+    # its own sections and its models are selectable as
+    # anthropic_azure/<model>.
+    my @entries;
+    for my $name (CLIO::Providers::list_providers()) {
+        my $def = CLIO::Providers::get_provider($name);
+        push @entries, [$name, $def] if $def;
+    }
+    my %listed = map { $_->[0] => 1 } @entries;
+    if ($self->{config} && $self->{config}->can('list_custom_providers')) {
+        for my $cp ($self->{config}->list_custom_providers()) {
+            my $name = $cp->{name};
+            next if !$name || $listed{$name};
+            my $def = CLIO::Providers::get_provider($cp->{base_provider} // '');
+            next unless $def;
+            push @entries, [$name, $def];
+        }
+    }
+
+    for my $entry (@entries) {
+        my ($provider_name, $provider_def) = @$entry;
 
         my $api_key = $self->{config}->get_provider_key($provider_name);
         my $has_auth = $api_key
@@ -174,6 +194,23 @@ sub handle_models {
                 $has_auth = 1 if $api_key;
             };
             $has_auth = 0 unless $api_key;
+        }
+
+        # Anthropic credentials can come from ANTHROPIC_API_KEY,
+        # ANTHROPIC_AUTH_TOKEN or Workload Identity Federation, none of
+        # which is a stored provider key. Ask the resolver rather than
+        # reporting "no models available" to a user who is authenticated.
+        if (!$has_auth && ($provider_def->{capability_fetcher} // '') eq 'anthropic') {
+            $has_auth = eval {
+                require CLIO::Core::AnthropicAuth;
+                my $auth = CLIO::Core::AnthropicAuth->new(
+                    config        => $self->{config},
+                    api_base      => $provider_def->{api_base},
+                    api_key       => $self->{config}->get_provider_key($provider_name),
+                    provider_name => $provider_name,
+                );
+                $auth->resolve($provider_name) ? 1 : 0;
+            } // 0;
         }
 
         next unless $has_auth;
@@ -229,29 +266,59 @@ sub _fetch_provider_models {
             my $stored_base = $self->{config}->get_provider_base($provider_name);
             my $env_base = $ENV{ANTHROPIC_BASE_URL};
             my $def_base = $provider_def->{api_base} // 'https://api.anthropic.com/v1/messages';
-            my $api_base = $stored_base || $env_base || $def_base;
+            # Same precedence as CLIO::Providers::Anthropic: the documented
+            # env override applies to the built-in provider only; an alias
+            # keeps its configured endpoint.
+            my $api_base = ($provider_name eq 'anthropic' && $env_base)
+                ? $env_base
+                : ($stored_base || $def_base);
 
             # Derive the models URL: strip any path suffix and use /v1/models
             (my $base_root = $api_base) =~ s{/v\d+/.*$}{};
             my $models_url = "$base_root/v1/models";
 
             eval {
+                require CLIO::Core::AnthropicAuth;
+                require CLIO::Core::ModelCapabilitiesManager;
                 require CLIO::Compat::HTTP;
-                my $ua = CLIO::Compat::HTTP->new(timeout => 30);
-                my %headers = (
-                    'x-api-key'        => $api_key,
-                    'anthropic-version' => '2023-06-01',
-                    'Accept'           => 'application/json',
+
+                # Same credential and protocol-version rules as the chat
+                # path: bearer for OAuth/WIF, x-api-key for static keys,
+                # 2026-10-21 against the first-party API and 2023-06-01
+                # against proxies.
+                my $auth = CLIO::Core::AnthropicAuth->new(
+                    config        => $self->{config},
+                    api_base      => $api_base,
+                    api_key       => $api_key,
+                    provider_name => $provider_name,
                 );
+                my $cred    = $auth->resolve($provider_name);
+                my $version = $auth->api_version;
+
+                my $ua = CLIO::Compat::HTTP->new(timeout => 30);
+                my %headers = ('Accept' => 'application/json');
+                $headers{ $cred->{header} } = $cred->{value} if $cred;
+                $headers{'anthropic-version'} = $version;
+
                 my $resp = $ua->get($models_url, headers => \%headers);
                 if ($resp->is_success) {
                     my $data = decode_json($resp->decoded_content);
+                    my $mcm = CLIO::Core::ModelCapabilitiesManager->new(
+                        debug => $self->{debug},
+                    );
                     for my $m (@{$data->{data} || []}) {
+                        # Offline static profile: the list view must not
+                        # issue one capability request per model.
+                        my $caps = $mcm->anthropic_model_profile($m->{id}) // {};
                         push @$models, {
                             id               => $m->{id},
                             name             => $m->{display_name} || $m->{id},
-                            _context_tokens  => 200000,
-                            _output_tokens   => 32000,
+                            # A model the static table does not know yet
+                            # (returned by the API before the table is
+                            # updated) still gets the provider defaults
+                            # rather than a blank column.
+                            _context_tokens  => $caps->{context_window}    // $provider_def->{max_context_tokens},
+                            _output_tokens   => $caps->{max_output_tokens} // $provider_def->{max_output_tokens},
                             _supports_tools  => 1,
                             _supports_vision => 1,
                         };
@@ -262,6 +329,30 @@ sub _fetch_provider_models {
             };
             if ($@) {
                 log_debug('API', "Failed to fetch Anthropic models: $@");
+            }
+
+            # Offline fallback: the static table knows the current lineup,
+            # so a missing credential, a proxy without /v1/models, or a
+            # network failure still shows the user what they can select.
+            if (!@$models) {
+                my $mcm = eval {
+                    require CLIO::Core::ModelCapabilitiesManager;
+                    CLIO::Core::ModelCapabilitiesManager->new(debug => $self->{debug});
+                };
+                if ($mcm) {
+                    for my $id ($mcm->anthropic_model_ids) {
+                        my $caps = $mcm->anthropic_model_profile($id) // {};
+                        push @$models, {
+                            id               => $id,
+                            name             => $id,
+                            _context_tokens  => $caps->{context_window},
+                            _output_tokens   => $caps->{max_output_tokens},
+                            _supports_tools  => 1,
+                            _supports_vision => 1,
+                        };
+                    }
+                    log_debug('API', 'Anthropic model list served from static table');
+                }
             }
         } elsif ($provider_def->{endpoint} && $provider_def->{endpoint}{google}) {
             # Google native provider
