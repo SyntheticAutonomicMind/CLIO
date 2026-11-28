@@ -2543,7 +2543,7 @@ sub _detect_api_type_and_url {
         'dashscope-intl' => ['dashscope', 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1/models'],
         'llama.cpp'      => ['llama.cpp', 'http://localhost:8080/v1/models'],
         'lmstudio'       => ['lmstudio', 'http://localhost:1234/v1/models'],
-        'ollama-cloud'   => ['ollama-cloud', 'https://ollama.com/v1/models'],
+        'ollama_cloud'   => ['ollama_cloud', 'https://ollama.com/v1/models'],
         'openrouter'     => ['openrouter', 'https://openrouter.ai/api/v1/models'],
         'orca'           => ['orca', 'https://api.orcarouter.ai/v1/models'],
         'kilo'           => ['kilo', 'https://api.kilo.ai/api/gateway/models'],
@@ -2570,7 +2570,7 @@ sub _detect_api_type_and_url {
         'orca'           => ['orca', 'https://api.orcarouter.ai/v1/models'],
         'kilo'           => ['kilo', 'https://api.kilo.ai/api/gateway/models'],
         'minimax'        => ['minimax', 'https://api.minimax.io/v1/models'],
-        'ollama-cloud'   => ['ollama-cloud', 'https://ollama.com/v1/models'],
+        'ollama_cloud'   => ['ollama_cloud', 'https://ollama.com/v1/models'],
         'lmstudio'       => ['lmstudio', 'http://localhost:1234/v1/models'],
         'llama.cpp'      => ['llama.cpp', 'http://localhost:8080/v1/models'],
     );

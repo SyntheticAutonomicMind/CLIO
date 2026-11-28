@@ -1407,10 +1407,10 @@ sub provider_from_url {
     return 'google'         if $url =~ m{generativelanguage\.googleapis\.com}i;
     return 'openrouter'     if $url =~ m{openrouter\.ai}i;
     return 'minimax'        if $url =~ m{api\.minimax\.io}i;
-    return 'ollama-cloud'   if $url =~ m{ollama\.com}i;
+    return 'ollama_cloud'   if $url =~ m{ollama\.com}i;
     return 'deepseek'       if $url =~ m{api\.deepseek\.com}i;
     return 'anthropic'      if $url =~ m{api\.anthropic\.com}i;
-    return 'zai-coding'     if $url =~ m{api\.z\.ai.*coding}i;
+    return 'zai_coding'     if $url =~ m{api\.z\.ai.*coding}i;
     return 'zai'            if $url =~ m{api\.z\.ai}i;
     return 'nvidia'         if $url =~ m{integrate\.api\.nvidia\.com}i;
     return 'orca'            if $url =~ m{api\.orcarouter\.ai}i;

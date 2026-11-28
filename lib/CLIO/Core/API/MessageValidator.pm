@@ -168,7 +168,7 @@ sub validate_and_truncate {
         # API base is treated as local inference.
         my $resolved_provider = $provider;
         if (!$resolved_provider && $api_base && $api_base =~ m{^https?://[^/]+:[0-9]+/}i
-            && CLIO::Providers::provider_from_url($api_base) eq '') {
+            && !defined CLIO::Providers::provider_from_url($api_base)) {
             # Unrecognized LAN URL with explicit port - sentinel value;
             # any local_inference provider would work, but we use
             # the local registry value to pick the smaller window.

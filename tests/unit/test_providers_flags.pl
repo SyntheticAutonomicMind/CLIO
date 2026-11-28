@@ -153,7 +153,7 @@ for my $name (@CLOUD_NAMES) {
     is(provider_from_url('https://api.z.ai/api/paas/v4/models'),    'zai',            'Z.AI URL');
     is(provider_from_url('https://integrate.api.nvidia.com/v1'),     'nvidia',         'NVIDIA URL');
     is(provider_from_url('https://openrouter.ai/api/v1/models'),     'openrouter',     'OpenRouter URL');
-    is(provider_from_url('https://ollama.com/v1/models'),           'ollama-cloud',   'Ollama Cloud URL');
+    is(provider_from_url('https://ollama.com/v1/models'),           'ollama_cloud',   'Ollama Cloud URL');
     is(provider_from_url('https://dashscope.aliyuncs.com/compatible-mode/v1/models'),
        'dashscope',
        'DashScope URL');

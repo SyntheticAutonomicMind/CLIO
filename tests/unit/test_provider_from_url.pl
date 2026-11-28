@@ -27,7 +27,7 @@ subtest 'standard API providers' => sub {
         'OpenRouter detected');
     is(provider_from_url('https://api.minimax.io/v1/chat/completions'), 'minimax',
         'MiniMax detected');
-    is(provider_from_url('https://ollama.com/v1/chat/completions'), 'ollama-cloud',
+    is(provider_from_url('https://ollama.com/v1/chat/completions'), 'ollama_cloud',
         'Ollama Cloud detected');
     is(provider_from_url('https://api.deepseek.com/v1'), 'deepseek',
         'DeepSeek detected');
@@ -35,7 +35,7 @@ subtest 'standard API providers' => sub {
         'Anthropic detected');
     is(provider_from_url('https://api.z.ai/api/paas/v4'), 'zai',
         'Z.AI detected');
-    is(provider_from_url('https://api.z.ai/api/coding/paas/v4'), 'zai-coding',
+    is(provider_from_url('https://api.z.ai/api/coding/paas/v4'), 'zai_coding',
         'Z.AI Coding Plan detected');
     is(provider_from_url('https://integrate.api.nvidia.com/v1'), 'nvidia',
         'NVIDIA detected');
