@@ -13,7 +13,7 @@ use CLIO::Util::JSONRepair qw(repair_malformed_json);
 use CLIO::Util::JSON qw(encode_json decode_json safe_decode_json safe_encode_json);
 use CLIO::Session::ToolResultStore;
 use CLIO::Logging::ToolLogger;
-use CLIO::Security::SecretRedactor qw(DEFAULT_REDACT_LEVEL redact redact_any);
+use CLIO::Security::SecretRedactor qw(DEFAULT_REDACT_LEVEL redact redact_any redact_known_secrets);
 use Storable qw(dclone);
 use Time::HiRes qw(time);
 
@@ -486,7 +486,9 @@ sub execute_tool {
         if ($redact_level ne 'off' && defined $output) {
             $output = redact($output, level => $redact_level);
         }
-        
+
+        $output = $self->_scrub_configured_credentials($output, $redact_level);
+
         # Store the raw output before potential truncation by ToolResultStore
         my $raw_output = $output;
         
@@ -954,6 +956,49 @@ sub _get_redact_level {
 
     # Default
     return DEFAULT_REDACT_LEVEL;
+}
+
+=head2 _scrub_configured_credentials($output, $level)
+
+Replace every exact occurrence of a configured credential in tool output
+with a labelled token. Returns C<$output> unchanged when there is nothing
+to do.
+
+    $output = $self->_scrub_configured_credentials($output, $level);
+
+C<redact()> matches key I<shapes>. A shape only gets matched once someone
+has described it, and providers introduce new formats regularly, so a key
+that matches no pattern passes straight through a level that promises to
+redact API keys. A configured value is known exactly, so matching it
+exactly cannot miss regardless of format.
+
+The level decides, via the redactor's own table, rather than a hardcoded
+level name. That keeps C<api_permissive> doing what it exists to do - let
+the agent work with API keys - and keeps C<off> an honest opt-out. Forcing
+a stronger level here would silently break both.
+
+Short configured values are skipped by
+L<CLIO::Security::SecretRedactor/redact_known_secrets>. A local provider
+whose key is C<1234> would otherwise rewrite every 1234 in a tool result.
+
+=cut
+
+sub _scrub_configured_credentials {
+    my ($self, $output, $level) = @_;
+    return $output unless defined $output && length $output;
+    return $output
+        unless CLIO::Security::SecretRedactor->level_redacts_api_keys($level);
+    return $output unless $self->{config};
+
+    my %secrets = eval { $self->{config}->credential_values };
+    return $output unless %secrets;
+
+    my ($scrubbed, $hits) = redact_known_secrets($output, secrets => \%secrets);
+    return $output unless $hits;
+
+    log_debug('ToolExecutor',
+        "Scrubbed $hits configured credential occurrence(s) from tool output");
+    return $scrubbed;
 }
 
 1;

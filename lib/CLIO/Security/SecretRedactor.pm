@@ -9,7 +9,7 @@ use utf8;
 use Exporter 'import';
 use CLIO::Core::Logger qw(log_debug);
 
-our @EXPORT_OK = qw(redact redact_any get_redactor DEFAULT_REDACT_LEVEL);
+our @EXPORT_OK = qw(redact redact_any redact_known_secrets find_known_secrets get_redactor DEFAULT_REDACT_LEVEL MIN_SECRET_LENGTH);
 
 =encoding UTF-8
 
@@ -92,6 +92,17 @@ my %VALID_LEVELS = map { $_ => 1 } qw(strict standard api_permissive pii off);
 # ToolExecutor._get_redact_level() and Config.DEFAULT_CONFIG should both
 # reference this constant rather than hardcoding their own defaults.
 use constant DEFAULT_REDACT_LEVEL => 'standard';
+
+# Shortest configured value that redact_known_secrets() will substitute.
+#
+# The literal scrub replaces exact occurrences of a configured credential,
+# so a short configured value is indistinguishable from ordinary text: a
+# local provider whose key is "1234" would otherwise rewrite every 1234 in
+# a tool result (ports, ids, hex fragments, line counts). 20 matches the
+# lower bound already used by the API-key patterns below, and every real
+# vendor key in circulation is longer. A caller that genuinely holds a
+# short credential can lower the floor per call with min_length => N.
+use constant MIN_SECRET_LENGTH => 20;
 
 #
 # === PATTERN CATEGORIES ===
@@ -299,6 +310,32 @@ sub get_level {
     return $self->{level};
 }
 
+=head2 level_redacts_api_keys
+
+Arguments: $level (string)
+Returns: 1 if that level's policy redacts API keys and tokens, else 0.
+
+    my $scrub = CLIO::Security::SecretRedactor->level_redacts_api_keys($level);
+
+Lets a caller strengthen its handling of credentials without inventing a
+second, drifting copy of the level table. A literal scrub driven by this
+answer enforces the same policy the level already states - it just matches
+exact values instead of shapes. Callers that hardcode a level instead will
+silently break C<api_permissive>, whose entire purpose is letting the agent
+work with API keys.
+
+C<off> and C<pii> return 0: C<off> is an explicit opt-out, and C<pii>
+never claimed to cover credentials.
+
+=cut
+
+sub level_redacts_api_keys {
+    my ($class, $level) = @_;
+    return 0 unless defined $level && $VALID_LEVELS{$level};
+    my $categories = $LEVEL_CATEGORIES{$level} // [];
+    return (grep { $_ eq 'api_keys' } @$categories) ? 1 : 0;
+}
+
 =head2 get_valid_levels
 
 Get list of valid redaction levels.
@@ -358,6 +395,134 @@ sub redact {
     
     my $redactor = get_redactor();
     return $redactor->redact_text($text, %opts);
+}
+
+=head2 redact_known_secrets
+
+Arguments: $text (string), secrets => { label => value, ... }, plus
+optionally C<min_length> (default L</MIN_SECRET_LENGTH>) and
+C<redaction_text> (default C<[REDACTED:label]>).
+Returns: $text with every exact occurrence of every supplied value
+replaced. Also returns the number of substitutions made in list context.
+
+    my $safe = redact_known_secrets($out, secrets => {
+        openrouter => $config->get_provider_key('openrouter'),
+    });
+    my ($safe, $hits) = redact_known_secrets($out, secrets => \%pairs);
+
+Literal substitution rather than pattern matching. The pattern approach
+in L</redact> can only catch key shapes someone has already described,
+and vendors change shapes; a configured value is known exactly, so
+matching it exactly cannot miss. This is what makes a value safe even
+when it does not look like a key.
+
+Two properties matter for correctness:
+
+=over 4
+
+=item * Values shorter than C<min_length> are skipped. A configured value
+of four characters is also a plausible port number, so substituting it
+would corrupt ordinary tool output. See L</MIN_SECRET_LENGTH>.
+
+=item * Substitution runs longest value first. Where one configured value
+is a substring of another, the longer one has to go first or its tail
+survives inside the shorter one's replacement.
+
+=back
+
+Whitespace-only and empty values are skipped for the same reason a short
+one is. The comparison is exact and case-sensitive: credentials are.
+
+An undef C<$text> is returned as undef rather than as an empty string.
+Callers such as the tool executor branch on C<defined> to distinguish "no
+output" from "empty output", and inventing a string here would collapse
+that distinction. This differs from L</redact>, which returns C<''>.
+
+This function does not consult configuration and does not apply level
+policy - it substitutes only what the caller hands it. Deciding which
+values qualify, and when, belongs to the caller.
+
+=cut
+
+sub redact_known_secrets {
+    my ($text, %opts) = @_;
+    return wantarray ? ($text, 0) : $text
+        unless defined $text && length $text;
+
+    my $secrets = $opts{secrets};
+    return wantarray ? ($text, 0) : $text
+        unless ref $secrets eq 'HASH' && %$secrets;
+
+    my $min     = $opts{min_length} // MIN_SECRET_LENGTH;
+    my $default = $opts{redaction_text};
+
+    # Longest first so a value contained in another does not leave a tail.
+    my @pairs;
+    for my $label (keys %$secrets) {
+        my $value = $secrets->{$label};
+        next unless defined $value && length $value;
+        next if $value =~ /\A\s*\z/;
+        next if length($value) < $min;
+        push @pairs, [ $label, $value ];
+    }
+    @pairs = sort { length($b->[1]) <=> length($a->[1]) } @pairs;
+
+    my $hits = 0;
+    my $result = $text;
+    for my $pair (@pairs) {
+        my ($label, $value) = @$pair;
+        my $token = $default // "[REDACTED:$label]";
+        # \Q...\E: the value is data, not a pattern. A key containing a
+        # metacharacter must match itself, not compile.
+        my $n = ($result =~ s/\Q$value\E/$token/g);
+        $hits += $n || 0;
+    }
+
+    return wantarray ? ($result, $hits) : $result;
+}
+
+=head2 find_known_secrets
+
+Arguments: $text (string), secrets => { label => value, ... }, plus
+optionally C<min_length> (default L</MIN_SECRET_LENGTH>).
+Returns: List of labels whose value occurs in $text, no repeats. Empty
+list when nothing matches.
+
+    my @leaking = find_known_secrets($body, secrets => \%configured);
+
+The detection counterpart to L</redact_known_secrets>: same value rules
+(short and whitespace-only values ignored), but it reports rather than
+rewrites. Used where substitution would be wrong because the text is
+already assembled and about to be sent - silently editing a request the
+caller constructed would produce a payload that does not match what the
+caller intended to send, and the caller would never know.
+
+Ordering is by descending value length, so a report names the most
+specific label rather than a short value that happens to sit inside it.
+
+=cut
+
+sub find_known_secrets {
+    my ($text, %opts) = @_;
+    return () unless defined $text && length $text;
+
+    my $secrets = $opts{secrets};
+    return () unless ref $secrets eq 'HASH' && %$secrets;
+
+    my $min = $opts{min_length} // MIN_SECRET_LENGTH;
+
+    my @found;
+    my %seen;
+    for my $pair (sort { length($b->[1]) <=> length($a->[1]) }
+        grep { defined $_->[1] && length $_->[1] && $_->[1] !~ /\A\s*\z/ }
+        map { [ $_, $secrets->{$_} ] } keys %$secrets) {
+        my ($label, $value) = @$pair;
+        next if length($value) < $min;
+        next if $seen{$label}++;
+        push @found, $label if index($text, $value) >= 0;
+    }
+
+    return @found;
 }
 
 =head2 redact_text

@@ -1089,6 +1089,45 @@ sub set_provider {
     return 1;
 }
 
+=head2 credential_values
+
+Return every configured credential as C<< label => value >> pairs, for
+literal scrubbing of text that is about to leave the process.
+
+    my %secrets = $config->credential_values;
+
+Covers the flat C<api_key> plus every entry in the per-provider
+C<api_keys> hash. Custom provider aliases keep their keys in the same
+hash under the alias name, so they need no separate pass; the alias name
+is the label, which is what makes a hit readable in a log line.
+
+Values are returned exactly as stored. Length filtering and substitution
+are the caller's decision - see
+L<CLIO::Security::SecretRedactor/redact_known_secrets>.
+
+Returns: Hash of label => value. Empty hash when nothing is configured.
+
+=cut
+
+sub credential_values {
+    my ($self) = @_;
+
+    my %out;
+    my $cfg = $self->{config} || {};
+
+    my $flat = $cfg->{api_key};
+    $out{'api_key'} = $flat if defined $flat && length $flat;
+
+    my $keys = $cfg->{api_keys} || {};
+    for my $provider (keys %$keys) {
+        my $v = $keys->{$provider};
+        next unless defined $v && length $v;
+        $out{$provider} = $v;
+    }
+
+    return %out;
+}
+
 =head2 get_provider_key($provider)
 
 Get the API key for a specific provider from per-provider storage.
