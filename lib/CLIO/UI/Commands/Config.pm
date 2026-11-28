@@ -201,6 +201,7 @@ sub _display_config_help {
     $self->display_key_value("terminal_passthrough", "Force direct terminal access", 25);
     $self->display_key_value("terminal_autodetect", "Auto-detect interactive commands", 25);
     $self->display_key_value("redact_level", "Redaction level: strict|standard|api_permissive|pii|off (default: standard)", 25);
+    $self->display_key_value("block_credential_egress", "Refuse requests whose body contains a configured API key (default: on)", 25);
     $self->display_key_value("security_level", "Command security: relaxed|standard|strict", 25);
     $self->display_key_value("sanitize_mode", "Text filter: strict|relaxed", 25);
     $self->display_key_value("enable_subagents", "Enable/disable sub-agent spawning (on/off)", 25);
@@ -230,6 +231,7 @@ sub _display_config_help {
     $self->display_command_row("/config set theme photon", "Use photon theme", 35);
     $self->display_command_row("/config workdir ~/projects", "Change working directory", 35);
     $self->display_command_row("/config set redact_level api_permissive", "Allow API keys in agent output", 35);
+    $self->display_command_row("/config set block_credential_egress off", "Send requests even if a configured key is in the body", 35);
     $self->display_command_row("/config set security_level strict", "Prompt for all risky commands", 35);
     $self->display_command_row("/config set sanitize_mode relaxed", "Quiet filtering for binary data work", 35);
     $self->display_command_row("/config set enable_subagents off", "Disable sub-agent tool", 35);
@@ -266,7 +268,7 @@ sub _handle_config_set {
     
     unless ($key) {
         $self->display_error_message("Usage: /config set <key> <value>");
-        $self->writeline("Keys: style, theme, show_banner, working_directory, terminal_passthrough, terminal_autodetect, redact_level, security_level, sanitize_mode, enable_subagents, enable_remote, auto_discover_skills, session_replay, session_replay_max", markdown => 0);
+        $self->writeline("Keys: style, theme, show_banner, working_directory, terminal_passthrough, terminal_autodetect, redact_level, block_credential_egress, security_level, sanitize_mode, enable_subagents, enable_remote, auto_discover_skills, session_replay, session_replay_max", markdown => 0);
         return;
     }
     
@@ -284,6 +286,7 @@ sub _handle_config_set {
         terminal_passthrough => 1,
         terminal_autodetect => 1,
         redact_level => 1,
+        block_credential_egress => 1,
         security_level => 1,
         sanitize_mode => 1,
         enable_subagents => 1,
@@ -329,6 +332,33 @@ sub _handle_config_set {
         return;
     }
     
+    # Handle block_credential_egress
+    if ($key eq 'block_credential_egress') {
+        if ($value =~ /^(true|1|yes|on)$/i) {
+            $value = 1;
+        } elsif ($value =~ /^(false|0|no|off)$/i) {
+            $value = 0;
+        } else {
+            $self->display_error_message("Invalid boolean value for $key: $value");
+            $self->writeline("Use: true/false, 1/0, yes/no, on/off", markdown => 0);
+            return;
+        }
+
+        $self->{config}->set($key, $value);
+        $self->{config}->save();
+
+        if ($value) {
+            $self->display_system_message(
+                "Credential egress check enabled: requests whose body contains a configured API key are refused");
+        } else {
+            $self->display_system_message(
+                "Credential egress check disabled: configured keys in a request body will be logged and sent");
+            $self->display_info_message(
+                "WARNING: this is the check that keeps a copied key from reaching an aggregator endpoint");
+        }
+        return;
+    }
+
     # Handle security_level
     if ($key eq 'security_level') {
         my %valid_levels = map { $_ => 1 } qw(relaxed standard strict);

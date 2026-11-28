@@ -111,6 +111,9 @@ use constant DEFAULT_CONFIG => {
     session_replay_max => 100,  # Max messages to replay before pagination (0 = no limit)
     # Security configuration
     redact_level => DEFAULT_REDACT_LEVEL, # Redaction level: strict, standard, api_permissive, pii, off
+    # Refuse to transmit a request body that contains a configured
+    # credential. 1 = block and surface the label, 0 = log and send.
+    block_credential_egress => 1,
     # Command security analysis level
     security_level => 'standard',  # Command security: relaxed, standard, strict (default: standard)
     # Text sanitizer mode: strict (warn on invisible char injection), relaxed (filter silently)

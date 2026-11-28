@@ -49,6 +49,7 @@ use CLIO::Core::API::MessageValidator qw(
 use CLIO::Core::API::PayloadSanitizer qw(sanitize_payload);
 use CLIO::Core::API::ResponseHandler;
 use CLIO::Util::TextSanitizer qw(sanitize_text);
+use CLIO::Security::SecretRedactor qw(find_known_secrets);
 use CLIO::UI::Terminal qw(ui_char);
 use CLIO::Core::RateLimiter;
 use CLIO::Util::CABundle;
@@ -4056,6 +4057,16 @@ sub _prepare_api_request {
     my $json = $self->_encode_payload_json($payload, $is_streaming);
     return { error_result => $json } if ref($json) eq 'HASH' && !$json->{success};
 
+    # Last look before the body leaves the process.
+    if (my $err = $self->_credential_egress_guard($json, 'chat request')) {
+        return { error_result => {
+            success   => 0,
+            error     => $err,
+            retryable => 0,
+            error_type => 'credential_egress_blocked',
+        } };
+    }
+
     # Create HTTP client with appropriate timeout for the provider tier.
     # The slow tier is derived from this request's output budget, so a local
     # model that legitimately runs for 15+ minutes is not cut off and
@@ -4141,6 +4152,67 @@ sub _encode_payload_json {
     $self->record_payload_stats(length($json));
 
     return $json;
+}
+
+=head2 _credential_egress_guard($body, $what)
+
+Check a serialized request body for configured credentials before it is
+sent. Returns an error message when the request must not go out, or undef
+when it may proceed.
+
+    if (my $err = $self->_credential_egress_guard($json, 'chat request')) {
+        return { success => 0, error => $err };
+    }
+
+A credential belongs in a header. When one appears in a body it arrived
+there by accident - copied from a config dump, echoed by a tool result
+that is now part of the conversation, or interpolated into a message.
+Sending it hands the key to whoever terminates the connection, which for
+an aggregator model is a third party rather than the provider configured
+locally.
+
+Detection only, never rewriting. By this point the body is the exact bytes
+about to be transmitted; substituting inside it would send a payload that
+differs from the one the caller assembled, and a provider that rejects it
+would be debugged against a request nobody wrote. The caller is told which
+label matched and gets to decide.
+
+C<block_credential_egress> is on by default. Set to 0 to log and send.
+The scan is a handful of literal substring searches over a string that was
+just built in memory, so it costs nothing measurable and needs no
+allowlist: no provider puts an API key in a request body.
+
+=cut
+
+sub _credential_egress_guard {
+    my ($self, $body, $what) = @_;
+    return undef unless defined $body && length $body;
+    return undef unless $self->{config};
+
+    my %secrets = eval { $self->{config}->credential_values };
+    return undef unless %secrets;
+
+    my @leaking = eval { find_known_secrets($body, secrets => \%secrets) };
+    return undef unless @leaking;
+
+    my $labels = join(', ', sort @leaking);
+    my $block  = $self->{config}->get('block_credential_egress');
+    $block = 1 unless defined $block;
+
+    if (!$block) {
+        log_warning('APIManager',
+            "Credential(s) present in outgoing $what body but block_credential_egress is off: $labels");
+        return undef;
+    }
+
+    log_warning('APIManager',
+        "Blocked $what containing configured credential(s): $labels");
+    return "Refusing to send $what: its body contains what looks like a "
+         . "configured API key ($labels). Credentials belong in a request "
+         . "header, so this is almost certainly accidental. Nothing was "
+         . "sent. Check whether a key was copied into the conversation or "
+         . "a config file was read into context. To send anyway, set "
+         . "block_credential_egress to 0.";
 }
 
 # Log JSON encoding/validation errors to /tmp/clio_json_errors.log
@@ -6869,6 +6941,18 @@ sub _send_native_streaming {
             error_type => 'authentication',
         };
     }
+
+    # Same check as the OpenAI-compatible path: a native body is assembled
+    # by the provider module, so it needs its own look before sending.
+    if ($request) {
+        my $err = $self->_credential_egress_guard($request->{body}, 'native request');
+        return {
+            success    => 0,
+            error      => $err,
+            retryable  => 0,
+            error_type => 'credential_egress_blocked',
+        } if $err;
+    }
     
     # Initialize tracking
     my $start_time = time();
@@ -7280,6 +7364,16 @@ sub _send_native_streaming {
                         output_tokens               => 0,
                         cache_creation_input_tokens => 0,
                     );
+
+                # Rebuilt body, so it gets the same check as the first one.
+                if (my $err = $self->_credential_egress_guard($request_retry->{body}, 'native retry request')) {
+                    return {
+                        success    => 0,
+                        error      => $err,
+                        retryable  => 0,
+                        error_type => 'credential_egress_blocked',
+                    };
+                }
 
                 my $retry_response;
                 eval {

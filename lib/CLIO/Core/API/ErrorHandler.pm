@@ -108,6 +108,7 @@ my %ROUTING_ERROR_LABELS = (
     'auth_error'              => ['Auth Error',                 401],
     'content_filter'          => ['Content Filtered',           400],
     'param_conflict'          => ['Parameter Conflict',         400],
+    'credential_egress_blocked' => ['Credential In Request Body', 400],
 );
 
 =head2 _routing_error_label($api_response)
@@ -208,6 +209,13 @@ sub _routing_should_skip {
     # bails with a clear "try a larger model" message instead of a silent
     # 30-attempt exhaustion loop.
     return 1 if $error_type eq 'token_limit_exceeded';
+
+    # A request blocked for carrying a configured credential in its body will
+    # be blocked identically on every candidate - the body does not change
+    # when the model does, and the credential is in the conversation, not in
+    # the endpoint. Cycling the route just re-blocks up to route_max_attempts
+    # times and buries the actual instruction under routing noise.
+    return 1 if $error_type eq 'credential_egress_blocked';
 
     # Weekly/monthly usage caps - per-account, not per-model, and
     # the wait would be hours/days, not seconds.
