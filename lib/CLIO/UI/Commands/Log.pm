@@ -92,8 +92,12 @@ sub handle_log_command {
     
     my $subcommand = $args[0] || '';
     
+    # /log help
+    if ($subcommand eq 'help' || $subcommand eq '?' || $subcommand eq '-h' || $subcommand eq '--help') {
+        $self->_show_help();
+    }
     # /log filter <tool>
-    if ($subcommand eq 'filter' && $args[1]) {
+    elsif ($subcommand eq 'filter' && $args[1]) {
         $self->display_tool_log_filter($args[1]);
     }
     # /log search <pattern>
@@ -112,6 +116,25 @@ sub handle_log_command {
         }
         $self->display_tool_log_recent($count);
     }
+}
+
+=head2 _show_help
+
+Print the /log subcommands.
+
+=cut
+
+sub _show_help {
+    my ($self) = @_;
+
+    $self->display_command_header("LOG");
+    $self->display_section_header("COMMANDS");
+    $self->display_command_row("/log [N]", "Last N operations (default: 20)", 30);
+    $self->display_command_row("/log session", "Operations from this session", 30);
+    $self->display_command_row("/log filter <tool>", "Operations for one tool", 30);
+    $self->display_command_row("/log search <pattern>", "Search operation output", 30);
+    $self->display_command_row("/log help", "Show this help", 30);
+    $self->writeline("", markdown => 0);
 }
 
 =head2 display_tool_log_recent($count)

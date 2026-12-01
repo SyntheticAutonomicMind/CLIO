@@ -179,7 +179,24 @@ sub execute_command {
     # but not on silent CPU work.
     my $timeout = $params->{timeout} || 300;
     my $passthrough = $params->{passthrough} || 0;
-    
+
+    # config: terminal_passthrough forces every command through the TTY;
+    # terminal_autodetect promotes full-screen interactive commands on its
+    # own. Both keys existed in /config with no reader, so setting them
+    # changed nothing.
+    if (!$passthrough) {
+        my $config = ($context && $context->{config}) ? $context->{config} : undef;
+        if ($config) {
+            $passthrough = 1 if $config->get('terminal_passthrough');
+            if (!$passthrough
+                && $config->get('terminal_autodetect')
+                && _is_interactive_command($command)
+                && -t STDIN && -t STDOUT) {
+                $passthrough = 1;
+            }
+        }
+    }
+
     # Get working directory from params first, then from session context, then default to '.'
     my $working_dir = $params->{working_directory};
     if (!$working_dir && $context && $context->{session} && $context->{session}->{state}) {
@@ -1349,6 +1366,51 @@ sub _passthrough_wrap {
     my ($command, $log_file) = @_;
     my $escaped_log = _shell_escape($log_file);
     return "{ $command\n} 2>&1 | tee $escaped_log";
+}
+
+=head2 _is_interactive_command (Internal)
+
+True when a command's program is a full-screen tool that cannot run
+without a terminal.
+
+Deliberately narrow. Commands that merely *can* be interactive are not
+listed: "git commit" without -m opens an editor, but the same word also
+covers the normal "-m" form the agent uses, and promoting it would block
+an ordinary commit behind a TTY. Same reasoning for ssh, mysql, and
+sqlite3 - they are usually invoked with a command argument and exit.
+
+Arguments: $command - the shell command line
+Returns: 1 when the first program needs a TTY, 0 otherwise
+
+=cut
+
+my %CLIO_INTERACTIVE_COMMANDS = map { $_ => 1 } qw(
+    vi vim nvim view emacs nano pico joe micro
+    less more most
+    man
+    top htop btop atop
+    screen tmux
+    gpg
+);
+
+sub _is_interactive_command {
+    my ($command) = @_;
+    return 0 unless defined $command && length $command;
+
+    my $cmd = $command;
+    $cmd =~ s/^\s+//;
+
+    # Peel off wrappers so "sudo vim x" and "FOO=1 less f" resolve to the
+    # program that actually owns the terminal.
+    $cmd =~ s/^[A-Za-z_][A-Za-z0-9_]*=\S+\s+//;
+    $cmd =~ s/^sudo\s+(?:-\S+\s+)*//;
+    $cmd =~ s/^command\s+//;
+
+    my ($prog) = $cmd =~ /^([^\s;|&]+)/;
+    return 0 unless defined $prog;
+
+    $prog =~ s{.*/}{};
+    return $CLIO_INTERACTIVE_COMMANDS{$prog} ? 1 : 0;
 }
 
 =head2 _write_stdin_file (Internal)

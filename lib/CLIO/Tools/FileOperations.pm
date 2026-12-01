@@ -2332,7 +2332,7 @@ sub write_file {
             # Truncate-and-write mode: atomic write via temp + rename. The
             # temp-file approach guarantees we never leave a half-written
             # file behind if the rename fails midway.
-            my $mode = $self->_get_file_mode($path, $content);
+            my $mode = $self->_get_file_mode($path, $content, $context);
             my ($fh, $temp_path) = $self->_secure_open($path, $mode, $context);
             print $fh $content;
             $self->_secure_close($fh, $temp_path, $path, $context);
@@ -2438,7 +2438,7 @@ sub replace_string {
         $content =~ s/\Q$old_string\E/$new_string/g;
         
         # Write back using atomic write pattern
-        my $mode = $self->_get_file_mode($path);
+        my $mode = $self->_get_file_mode($path, undef, $context);
         my ($write_fh, $temp_path) = $self->_secure_open($path, $mode, $context);
         print $write_fh $content;
         $self->_secure_close($write_fh, $temp_path, $path, $context);
@@ -2676,7 +2676,7 @@ sub insert_at_line {
         splice @lines, $line_number - 1, 0, $content;
         
         # Write back using atomic write pattern
-        my $mode = $self->_get_file_mode($path);
+        my $mode = $self->_get_file_mode($path, undef, $context);
         my ($write_fh, $temp_path) = $self->_secure_open($path, $mode, $context);
         print $write_fh @lines;
         $self->_secure_close($write_fh, $temp_path, $path, $context);
@@ -3239,22 +3239,26 @@ sub _prompt_overwrite_confirmation {
 
 =head2 _get_umask
 
-Get the current umask for file/directory operations from config.
+Get the file-creation umask from config.
 
-Returns: umask value as octal integer (e.g., 0022, 0077)
+The config value is stored as an integer (0022 octal is 18 decimal).
+A string of octal digits is accepted for hand-edited config files.
+
+Returns: umask value as an integer
 
 =cut
 
 sub _get_umask {
     my ($self, $context) = @_;
 
-    # Get from config if available
     if ($context && $context->{config}) {
         my $umask = $context->{config}->get('file_umask');
-        return $umask if defined $umask;
+        if (defined $umask) {
+            return oct($umask) if !ref($umask) && $umask =~ /^[0-7]{2,4}$/ && $umask =~ /^0/;
+            return $umask;
+        }
     }
 
-    # Fall back to process umask
     return umask();
 }
 
@@ -3264,18 +3268,20 @@ Determine the appropriate permission mode for a file.
 
 For existing files: preserves current permissions, clamped to remove
 group-write/world-write bits for safety.
-For new files: returns 0644 for regular files, 0755 for scripts.
+For new files: returns 0644 for regular files, 0755 for scripts, with
+the configured file_umask applied.
 
 Parameters:
   - path: File path
   - content: File content (used to detect scripts for new files)
+  - context: Execution context (optional; supplies file_umask)
 
 Returns: Permission mode as octal integer
 
 =cut
 
 sub _get_file_mode {
-    my ($self, $path, $content) = @_;
+    my ($self, $path, $content, $context) = @_;
 
     # Existing file: preserve its current permissions, but clamp to prevent
     # preserving overly permissive modes (e.g. 0666 world-writable or
@@ -3305,7 +3311,11 @@ sub _get_file_mode {
         $is_script = 1;
     }
 
-    return $is_script ? 0755 : 0644;
+    # New file: apply the configured umask. The default 0022 leaves
+    # 0644/0755 unchanged; a restrictive 0077 produces 0600/0700.
+    my $base = $is_script ? 0755 : 0644;
+    my $umask = $self->_get_umask($context);
+    return $base & ~$umask;
 }
 
 =head2 _secure_open

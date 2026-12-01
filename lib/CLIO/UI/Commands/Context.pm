@@ -89,15 +89,31 @@ sub handle_context_command {
     elsif ($action eq 'remove' || $action eq 'rm') {
         $self->_remove_context_file(@args);
     }
+    elsif ($action eq 'help' || $action eq '?' || $action eq '-h' || $action eq '--help') {
+        $self->_show_help();
+    }
     else {
         $self->display_error_message("Unknown action: $action");
-        $self->writeline("", markdown => 0);
-        $self->writeline("Usage:", markdown => 0);
-        $self->writeline("  /context add <file>      - Add file to context", markdown => 0);
-        $self->writeline("  /context list            - List all context files", markdown => 0);
-        $self->writeline("  /context remove <file|#> - Remove file from context", markdown => 0);
-        $self->writeline("  /context clear           - Clear all context files", markdown => 0);
+        $self->_show_help();
     }
+}
+
+=head2 _show_help
+
+Print the command list. Called for "/context help" and for unknown actions.
+
+=cut
+
+sub _show_help {
+    my ($self) = @_;
+
+    $self->display_command_header("CONTEXT");
+    $self->display_section_header("COMMANDS");
+    $self->display_command_row("/context add <file>", "Add file to context", 32);
+    $self->display_command_row("/context list", "List all context files", 32);
+    $self->display_command_row("/context remove <file|#>", "Remove file from context", 32);
+    $self->display_command_row("/context clear", "Clear all context files", 32);
+    $self->writeline("", markdown => 0);
 }
 
 =head2 _add_context_file(@args)

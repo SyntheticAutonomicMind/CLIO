@@ -13,6 +13,7 @@ use CLIO::Core::Logger qw(log_debug log_warning);
 use CLIO::Util::JSON qw(decode_json);
 use CLIO::Providers qw(provider_exists);
 use CLIO::Util::DisplayWidth qw(pad_to display_width);
+use CLIO::Core::APISettings;
 
 =head1 NAME
 
@@ -56,13 +57,30 @@ sub handle_set {
     $setting = lc($setting || '');
 
     unless ($setting) {
-        $self->display_error_message("Usage: /api set <setting> <value>");
-        $self->writeline("Settings: model, provider, base, key, serpapi_key, search_engine, search_provider", markdown => 0);
+        $self->_display_settable_settings();
         return;
     }
 
+    # The settings table is the single source for accepted names. It
+    # replaced a hand-maintained list here, a different hand-maintained
+    # list in /api help, and a third in tab completion - all three had
+    # drifted.
+    my $spec = CLIO::Core::APISettings::lookup($setting);
+    unless ($spec) {
+        $self->display_error_message("Unknown setting: $setting");
+        $self->_display_settable_settings();
+        return;
+    }
+    $setting = $spec->{name};
+
+    if ($session_only && !$spec->{session}) {
+        $self->display_system_message("Note: '$setting' is stored globally (--session ignored)");
+    }
+
     unless (defined $value && $value ne '') {
-        $self->display_error_message("Usage: /api set $setting <value>");
+        $self->display_error_message("Usage: /api set $setting $spec->{usage}");
+        $self->writeline("  Valid values: " . join(', ', @{$spec->{values}}), markdown => 0)
+            if $spec->{values};
         return;
     }
 
@@ -142,6 +160,16 @@ sub handle_set {
                 $self->writeline("Valid values: low, medium, high, xhigh, max (xhigh and max require Anthropic 4.6+ adaptive)", markdown => 0);
             }
             return;
+        }
+        if ($schema && ($schema->{mode} // '') eq 'disabled') {
+            # Accepting the value silently implied it reached the model.
+            # It does not: local inference servers take no reasoning
+            # params. Kept so it applies if the user switches providers.
+            $self->display_warning_message(
+                "Provider does not send reasoning parameters. "
+                . "Stored 'thinking_effort=$level' for when you switch to a "
+                . "provider that does; it has no effect on llama.cpp, LM Studio, or Ollama."
+            );
         }
         if ($session_only) {
             $self->_write_session_override('thinking_effort', $level);
@@ -260,8 +288,44 @@ sub handle_set {
         $self->_set_max_iterations($value, $session_only);
     }
     else {
-        $self->display_error_message("Unknown setting: $setting");
-        $self->writeline("Valid settings: model, provider, base, key, thinking, thinking_effort, thinking_mode, temperature, top_p, top_k, github_pat, serpapi_key, search_engine, search_provider, context_window, max_output, max_prompt, tools, vision, reasoning, max_iterations", markdown => 0);
+        # Reached only when APISettings lists a name that this dispatcher
+        # does not implement. The table must never advertise dead keys,
+        # so say so plainly instead of pretending the value was applied.
+        $self->display_error_message("Setting '$setting' is listed but has no handler - this is a bug");
+    }
+}
+
+=head2 _display_settable_settings
+
+Print the grouped list of settings `/api set` accepts. Used for the
+no-argument usage line and for the unknown-setting error.
+
+=cut
+
+sub _display_settable_settings {
+    my ($self) = @_;
+
+    my %group_label = (
+        model      => 'Model and connection',
+        auth       => 'Credentials',
+        reasoning  => 'Reasoning',
+        sampling   => 'Sampling overrides',
+        capability => 'Capability overrides',
+        agent      => 'Agent',
+        search     => 'Web search',
+    );
+    my @group_order = qw(model auth reasoning sampling capability agent search);
+
+    $self->display_system_message("Settings:  /api set <setting> <value> [--session]");
+    for my $group (@group_order) {
+        my @specs = CLIO::Core::APISettings::of_group($group);
+        next unless @specs;
+        $self->writeline("  " . $self->colorize($group_label{$group} . ':', 'SYSTEM'), markdown => 0);
+        for my $spec (@specs) {
+            my $session = $spec->{session} ? '' : '  (global only)';
+            $self->writeline(sprintf("    %-16s %-28s %s%s",
+                $spec->{name}, $spec->{usage}, $spec->{desc}, $session), markdown => 0);
+        }
     }
 }
 =head2 handle_route
@@ -2550,13 +2614,51 @@ sub display_config {
         $self->display_key_value("Credential", $cred_line, 16);
     }
 
+    # Resolve the provider's reasoning schema once. Everything below
+    # that describes effort/mode/schema depends on it, so computing it
+    # here keeps the display consistent and avoids a second resolution.
+    my $schema      = $self->_get_current_provider_schema();
+    my $schema_mode = ref($schema) eq 'HASH' ? ($schema->{mode} // '') : '';
+
+    # Local inference servers (llama.cpp, LM Studio, Ollama) accept no
+    # reasoning parameters. thinking_effort and thinking_mode are never
+    # read for them, and the reasoning parameter is never sent. Listing
+    # them as live settings implied they did something.
+    #
+    # With no provider selected at all there is no schema to describe
+    # either, and a fresh config showing "Think Effort: medium" invites
+    # people to tune a setting that nothing reads yet.
+    my $provider_configured = ($provider ne 'not set');
+
+    # No schema at all means the provider definition declares no reasoning
+    # parameters, so nothing is ever injected - same practical outcome as
+    # an explicit "disabled". Treating undef as "maybe" printed live-looking
+    # Thinking rows for llama.cpp and Ollama.
+    my $reasoning_suppressed = ($schema_mode eq 'disabled' || !$schema_mode);
+
     # Show thinking settings
     my $thinking = $self->{config}->get('show_thinking') ? 'on' : 'off';
-    my $effort    = $self->{config}->get('thinking_effort') // 'medium';
-    my $mode      = $self->{config}->get('thinking_mode') // 'auto';
-   $self->display_key_value("Thinking", $thinking, 16);
-   $self->display_key_value("Think Effort", $effort, 16);
-   $self->display_key_value("Think Mode", $mode, 16);
+    my $effort   = $self->{config}->get('thinking_effort');
+    my $mode     = $self->{config}->get('thinking_mode');
+    $self->display_key_value("Thinking", $thinking, 16);
+
+    if (!$provider_configured) {
+        # Nothing selected: the remaining rows all describe a provider.
+    } elsif ($reasoning_suppressed) {
+        # A value the user deliberately set stays visible, tagged so it
+        # does not look like it is silently in effect. Defaults are
+        # omitted entirely - they carry no information here.
+        my $unused = $self->colorize(" (not used by $provider)", 'SYSTEM');
+        if (defined $effort && $effort ne 'medium') {
+            $self->display_key_value("Think Effort", $effort . $unused, 16);
+        }
+        if (defined $mode && $mode ne 'auto') {
+            $self->display_key_value("Think Mode", $mode . $unused, 16);
+        }
+    } else {
+        $self->display_key_value("Think Effort", $effort // 'medium', 16);
+        $self->display_key_value("Think Mode",   $mode // 'auto', 16);
+    }
 
     # Show the agent iteration limit. An explicit 0 means unlimited, which
     # reads as a bare "0" otherwise and hides the actual behaviour.
@@ -2567,7 +2669,8 @@ sub display_config {
     $self->display_key_value("Max Iterations", $iter_display . $session_tag->('max_iterations'), 16);
 
     # Show reasoning mode from model capabilities (how the model handles thinking)
-    my $reasoning_mode = undef;    if ($self->{ai_agent} && $self->{ai_agent}->{api}) {
+    my $reasoning_mode;
+    if ($provider_configured && $self->{ai_agent} && $self->{ai_agent}->{api}) {
         my $api_manager = $self->{ai_agent}->{api};
         if ($api_manager->can('get_model_capabilities')) {
             my $caps = eval {
@@ -2577,39 +2680,53 @@ sub display_config {
         }
     }
 
-    # Show provider reasoning schema (data-driven param format)
-    my $schema = $self->_get_current_provider_schema();
-    my $schema_mode = $schema->{mode} // 'N/A';
-    my $schema_label = "unknown";
-    if ($schema_mode eq 'disabled') {
-        $schema_label = 'disabled (local inference - no reasoning params)';
-    } elsif ($schema_mode eq 'native') {
+    # Show how reasoning params reach the provider. Suppressed for local
+    # inference (there are none) and when the schema is unknown, since
+    # "unknown" is a bug report, not a setting.
+    my $schema_label;
+    if ($schema_mode eq 'native') {
         $schema_label = 'native (handled by provider API)';
     } elsif ($schema_mode eq 'effort') {
         $schema_label = "effort ($schema->{param})";
     } elsif ($schema_mode eq 'nested') {
-        $schema_label = "nested ($schema->{param})" . ($schema->{values} ? " values: " . join(',', @{$schema->{values}}) : "");
+        $schema_label = "nested ($schema->{param})"
+            . ($schema->{values} ? " values: " . join(',', @{$schema->{values}}) : "");
     } elsif ($schema_mode eq 'think_object') {
         $schema_label = "think_object ($schema->{think_param})";
     } elsif ($schema_mode eq 'mixed') {
         $schema_label = "mixed ($schema->{think_param} + $schema->{effort_param})";
     }
-    $self->display_key_value("Reasoning Schema", $schema_label, 16);
+    # The schema describes the selected provider. With none selected the
+    # resolver returns a generic default, which would read as if that
+    # provider were in effect.
+    $self->display_key_value("Reasoning", $schema_label, 16)
+        if $schema_label && $provider_configured;
 
-    if ($reasoning_mode) {
+    if ($reasoning_mode && $provider_configured && !$reasoning_suppressed) {
         $self->display_key_value("Reason Mode", $reasoning_mode, 16);
     }
 
-    # Show search configuration
-    my $serpapi_key = $self->{config}->get('serpapi_key') || '';
-    my $display_serpapi = $serpapi_key
-        ? substr($serpapi_key, 0, 8) . '...' . substr($serpapi_key, -4)
-        : 'not set';
-    my $search_engine   = $self->{config}->get('search_engine')   || 'auto';
+    # Show search configuration. The backend is always shown (it is the
+    # setting people actually change); the engine and key only when the
+    # selected backend uses them, so a direct-HTTP setup does not
+    # advertise an unused "not set" key.
     my $search_provider = $self->{config}->get('search_provider') || 'auto';
-    $self->display_key_value("SerpAPI Key", $display_serpapi, 16);
-    $self->display_key_value("Search Engine", $search_engine, 16);
+    my $serpapi_key = $self->{config}->get('serpapi_key') || '';
     $self->display_key_value("Search Provider", $search_provider, 16);
+
+    # search_engine is a SerpAPI parameter. Brave and DuckDuckGo direct
+    # take no engine, so showing it next to them implied a setting that
+    # had no effect. 'auto' resolves to SerpAPI when a key is present.
+    if ($search_provider eq 'serpapi'
+        || ($search_provider eq 'auto' && $serpapi_key)) {
+        my $search_engine = $self->{config}->get('search_engine') || 'auto';
+        $self->display_key_value("Search Engine", $search_engine, 16);
+    }
+
+    if ($serpapi_key) {
+        my $display_serpapi = substr($serpapi_key, 0, 8) . '...' . substr($serpapi_key, -4);
+        $self->display_key_value("SerpAPI Key", $display_serpapi, 16);
+    }
 
     # Show GitHub PAT (only when set)
     my $github_pat = $self->{config}->get('github_pat') || '';
@@ -2626,20 +2743,28 @@ sub display_config {
         }
     }
 
-    # Show capability cap overrides (only when set)
+    # Show capability cap overrides (only when set). A cap equal to the
+    # model's own value is not a cap - it is the model default, and
+    # printing "256k (cap 256k, model: 256k)" implied a limit that was
+    # never applied.
     for my $cap (qw(context_window max_output max_prompt)) {
         my $val = $self->{config}->get("cap_$cap");
-        if (defined $val && $val && $val > 0) {
-            my $model_default = $self->_get_model_default_for_cap($cap);
-            my $suffix = $model_default
-                ? sprintf(" (cap %s, model: %s)", _format_token_count($val), _format_token_count($model_default))
-                : " (override)";
-            $self->display_key_value(
-                _humanize_cap_name($cap) . " cap",
-                _format_token_count($val) . $suffix,
-                16
-            );
+        next unless defined $val && $val && $val > 0;
+
+        my $model_default = $self->_get_model_default_for_cap($cap);
+        my $suffix;
+        if ($model_default && $val == $model_default) {
+            $suffix = " (model default)";
+        } elsif ($model_default) {
+            $suffix = sprintf(" (cap; model reports %s)", _format_token_count($model_default));
+        } else {
+            $suffix = " (override)";
         }
+        $self->display_key_value(
+            _humanize_cap_name($cap),
+            _format_token_count($val) . $suffix,
+            16
+        );
     }
 
     # Show capability force overrides (only when set)
@@ -3343,7 +3468,10 @@ sub _get_search_engines {
 }
 
 sub _get_search_providers {
-    return qw(auto serpapi duckduckgo_direct);
+    # brave is a live backend in CLIO::Tools::WebOperations and is what
+    # 'auto' falls back to when no SerpAPI key is configured. Leaving it
+    # out of the enum made the backend 'auto' actually uses unselectable.
+    return qw(auto serpapi brave duckduckgo_direct);
 }
 
 1;

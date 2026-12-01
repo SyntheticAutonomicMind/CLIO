@@ -106,14 +106,15 @@ mkdir "$clio_dir/sessions";
 
 # Test 4: Config.pm command handles session_replay
 {
-    my $cmd_config_pm = "$RealBin/../../lib/CLIO/UI/Commands/Config.pm";
-    open my $fh, '<', $cmd_config_pm or die "Cannot read Config.pm commands: $!";
-    my $content = do { local $/; <$fh> };
-    close $fh;
+    # Ask the command which keys it accepts rather than matching the
+    # internal storage shape; the table has been restructured once
+    # already and the key list is the contract that matters.
+    require CLIO::UI::Commands::Config;
+    my %settable = map { $_ => 1 } CLIO::UI::Commands::Config->settable_keys();
 
-    like($content, qr/my %allowed.*session_replay\s*=>\s*1/s,
+    ok($settable{session_replay},
         "Config command allows session_replay key");
-    like($content, qr/my %allowed.*session_replay_max\s*=>\s*1/s,
+    ok($settable{session_replay_max},
         "Config command allows session_replay_max key");
 }
 

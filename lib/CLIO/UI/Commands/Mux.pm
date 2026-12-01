@@ -243,7 +243,7 @@ sub cmd_help {
     my @commands = (
         ['status',        'Show multiplexer detection and pane status'],
         ['agent <id>',    'Open pane tailing a sub-agent\'s log'],
-        ['close <id>',    'Close a specific managed pane'],
+        ['close <id>',    'Close a specific managed pane (alias: kill)'],
         ['close all',     'Close all CLIO-managed panes'],
         ['auto [on|off]', 'Toggle auto-pane on agent spawn'],
         ['help',          'Show this help message'],

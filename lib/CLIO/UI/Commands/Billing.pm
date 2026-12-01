@@ -62,7 +62,17 @@ Routes to provider-specific display based on the active provider.
 
 sub handle_billing_command {
     my ($self, @args) = @_;
-    
+
+    # /billing takes no arguments; "help" is the one word a user will try
+    # when they want to know that, so answer it instead of printing the
+    # usage report as if it were the help text.
+    if (@args && lc($args[0]) =~ /^(?:help|\?|-h|--help)$/) {
+        $self->display_command_header("API USAGE");
+        $self->display_system_message("/billing takes no arguments - it prints the current session's usage report.");
+        $self->display_system_message("Related: /stats for memory, /api show for provider configuration");
+        return;
+    }
+
     unless ($self->{session}) {
         $self->display_error_message("No active session");
         return;

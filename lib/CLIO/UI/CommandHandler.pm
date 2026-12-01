@@ -271,7 +271,18 @@ sub handle_command {
     if ($entry->{hint}) {
         $chat->display_system_message("Note: Use '$entry->{hint}' (new syntax)");
     }
-    
+
+    # "/<cmd> help" renders the command's own help, when it declares one.
+    # Central dispatch keeps the answer identical to the one the handler
+    # gives for a bare "/<cmd>", and stops the help request from being
+    # interpreted as an action word by handlers that would otherwise treat
+    # it as data (or refuse it because a subsystem is unavailable).
+    if (@args && lc($args[0]) =~ /^(?:help|-h|--help)$/ && $entry->{help}) {
+        $entry->{help}->();
+        print "\n";
+        return 1;
+    }
+
     # Dispatch
     my @result = $entry->{handler}->(@args);
     
@@ -330,30 +341,30 @@ sub _build_command_registry {
         { summary => 'Manage output themes', category => 'API & CONFIG', name => 'theme', handler => sub { $self->{config_cmd}->handle_theme_command(@_) } },
         { summary => 'Preview a style or theme before applying', category => 'API & CONFIG', name => 'preview', handler => sub { $self->{config_cmd}->handle_preview_command(@_) } },
         { summary => 'File operations: read, edit, write, list', category => 'FILE & GIT', name => 'file', handler => sub { $self->{file_cmd}->handle_file_command(@_) }, help => sub { $self->{file_cmd}->_display_file_help() } },
-        { summary => 'View and manage the todo list', category => 'TODO', name => 'todo', handler => sub { $self->{todo_cmd}->handle_todo_command(@_) } },
-        { summary => 'Quick-switch the active AI model', category => 'API & CONFIG', name => 'model', handler => sub { $self->{api_cmd}->handle_model_command(@_) } },
+        { summary => 'View and manage the todo list', category => 'TODO', name => 'todo', handler => sub { $self->{todo_cmd}->handle_todo_command(@_) }, help => sub { $self->{todo_cmd}->_show_help() } },
+        { summary => 'Quick-switch the active AI model', category => 'API & CONFIG', name => 'model', handler => sub { $self->{api_cmd}->handle_model_command(@_) }, help => sub { $self->{api_cmd}->handle_model_command('help') } },
         { summary => 'Manage system prompts', category => 'SKILLS & PROMPTS', name => 'prompt', handler => sub { $self->{prompt_cmd}->handle_prompt_command(@_) }, help => sub { $self->{prompt_cmd}->_show_help() } },
         { summary => 'Git operations', category => 'FILE & GIT', name => 'git', handler => sub { $self->{git_cmd}->handle_git_command(@_) }, help => sub { $self->{git_cmd}->_display_git_help() } },
-        { summary => 'Show recent tool-operation logs', category => 'OTHER', name => 'log', handler => sub { $self->{log_cmd}->handle_log_command(@_) } },
+        { summary => 'Show recent tool-operation logs', category => 'OTHER', name => 'log', handler => sub { $self->{log_cmd}->handle_log_command(@_) }, help => sub { $self->{log_cmd}->_show_help() } },
         { summary => 'Check for and install updates', category => 'UPDATES', name => 'update', handler => sub { $self->{update_cmd}->handle_update_command(@_) }, help => sub { $self->{update_cmd}->_show_help() } },
         { summary => 'Revert AI changes from the last turn', category => 'FILE & GIT', name => 'undo', handler => sub { $self->handle_undo_command(@_) } },
-        { summary => 'List, add, and manage MCP servers', category => 'MCP', name => 'mcp', handler => sub { $self->handle_mcp_command(@_) } },
-        { summary => 'List and manage plugins', category => 'PLUGINS', name => 'plugin', handler => sub { $self->handle_plugin_command(@_) } },
+        { summary => 'List, add, and manage MCP servers', category => 'MCP', name => 'mcp', handler => sub { $self->handle_mcp_command(@_) }, help => sub { $self->_show_mcp_help() } },
+        { summary => 'List and manage plugins', category => 'PLUGINS', name => 'plugin', handler => sub { $self->handle_plugin_command(@_) }, help => sub { $self->_show_plugin_help() } },
         { summary => 'Show memory and performance stats', category => 'OTHER', name => 'stats', handler => sub { $self->{stats_cmd}->handle_stats_command(@_) }, help => sub { $self->{stats_cmd}->_show_help() } },
-        { summary => 'Manage context files', category => 'SESSION', names => [qw(context ctx)], handler => sub { $self->{context_cmd}->handle_context_command(@_) } },
+        { summary => 'Manage context files', category => 'SESSION', names => [qw(context ctx)], handler => sub { $self->{context_cmd}->handle_context_command(@_) }, help => sub { $self->{context_cmd}->_show_help() } },
         { summary => 'Show API usage statistics', category => 'OTHER', names => [qw(billing bill usage)], handler => sub { $self->{billing_cmd}->handle_billing_command(@_) } },
         { summary => 'Show system performance stats', category => 'OTHER', names => [qw(performance perf)], handler => sub { $self->{system_cmd}->handle_performance_command(@_) } },
         { summary => 'Open an interactive shell', category => 'OTHER', names => [qw(shell sh)], handler => sub { $self->{system_cmd}->handle_shell_command() } },
-        { summary => 'Manage security grants and prompts', category => 'OTHER', name => 'security', handler => sub { $self->{system_cmd}->handle_security_command(@_) } },
-        { summary => 'List and manage registered devices', category => 'DEVICES & REMOTE', names => [qw(device dev)], handler => sub { CLIO::UI::Commands::Device::handle_device_command(join(' ', @_), { chat => $chat }) } },
-        { summary => 'List and manage device groups', category => 'DEVICES & REMOTE', name => 'group', handler => sub { CLIO::UI::Commands::Device::handle_group_command(join(' ', @_), { chat => $chat }) } },
+        { summary => 'Manage security grants and prompts', category => 'OTHER', name => 'security', handler => sub { $self->{system_cmd}->handle_security_command(@_) }, help => sub { $self->{system_cmd}->_show_security_help() } },
+        { summary => 'List and manage registered devices', category => 'DEVICES & REMOTE', names => [qw(device dev)], handler => sub { CLIO::UI::Commands::Device::handle_device_command(join(' ', @_), { chat => $chat }) }, help => sub { CLIO::UI::Commands::Device::handle_device_command('help', { chat => $chat }) } },
+        { summary => 'List and manage device groups', category => 'DEVICES & REMOTE', name => 'group', handler => sub { CLIO::UI::Commands::Device::handle_group_command(join(' ', @_), { chat => $chat }) }, help => sub { CLIO::UI::Commands::Device::handle_group_command('help', { chat => $chat }) } },
         
         # Commands that return prompts
         { summary => 'Open an editor for multi-line input', category => 'OTHER', names => [qw(multi-line multiline multi ml)], handler => sub { my $c = $self->{system_cmd}->handle_multiline_command(); return (1, $c) if $c; return () }, returns => 'prompt' },
         { summary => 'Manage custom skills', category => 'SKILLS & PROMPTS', names => [qw(skills skill)], handler => sub { $self->{skills_cmd}->handle_skills_command(@_) }, returns => 'prompt', help => sub { $self->{skills_cmd}->_show_help() } },
-        { summary => 'View and manage long-term memory patterns', category => 'MEMORY', names => [qw(memory mem ltm)], handler => sub { $self->{memory_cmd}->handle_memory_command(@_) }, returns => 'prompt' },
+        { summary => 'View and manage long-term memory patterns', category => 'MEMORY', names => [qw(memory mem ltm)], handler => sub { $self->{memory_cmd}->handle_memory_command(@_) }, returns => 'prompt', help => sub { $self->{memory_cmd}->_print_usage() } },
         { summary => 'Build and manage your user profile', category => 'PROFILE', names => [qw(profile)], handler => sub { $self->{profile_cmd}->handle_profile_command(@_) }, returns => 'prompt', help => sub { $self->{profile_cmd}->_display_profile_help() } },
-        { summary => 'OpenSpec change management', category => 'SPECS', names => [qw(spec specs)], handler => sub { $self->{spec_cmd}->handle_spec_command(@_) }, returns => 'prompt' },
+        { summary => 'OpenSpec change management', category => 'SPECS', names => [qw(spec specs)], handler => sub { $self->{spec_cmd}->handle_spec_command(@_) }, returns => 'prompt', help => sub { $self->{spec_cmd}->_cmd_help() } },
         { summary => 'Explain code', category => 'DEVELOPER', name => 'explain', handler => sub { my $p = $self->{ai_cmd}->handle_explain_command(@_); return (1, $p) if $p; return () }, returns => 'prompt' },
         { summary => 'Review code for issues', category => 'DEVELOPER', name => 'review', handler => sub { my $p = $self->{ai_cmd}->handle_review_command(@_); return (1, $p) if $p; return () }, returns => 'prompt' },
         { summary => 'Generate tests', category => 'DEVELOPER', name => 'test', handler => sub { my $p = $self->{ai_cmd}->handle_test_command(@_); return (1, $p) if $p; return () }, returns => 'prompt' },
@@ -363,7 +374,7 @@ sub _build_command_registry {
         { summary => 'Create or update a project PRD', category => 'DEVELOPER', name => 'design', handler => sub { my $p = $self->{project_cmd}->handle_design_command(@_); return (1, $p) if $p; return () }, returns => 'prompt' },
         
         # Commands that return prompts
-        { summary => 'Spawn and manage sub-agents', category => 'MULTI-AGENT', names => [qw(subagent agent)], handler => sub {
+        { summary => 'Spawn and manage sub-agents', category => 'MULTI-AGENT', names => [qw(subagent agent)], help => sub { $self->{subagent_cmd}->cmd_help() }, handler => sub {
             my $sub = shift(@_) || 'help';
             my $r = $self->{subagent_cmd}->handle($sub, join(' ', @_));
             # cmd_* already display their own success output; only non-empty
@@ -372,7 +383,7 @@ sub _build_command_registry {
             # in the transcript consistently.
             $chat->display_system_message($r) if $r;
         }},
-        { summary => 'Control terminal multiplexer panes', category => 'MULTI-AGENT', names => [qw(mux multiplexer)], handler => sub {
+        { summary => 'Control terminal multiplexer panes', category => 'MULTI-AGENT', names => [qw(mux multiplexer)], help => sub { $self->{mux_cmd}->cmd_help() }, handler => sub {
             my $sub = shift(@_) || 'help';
             my $r = $self->{mux_cmd}->handle($sub, join(' ', @_));
             $chat->display_system_message($r) if $r;
@@ -401,6 +412,7 @@ sub _build_command_registry {
             );
             $opts{hint} = $def->{hint} if $def->{hint};
             $opts{returns} = $def->{returns} if $def->{returns};
+            $opts{help} = $def->{help} if $def->{help};
             $reg{$name} = \%opts;
         }
     }
@@ -705,7 +717,15 @@ sub handle_mcp_command {
     
     my $chat = $self->{chat};
     my $subcommand = $args[0] || '';
-    
+
+    # Help is answered before the runtime check: "/mcp help" is how you
+    # find out what to install and configure, so it must work when MCP
+    # is not running.
+    if ($subcommand eq 'help' || $subcommand eq '?' || $subcommand eq '-h' || $subcommand eq '--help') {
+        $self->_show_mcp_help();
+        return;
+    }
+
     # Get MCP manager from orchestrator
     my $mcp_manager = $self->{ai_agent} && $self->{ai_agent}->{orchestrator}
                     ? $self->{ai_agent}->{orchestrator}{mcp_manager}
@@ -886,6 +906,29 @@ sub handle_mcp_command {
     }
 }
 
+=head2 _show_mcp_help
+
+Print the /mcp subcommands. Independent of runtime availability.
+
+=cut
+
+sub _show_mcp_help {
+    my ($self) = @_;
+    my $chat = $self->{chat};
+
+    $chat->display_command_header("MCP");
+    $chat->display_section_header("COMMANDS");
+    $chat->display_command_row("/mcp", "Show server status", 32);
+    $chat->display_command_row("/mcp list", "List configured servers", 32);
+    $chat->display_command_row("/mcp add <name> <command...>", "Add a local server", 32);
+    $chat->display_command_row("/mcp add <name> --url <url>", "Add a remote server", 32);
+    $chat->display_command_row("/mcp remove <name>", "Remove a server", 32);
+    $chat->display_command_row("/mcp auth <name>", "Run the OAuth flow for a server", 32);
+    $chat->display_command_row("/mcp help", "Show this help", 32);
+    $chat->writeline("", markdown => 0);
+    $chat->display_system_message("Servers are stored under the \"mcp\" key in the configuration");
+}
+
 sub _save_mcp_to_config {
     my ($self, $name, $command, $url) = @_;
     
@@ -950,11 +993,42 @@ Usage:
 
 =cut
 
+=head2 _show_plugin_help
+
+Print the /plugin subcommands. Independent of whether a plugin manager
+could be created.
+
+=cut
+
+sub _show_plugin_help {
+    my ($self) = @_;
+    my $chat = $self->{chat};
+
+    $chat->display_command_header("PLUGINS");
+    $chat->display_section_header("COMMANDS");
+    $chat->display_command_row("/plugin", "List installed plugins", 44);
+    $chat->display_command_row("/plugin info <name>", "Show plugin details", 44);
+    $chat->display_command_row("/plugin enable <name>", "Enable a plugin", 44);
+    $chat->display_command_row("/plugin disable <name>", "Disable a plugin", 44);
+    $chat->display_command_row("/plugin config <name>", "Show plugin configuration", 44);
+    $chat->display_command_row("/plugin config <name> <key> <value>", "Set plugin configuration", 44);
+    $chat->display_command_row("/plugin help", "Show this help", 44);
+    $chat->writeline("", markdown => 0);
+    $chat->display_system_message("Plugins live in ~/.clio/plugins/<name>/plugin.json or .clio/plugins/<name>/plugin.json");
+}
+
 sub handle_plugin_command {
     my ($self, @args) = @_;
 
     my $chat = $self->{chat};
     my $subcommand = $args[0] || '';
+
+    # Help is answered before the manager is required; a plugin system
+    # that failed to load is exactly when the command list is needed.
+    if ($subcommand eq 'help' || $subcommand eq '?' || $subcommand eq '-h' || $subcommand eq '--help') {
+        $self->_show_plugin_help();
+        return;
+    }
 
     # Get or create plugin manager
     my $plugin_manager;

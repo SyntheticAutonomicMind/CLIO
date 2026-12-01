@@ -1018,7 +1018,12 @@ sub build_endpoint_config {
     #                       reasoning_control arming
     #   reasoning_control - arm in-flight reasoning budget control
     # Endpoint config wins for keys it already defines; JSON fills gaps.
-    my $json_defaults = _get_json_provider_defaults($provider_name);
+    # Look up by the resolved name: custom aliases (e.g. 'nimo' ->
+    # 'llama.cpp') are not keys in provider-defaults.json, so querying
+    # the alias silently returned nothing and the alias lost the
+    # reasoning schema, exposes_props, sampling defaults and
+    # reasoning_control the base provider defines.
+    my $json_defaults = _get_json_provider_defaults($resolved_name);
     if (!$endpoint->{reasoning_schema} && $json_defaults && $json_defaults->{reasoning_schema}) {
         $endpoint->{reasoning_schema} = $json_defaults->{reasoning_schema};
     }

@@ -7,6 +7,7 @@ use strict;
 use warnings;
 use utf8;
 use CLIO::Core::Logger qw(log_debug);
+use CLIO::Core::APISettings;
 use File::Spec;
 use Cwd;
 
@@ -111,8 +112,13 @@ sub new {
         # Nested: command -> { subcmd -> [sub-subcommands] }
         subcommands => {
             '/api' => {
-                _subs => [qw(show set models providers login logout quota alias key base model provider help)],
-                'set' => [qw(key serpapi_key search_engine search_provider github_pat base model provider thinking)],
+                # Settings come from CLIO::Core::APISettings, the same
+                # table /api set validates against and /api help renders.
+                # A hand-written list here silently lost thinking_effort,
+                # the samplers, the capability caps and route.
+                _subs => [qw(show set models model providers provider route alias
+                             remove login logout quota help)],
+                'set' => [CLIO::Core::APISettings::names()],
             },
             '/model' => [qw(list alias)],
             '/session' => [qw(show list switch name new clear trim prune export help)],
@@ -123,7 +129,12 @@ sub new {
                 'worktree' => [qw(list add remove prune merge pr)],
             },
             '/file' => [qw(read edit list ls help)],
-            '/config' => [qw(show set save load workdir loglevel help)],
+            '/config' => {
+                _subs => [qw(show set save load workdir loglevel help)],
+                # Keys come from CLIO::UI::Commands::Config, the table
+                # /config set validates against and /config help renders.
+                'set' => [$class->_config_set_keys()],
+            },
             '/memory' => [qw(list ls store clear prune stats help)],
             '/mem' => [qw(list ls store clear prune stats help)],
             '/ltm' => [qw(list ls store clear prune stats help)],
@@ -174,6 +185,19 @@ sub new {
     };
 
     return bless $self, $class;
+}
+
+=head2 _config_set_keys (Internal)
+
+Read the /config set key list from the command module that validates
+against it. Loaded on demand so TabCompletion carries no startup cost
+from the command tree.
+
+=cut
+
+sub _config_set_keys {
+    require CLIO::UI::Commands::Config;
+    return CLIO::UI::Commands::Config->settable_keys();
 }
 
 =head2 complete
@@ -288,6 +312,28 @@ sub complete {
     # Case 4: Beyond second argument - try file path completion
     if ($completing_word_index >= 3) {
         my $partial = $at_boundary ? '' : ($parts[-1] // '');
+
+        # /api set <setting> <tab>: complete from the setting's closed
+        # value set, so "thinking" offers on/off instead of falling
+        # through to a filesystem listing.
+        if ($cmd eq '/api' && lc($parts[1] // '') eq 'set') {
+            my $setting = $parts[2] // '';
+            my $spec = CLIO::Core::APISettings::lookup($setting);
+            if ($spec) {
+                if ($completing_word_index == 3 && $spec->{values}) {
+                    my @matches = grep { /^\Q$partial\E/i } @{$spec->{values}};
+                    return map { "/api set $setting $_" } @matches if @matches;
+                }
+                # After the value, --session is the only remaining
+                # argument, and only for settings that honour it.
+                if ($completing_word_index == 4 && $spec->{session}
+                    && '--session' =~ /^\Q$partial\E/i) {
+                    my $base = join(' ', @parts[0 .. 3]);
+                    return "$base --session";
+                }
+            }
+        }
+
         my $prefix = $line;
         $prefix =~ s/\S*$//;  # Remove the partial word
         $prefix =~ s/\s+$/ /; # Normalize trailing space

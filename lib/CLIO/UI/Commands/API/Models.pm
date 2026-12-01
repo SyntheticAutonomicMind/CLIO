@@ -87,10 +87,39 @@ sub handle_model {
     my $model_name = join(' ', @args);
     $model_name =~ s/^\s+|\s+$//g if $model_name;
 
+    # Help and the no-argument form answer from configuration, but must not
+    # depend on it: this is the first thing typed when something is wrong.
+    my $current_model = eval { $self->{config} ? $self->{config}->get('model') : undef }
+                     || 'not set';
+
     unless ($model_name) {
-        my $current = $self->{config}->get('model') || 'not set';
+        my $current = $current_model;
         $self->display_system_message("Current model: $current");
-        $self->display_system_message("Usage: /model <name> to switch");
+        $self->display_system_message("Usage: /model <name> to switch, /model list to browse");
+        $self->display_system_message("Aliases: /model alias list | /model alias <name> <model>");
+        return;
+    }
+
+    # Sub-words that are not model names. Without this, "/model list"
+    # switched the session to a model literally named "list" and the
+    # next request failed with a provider 404.
+    my $sub = lc($model_name);
+    if ($sub eq 'list' || $sub eq 'ls' || $sub eq 'models') {
+        $self->handle_models(@args[1 .. $#args]);
+        return;
+    }
+    if ($sub eq 'alias') {
+        $self->display_system_message("Model aliases are managed with /api alias");
+        $self->display_system_message("Try: /api alias list");
+        return;
+    }
+    if ($sub eq 'help' || $sub eq '-h' || $sub eq '--help') {
+        my $current = $current_model;
+        $self->display_system_message("Current model: $current");
+        $self->writeline("  /model <name>         Switch model (provider prefix optional)", markdown => 0);
+        $self->writeline("  /model <p>/<m>        Switch to a model on another provider", markdown => 0);
+        $self->writeline("  /model list           List available models (/api models)", markdown => 0);
+        $self->writeline("  /api alias            Manage model aliases", markdown => 0);
         return;
     }
 

@@ -219,8 +219,8 @@ sub _display_session_help {
     $self->display_command_row("/session name [name]", "Show or set session name", 30);
     $self->display_command_row("/session new", "Show how to create new session", 30);
     $self->display_command_row("/session clear", "Clear current session history", 30);
-    $self->display_command_row("/session view [N|all]", "Replay history into terminal", 30);
-    $self->display_command_row("/session trim [days]", "Remove old sessions (default: 30)", 30);
+    $self->display_command_row("/session view [N|all]", "Replay history (alias: replay)", 30);
+    $self->display_command_row("/session trim [days]", "Remove old sessions (alias: prune)", 30);
     $self->display_command_row("/session export [file]", "Export current session to HTML", 30);
     $self->writeline("", markdown => 0);
     

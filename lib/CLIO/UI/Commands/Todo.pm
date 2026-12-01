@@ -67,9 +67,18 @@ Main handler for /todo commands.
 
 sub handle_todo_command {
     my ($self, @args) = @_;
-    
+
+    # Help must not depend on the AI agent or the tool registry: it is what
+    # you ask for when something is missing.
+    my $first = @args ? lc($args[0]) : '';
+    if ($first eq 'help' || $first eq '?' || $first eq '-h' || $first eq '--help') {
+        $self->_show_help();
+        return;
+    }
+
     unless ($self->{ai_agent}) {
         $self->display_error_message("AI agent not available");
+        $self->display_system_message("Try /todo help for command syntax");
         return;
     }
     
@@ -89,7 +98,7 @@ sub handle_todo_command {
     # Parse subcommand
     my $subcmd = @args ? lc($args[0]) : 'view';
     
-    if ($subcmd eq 'view' || $subcmd eq 'list' || $subcmd eq '' || $subcmd eq 'help') {
+    if ($subcmd eq 'view' || $subcmd eq 'list' || $subcmd eq '') {
         $self->_view_todos($todo_tool);
     }
     elsif ($subcmd eq 'add' && @args >= 2) {
@@ -103,8 +112,28 @@ sub handle_todo_command {
     }
     else {
         $self->display_error_message("Unknown todo command: $subcmd");
-        $self->display_system_message("Usage: /todo [view|add|done|clear]");
+        $self->_show_help();
     }
+}
+
+=head2 _show_help
+
+Print the subcommand list. Works without an AI agent attached.
+
+=cut
+
+sub _show_help {
+    my ($self) = @_;
+
+    $self->display_command_header("TODO");
+    $self->display_section_header("COMMANDS");
+    $self->display_command_row("/todo", "Show the current list", 30);
+    $self->display_command_row("/todo view", "Show the current list", 30);
+    $self->display_command_row("/todo add <text>", "Add an item", 30);
+    $self->display_command_row("/todo done <id>", "Mark an item complete", 30);
+    $self->display_command_row("/todo clear", "Remove completed items", 30);
+    $self->display_command_row("/todo help", "Show this help", 30);
+    $self->writeline("", markdown => 0);
 }
 
 =head2 _view_todos($todo_tool)

@@ -14,6 +14,7 @@ use CLIO::Core::Logger qw(log_debug);
 use CLIO::UI::Commands::API::Auth;
 use CLIO::UI::Commands::API::Models;
 use CLIO::UI::Commands::API::Config;
+use CLIO::Core::APISettings;
 
 =head1 NAME
 
@@ -108,6 +109,26 @@ sub handle_api_command {
         return;
     }
     if ($action eq 'model') {
+        # /api model is a deprecated alias for /api set model, but the
+        # sub-words below are not model names. Sending them to set_model
+        # produced "switched to model: list" and left the session on a
+        # model that does not exist.
+        my $sub = lc($args[0] // '');
+        if ($sub eq 'list' || $sub eq 'ls') {
+            $self->{models}->handle_models(@args[1 .. $#args]);
+            return;
+        }
+        if ($sub eq 'alias') {
+            $self->{cfg}->handle_alias(@args[1 .. $#args]);
+            return;
+        }
+        if ($sub eq '' || $sub eq 'help') {
+            $self->display_system_message("/model is deprecated - use /api set model <name>");
+            $self->writeline("  /model list          List available models (same as /api models)", markdown => 0);
+            $self->writeline("  /model alias ...     Manage model aliases (same as /api alias)", markdown => 0);
+            $self->writeline("  /model <name>        Set the model (same as /api set model <name>)", markdown => 0);
+            return;
+        }
         $self->display_warning_message("Deprecated syntax. Use '/api set model <name>' instead.");
         $self->{cfg}->handle_set('model', $args[0], $session_only);
         return;
@@ -144,6 +165,15 @@ sub _display_api_help {
     # Enable pagination for long help output
     $self->{chat}{pager}->enable();
 
+    # The SET rows come from CLIO::Core::APISettings, the same table
+    # /api set validates against. Hand-written rows here drifted from
+    # the dispatcher and omitted whole groups (serpapi_key, the search
+    # backends) with no way to notice.
+    my @set_rows = map {
+        [ "/api set $_->{name} $_->{usage}" . ($_->{session} ? ' [--session]' : ''),
+          $_->{desc}, 46 ]
+    } CLIO::Core::APISettings::all();
+
     # Data-driven: each section is a hashref with header + lines/rows.
     # The display loop bails out on the first item that returns false
     # (Q pressed during pagination) - fixes #28 where Q in /api help was
@@ -160,10 +190,18 @@ sub _display_api_help {
           rows   => [['/api show', 'Display current configuration', 40]],
           lines  => [''],
         },
+        { header => 'SETTINGS (/api set <setting> <value>)',
+          lines  => [
+            '  Add --session to keep a value out of the global config.',
+            '  /api show reports what is in effect right now.',
+            '',
+          ],
+          rows   => \@set_rows,
+          after_rows => [''],
+        },
         { header => 'ALL COMMANDS',
           rows   => [
             ['/api show',                         'Display current API configuration', 40],
-            ['/api set model <name>',             'Set AI model (saved globally)', 40],
             ['/api set model <provider>/<model>', 'Set model with provider prefix', 40],
             ['/api set model "m1 m2 m3"',        'Set multiple models for routing (auto-fallback)', 40],
             ['/api route add <name> m1 m2...',   'Save a named model routing profile', 40],
@@ -172,28 +210,20 @@ sub _display_api_help {
             ['/api route replace <name> m1 m2...', 'Replace a routing profile\'s models', 40],
             ['/api route remove <name>',         'Delete a routing profile', 40],
             ['/api route verbose [on|off]',      'Show or toggle rerouting system messages (default: on)', 40],
+            ['/api route strategy <name> <mode>', 'sequential | role-aware | intelligent', 40],
+            ['/api route role <name> <role> <model>', 'Assign a model to a role in a route', 40],
+            ['/api route role list|remove <name> [role]', 'List or remove role assignments', 40],
+            ['/api route default-role <name> <role>', 'Role used when none is active', 40],
+            ['/api route fallback <name> <role> <model>...', 'Models to try when a role model fails', 40],
+            ['/api route explain',               'Explain the current routing decision', 40],
+            ['/api route history [N]',           'Show recent routing decisions (default 20, max 50)', 40],
             ['/api route set delay <seconds>',   'Wait between model switches on routing (default: 1.0)', 40],
             ['/api route set max_attempts <N>',  'Max total routing attempts before giving up (default: 15)', 40],
-            ['/api set provider <name>',          'Set provider (google, minimax, etc.)', 40],
-            ['/api set base <url>',               'Set API base URL', 40],
-            ['/api set key <value>',              'Set API key (stored per-provider)', 40],
-            ['/api set thinking on|off',          'Show model reasoning output', 40],
-            ['/api set thinking_effort low|medium|high|xhigh|max', 'Reasoning depth (xhigh/max require Anthropic 4.6+ adaptive)', 40],
-            ['/api set thinking_mode auto|enabled|disabled', 'Thinking on/off mode (default: auto; auto=adaptive for Anthropic)', 40],
-            ['/api set temperature <value>',      'Override sampling temperature (reset, default, off to clear)', 40],
-            ['/api set top_p <value>',            'Override top_p sampling (reset, default, off to clear)', 40],
-            ['/api set top_k <value>',            'Override top_k sampling (reset, default, off to clear)', 40],
-            ['/api set context_window <value>',   'Cap context window (e.g. 128k, 256000, reset)', 40],
-            ['/api set max_output <value>',       'Cap max output tokens (e.g. 16k, reset)', 40],
-            ['/api set max_prompt <value>',       'Cap max prompt tokens (e.g. 200k, reset)', 40],
-            ['/api set tools on|off|auto',        'Force tool calling on/off (auto = model default)', 40],
-            ['/api set vision on|off|auto',       'Force vision support on/off', 40],
-            ['/api set reasoning on|off|auto',    'Force reasoning support on/off', 40],
-            ['/api set max_iterations <value>',   'Agent iteration limit (0 = unlimited)', 40],
-            ['/api set github_pat <token>',       'Set GitHub PAT for extended models', 40],
+            ['/api route set wait_for_rate_limits on|off', 'Wait for a rate-limited model instead of failing over', 40],
             ['/api providers',                    'Show available providers', 40],
             ['/api models',                       'List available models', 40],
             ['/api models --refresh',             'Refresh models (bypass cache)', 40],
+            ['/api models --capabilities',        'List models with context/output/reasoning capabilities', 40],
             ['/api login',                        'Authenticate with GitHub Copilot', 40],
             ['/api logout',                       'Sign out from GitHub', 40],
             ['/api quota',                        'Show provider quota (Copilot, MiniMax Token Plan)', 40],
@@ -216,14 +246,28 @@ sub _display_api_help {
             '',
           ],
         },
+        { header => 'WEB SEARCH',
+          lines  => [
+            '  The web_search tool uses a search backend chosen by ' . $self->colorize('search_provider', 'USER') . '.',
+            '  ' . $self->colorize('auto', 'USER') . ' prefers SerpAPI when a key is set, otherwise Brave.',
+            '  ' . $self->colorize('serpapi', 'USER') . ' requires a key: /api set serpapi_key <key>',
+            '  ' . $self->colorize('brave', 'USER') . ' and ' . $self->colorize('duckduckgo_direct', 'USER') . ' need no key and ignore search_engine.',
+            '',
+          ],
+        },
         { header => 'SESSION OVERRIDES',
           lines  => [
-            '  Add --session to set model/provider/base for this session only:',
+            '  Add --session to any setting that supports it, to apply the value',
+            '  to this session without writing it to the global config:',
           ],
+          # Derived from the settings table, capped at the five most
+          # commonly session-scoped keys. Naming a setting here that the
+          # dispatcher treats as global-only would be a lie.
           rows   => [
-            ['/api set model <name> --session',    'Set model for this session only', 40],
-            ['/api set provider <name> --session', 'Set provider for this session only', 40],
-            ['/api set base <url> --session',      'Set API base for this session only', 40],
+            map {
+                [ "/api set $_->{name} $_->{usage} --session",
+                  "Apply to this session only", 44 ]
+            } (grep { $_->{session} } CLIO::Core::APISettings::all())[0 .. 4]
           ],
           after_rows => [
             '  Session overrides are shown in /api show and the session header.',

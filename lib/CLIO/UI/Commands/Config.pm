@@ -78,8 +78,12 @@ sub handle_config_command {
     }
     
     my $action = $args[0] || '';
-    my $arg1 = $args[1] || '';
-    my $arg2 = $args[2] || '';
+    # // not || so that a literal 0 survives. "set retry_jitter 0" was
+    # arriving as an empty value and being rejected as a usage error.
+    my $arg1 = $args[1] // '';
+    my $arg2 = $args[2] // '';
+    # Multi-word values ("set editor code --wait") join with a space.
+    $arg2 .= ' ' . join(' ', @args[3 .. $#args]) if @args > 3;
     
     $action = lc($action);
     
@@ -186,31 +190,35 @@ sub _display_config_help {
     
     $self->display_section_header("COMMANDS");
     $self->display_command_row("/config show", "Display global configuration", 35);
-    $self->display_command_row("/config set <key> <value>", "Set a configuration value", 35);
-    $self->display_command_row("/config save", "Save current configuration", 35);
+    $self->display_command_row("/config set <key> <value>", "Set a configuration value (saved immediately)", 35);
+    $self->display_command_row("/config save", "Save UI state: cwd, style, theme", 35);
     $self->display_command_row("/config load", "Reload from disk", 35);
-    $self->display_command_row("/config workdir [path]", "Get or set working directory", 35);
+    $self->display_command_row("/config workdir [path]", "Get or set working directory for this session", 35);
     $self->display_command_row("/config loglevel [level]", "Get or set log level", 35);
     $self->writeline("", markdown => 0);
-    
-    $self->display_section_header("SETTABLE KEYS");
-    $self->display_key_value("style", "UI color scheme", 25);
-    $self->display_key_value("theme", "Banner and template theme", 25);
-    $self->display_key_value("show_banner", "Display startup banner (on/off, override: --no-banner)", 25);
-    $self->display_key_value("workdir", "Working directory path", 25);
-    $self->display_key_value("terminal_passthrough", "Force direct terminal access", 25);
-    $self->display_key_value("terminal_autodetect", "Auto-detect interactive commands", 25);
-    $self->display_key_value("redact_level", "Redaction level: strict|standard|api_permissive|pii|off (default: standard)", 25);
-    $self->display_key_value("block_credential_egress", "Refuse requests whose body contains a configured API key (default: on)", 25);
-    $self->display_key_value("security_level", "Command security: relaxed|standard|strict", 25);
-    $self->display_key_value("sanitize_mode", "Text filter: strict|relaxed", 25);
-    $self->display_key_value("enable_subagents", "Enable/disable sub-agent spawning (on/off)", 25);
-    $self->display_key_value("enable_remote", "Enable/disable remote execution (on/off)", 25);
-    $self->display_key_value("auto_discover_skills", "Inject installed skill catalog into system prompt (on/off)", 25);
-    $self->display_key_value("session_replay", "Render conversation history on session switch/resume (on/off)", 25);
-    $self->display_key_value("session_replay_max", "Max messages to replay before paginating (0 = unlimited)", 25);
-    $self->display_key_value("log_level", "Log level: ERROR, WARNING, INFO, DEBUG", 25);
-    $self->writeline("", markdown => 0);
+
+    # Generated from the same table /config set validates against, so a
+    # documented key is always a working key.
+    my $specs = $self->_config_key_specs();
+    my @groups = (
+        ['ui',       'UI AND DISPLAY'],
+        ['runtime',  'TERMINAL'],
+        ['security', 'SECURITY'],
+        ['network',  'NETWORK AND RETRIES'],
+        ['tools',    'TOOLS AND SKILLS'],
+        ['sessions', 'SESSIONS AND FILES'],
+    );
+
+    for my $group (@groups) {
+        my ($id, $title) = @$group;
+        my @keys = sort grep { ($specs->{$_}{group} // '') eq $id } keys %$specs;
+        next unless @keys;
+        $self->display_section_header($title);
+        for my $key (@keys) {
+            $self->display_key_value($key, $specs->{$key}{desc}, 25);
+        }
+        $self->writeline("", markdown => 0);
+    }
     
     $self->display_section_header("REDACTION LEVELS");
     $self->display_key_value("strict", "Redact all (PII + crypto + API keys + tokens)", 25);
@@ -228,8 +236,9 @@ sub _display_config_help {
     
     $self->display_section_header("EXAMPLES");
     $self->display_command_row("/config set style dark", "Switch to dark color scheme", 35);
-    $self->display_command_row("/config set theme photon", "Use photon theme", 35);
-    $self->display_command_row("/config workdir ~/projects", "Change working directory", 35);
+    $self->display_command_row("/config set theme compact", "Use compact output theme (see /theme list)", 35);
+    $self->display_command_row("/config workdir ~/projects", "Change working directory (this session only)", 35);
+    $self->display_command_row("/config set working_directory ~/projects", "Set the default working directory", 35);
     $self->display_command_row("/config set redact_level api_permissive", "Allow API keys in agent output", 35);
     $self->display_command_row("/config set block_credential_egress off", "Send requests even if a configured key is in the body", 35);
     $self->display_command_row("/config set security_level strict", "Prompt for all risky commands", 35);
@@ -244,14 +253,18 @@ sub _display_config_help {
     $self->display_command_row("/config set retry_max_delay 120", "Cap one retry wait at 2 minutes", 35);
     $self->display_command_row("/config set retry_jitter 0", "Make retry waits deterministic", 35);
     $self->display_command_row("/config set http_connect_timeout 5", "Fail a dead connect in 5s", 35);
+    $self->display_command_row("/config set http_proxy http://host:8080", "Route API and web requests through a proxy", 35);
+    $self->display_command_row("/config set http_proxy none", "Clear the proxy", 35);
+    $self->display_command_row("/config set disabled_tools web_search,fetch_url", "Hide specific tools", 35);
     $self->writeline("", markdown => 0);
     
     $self->display_section_header("TIPS");
     $self->display_tip("For API settings, use /api set");
     $self->display_tip("terminal_autodetect detects vim, nano, GPG, ssh, etc.");
     $self->display_tip("Use api_permissive when agent needs to work with API tokens");
-    $self->display_tip("Feature toggles take effect on next session start");
+    $self->display_tip("Keys marked with a restart note take effect on the next session start");
     $self->display_tip("Retry and connection settings take effect on the next request");
+    $self->display_tip("Every /config set value is written to disk immediately");
     $self->writeline("", markdown => 0);
 }
 
@@ -268,308 +281,403 @@ sub _handle_config_set {
     
     unless ($key) {
         $self->display_error_message("Usage: /config set <key> <value>");
-        $self->writeline("Keys: style, theme, show_banner, working_directory, terminal_passthrough, terminal_autodetect, redact_level, block_credential_egress, security_level, sanitize_mode, enable_subagents, enable_remote, auto_discover_skills, session_replay, session_replay_max", markdown => 0);
+        $self->writeline("Keys: " . join(', ', sort keys %{$self->_config_key_specs()}), markdown => 0);
         return;
     }
-    
+
+    # Aliases: /config set workdir and /config workdir are the same
+    # setting, so they must not take different code paths.
+    $key = 'working_directory' if $key eq 'workdir';
+
     unless (defined $value && $value ne '') {
         $self->display_error_message("Usage: /config set $key <value>");
         return;
     }
-    
-    # Validate allowed keys
-    my %allowed = (
-        style => 1,
-        theme => 1,
-        show_banner => 1,
-        working_directory => 1,
-        terminal_passthrough => 1,
-        terminal_autodetect => 1,
-        redact_level => 1,
-        block_credential_egress => 1,
-        security_level => 1,
-        sanitize_mode => 1,
-        enable_subagents => 1,
-        enable_remote => 1,
-        auto_discover_skills => 1,
-        session_replay => 1,
-        session_replay_max => 1,
-        log_level => 1,
-    );
-    
-    unless ($allowed{$key}) {
+
+    my $specs = $self->_config_key_specs();
+    my $spec  = $specs->{$key};
+
+    unless ($spec) {
         $self->display_error_message("Unknown config key: $key");
-        $self->writeline("Allowed keys: " . join(', ', sort keys %allowed), markdown => 0);
-        return;
-    }
-    
-    # Handle redact_level (new multi-level system)
-    if ($key eq 'redact_level') {
-        my %valid_levels = map { $_ => 1 } qw(strict standard api_permissive pii off);
-        unless ($valid_levels{$value}) {
-            $self->display_error_message("Invalid redact_level: $value");
-            $self->writeline("Valid levels: strict, standard, api_permissive, pii, off", markdown => 0);
-            return;
-        }
-        
-        $self->{config}->set('redact_level', $value);
-        $self->{config}->save();
-        
-        my %level_desc = (
-            strict => "Redact all: PII, crypto, API keys, tokens",
-            standard => "Redact all: PII, crypto, API keys, tokens",
-            api_permissive => "Allow API keys/tokens (PII and crypto still redacted)",
-            pii => "Only redact PII (SSN, credit cards, phone, email)",
-            off => "No redaction - sensitive data may be exposed",
-        );
-        
-        $self->display_system_message("Redaction level set to: $value");
-        $self->display_info_message($level_desc{$value});
-        
-        if ($value eq 'off') {
-            $self->display_info_message("WARNING: All secrets and PII may be exposed to the AI and logs");
-        }
-        return;
-    }
-    
-    # Handle block_credential_egress
-    if ($key eq 'block_credential_egress') {
-        if ($value =~ /^(true|1|yes|on)$/i) {
-            $value = 1;
-        } elsif ($value =~ /^(false|0|no|off)$/i) {
-            $value = 0;
-        } else {
-            $self->display_error_message("Invalid boolean value for $key: $value");
-            $self->writeline("Use: true/false, 1/0, yes/no, on/off", markdown => 0);
-            return;
-        }
-
-        $self->{config}->set($key, $value);
-        $self->{config}->save();
-
-        if ($value) {
-            $self->display_system_message(
-                "Credential egress check enabled: requests whose body contains a configured API key are refused");
-        } else {
-            $self->display_system_message(
-                "Credential egress check disabled: configured keys in a request body will be logged and sent");
-            $self->display_info_message(
-                "WARNING: this is the check that keeps a copied key from reaching an aggregator endpoint");
-        }
+        $self->writeline("Allowed keys: " . join(', ', sort keys %$specs), markdown => 0);
+        $self->writeline("Run /config help for descriptions.", markdown => 0);
         return;
     }
 
-    # Handle security_level
-    if ($key eq 'security_level') {
-        my %valid_levels = map { $_ => 1 } qw(relaxed standard strict);
-        unless ($valid_levels{$value}) {
-            $self->display_error_message("Invalid security_level: $value");
-            $self->writeline("Valid levels: relaxed, standard, strict", markdown => 0);
-            return;
-        }
-        
-        $self->{config}->set('security_level', $value);
-        $self->{config}->save();
-        
-        my %level_desc = (
-            relaxed => "Block system-destructive commands; no command prompts for network/credential access (script contents are still scanned and reported low)",
-            standard => "Prompt for high-risk commands (network transfers, credential access)",
-            strict  => "Prompt for all risky commands including medium-risk (ssh, sudo, env dumps)",
-        );
-        
-        $self->display_system_message("Security level set to: $value");
-        $self->display_info_message($level_desc{$value});
-        
-        if ($value eq 'relaxed') {
-            $self->display_info_message("WARNING: Network and credential access commands run without a prompt");
-            $self->display_info_message("Script writes are still scanned; findings are reported as low");
-        }
+    # Validate and normalize by declared type. Every key goes through
+    # this, so a key cannot be advertised and then rejected.
+    my ($ok, $normalized, $error) = $self->_validate_config_value($key, $spec, $value);
+    unless ($ok) {
+        $self->display_error_message($error);
         return;
     }
-    
-    # Handle sanitize_mode
-    if ($key eq 'sanitize_mode') {
-        my %valid_modes = map { $_ => 1 } qw(strict relaxed);
-        unless ($valid_modes{$value}) {
-            $self->display_error_message("Invalid sanitize_mode: $value");
-            $self->writeline("Valid modes: strict, relaxed", markdown => 0);
-            return;
-        }
-        
-        $self->{config}->set('sanitize_mode', $value);
-        $self->{config}->save();
-        
-        # Apply immediately to TextSanitizer
-        eval {
-            require CLIO::Util::TextSanitizer;
-            CLIO::Util::TextSanitizer::set_sanitize_mode($value);
-        };
-        
-        my %mode_desc = (
-            strict  => "Warn on invisible character injection (default, recommended)",
-            relaxed => "Filter invisible chars silently (for binary/hex data analysis)",
-        );
-        
-        $self->display_system_message("Sanitize mode set to: $value");
-        $self->display_info_message($mode_desc{$value});
-        return;
-    }
-    
-    # Handle log_level
-    if ($key eq 'log_level') {
-        my %valid_levels = map { $_ => 1 } qw(ERROR WARNING INFO DEBUG);
-        unless ($valid_levels{uc($value)}) {
-            $self->display_error_message("Invalid log_level: $value");
-            $self->writeline("Valid levels: ERROR, WARNING, INFO, DEBUG", markdown => 0);
-            return;
-        }
-        my $new_level = uc($value);
-        $ENV{CLIO_LOG_LEVEL} = $new_level;
-        $self->{config}->set('log_level', $new_level);
-        $self->{config}->save();
-        $self->display_system_message("Log level set to: $new_level (saved)");
-        return;
-    }
-    
-    # Handle boolean values for terminal toggle settings
-    if ($key =~ /^(terminal_|enable_|show_|session_replay)/) {
-        if ($value =~ /^(true|1|yes|on)$/i) {
-            $value = 1;
-        } elsif ($value =~ /^(false|0|no|off)$/i) {
-            $value = 0;
-        } else {
-            $self->display_error_message("Invalid boolean value for $key: $value");
-            $self->writeline("Use: true/false, 1/0, yes/no, on/off", markdown => 0);
-            return;
-        }
-        
-        if ($key eq 'terminal_passthrough') {
-            if ($value) {
-                $self->display_info_message("Passthrough mode: All commands will execute with direct terminal access");
-                $self->display_info_message("Agent will see exit codes but not command output");
-            } else {
-                $self->display_info_message("Passthrough mode disabled: Output will be captured for agent");
-                $self->display_info_message("Auto-detection (terminal_autodetect) may still enable passthrough for interactive commands");
-            }
-        } elsif ($key eq 'terminal_autodetect') {
-            if ($value) {
-                $self->display_info_message("Auto-detect enabled: Interactive commands (git commit, vim, GPG) will use passthrough automatically");
-            } else {
-                $self->display_info_message("Auto-detect disabled: All commands will capture output unless terminal_passthrough is true");
-            }
-        } elsif ($key eq 'enable_subagents') {
-            if ($value) {
-                $self->display_info_message("Sub-agents enabled: agent_operations tool will be available");
-            } else {
-                $self->display_info_message("Sub-agents disabled: agent_operations tool will be hidden from AI");
-            }
-            $self->{config}->set($key, $value);
-            $self->{config}->save();
-            $self->display_system_message("Restart session for changes to take effect");
-            return;
-        } elsif ($key eq 'enable_remote') {
-            if ($value) {
-                $self->display_info_message("Remote execution enabled: remote_execution tool will be available");
-            } else {
-                $self->display_info_message("Remote execution disabled: remote_execution tool will be hidden from AI");
-            }
-            $self->{config}->set($key, $value);
-            $self->{config}->save();
-            $self->display_system_message("Restart session for changes to take effect");
-            return;
-        } elsif ($key eq 'auto_discover_skills') {
-            if ($value) {
-                $self->display_info_message("Skill auto-discovery enabled: installed skill catalog will be injected into the system prompt");
-            } else {
-                $self->display_info_message("Skill auto-discovery disabled: skill catalog hidden and skill_operations tool removed");
-            }
-            $self->{config}->set($key, $value);
-            $self->{config}->save();
-            $self->display_system_message("Restart session for changes to take effect");
-            return;
-        } elsif ($key eq 'session_replay') {
-            if ($value) {
-                $self->display_info_message("Session replay enabled: history will be rendered when resuming/switching sessions");
-            } else {
-                $self->display_info_message("Session replay disabled: history will NOT be rendered on resume/switch");
-            }
-            $self->{config}->set($key, $value);
-            $self->{config}->save();
-            return;
-        } elsif ($key eq 'show_banner') {
-            if ($value) {
-                $self->display_info_message("Startup banner will be shown on next session");
-            } else {
-                $self->display_info_message("Startup banner will be suppressed on next session. Use --no-banner for one-off.");
-            }
-            $self->{config}->set($key, $value);
-            $self->{config}->save();
-            return;
-        }
-    }
-    
-    # Handle numeric config keys
-    if ($key eq 'session_replay_max') {
-        unless ($value =~ /^\d+$/) {
-            $self->display_error_message("Invalid session_replay_max: must be a number (0 for no limit)");
-            return;
-        }
-        $self->{config}->set($key, int($value));
-        $self->{config}->save();
-        if (int($value) == 0) {
-            $self->display_system_message("Session replay message limit set to: unlimited");
-        } else {
-            $self->display_system_message("Session replay message limit set to: $value messages");
-        }
-        return;
-    }
-    
-    # Handle style separately
-    if ($key eq 'style') {
+    $value = $normalized;
+
+    # Keys that act on live objects rather than the config hash.
+    if ($spec->{type} eq 'theme_style') {
         my $theme_mgr = $self->{chat}->{theme_mgr};
         if ($theme_mgr->set_style($value)) {
             if ($self->{session} && $self->{session}->state()) {
                 $self->{session}->state()->{style} = $value;
                 $self->{session}->save();
             }
+            $self->{config}->set('style', $value);
+            $self->{config}->save();
             $self->display_system_message("Style set to: $value");
         } else {
             $self->display_error_message("Style '$value' not found. Use /style list to see available styles.");
         }
         return;
     }
-    
-    # Handle theme separately
-    if ($key eq 'theme') {
+
+    if ($spec->{type} eq 'theme') {
         my $theme_mgr = $self->{chat}->{theme_mgr};
         if ($theme_mgr->set_theme($value)) {
             if ($self->{session} && $self->{session}->state()) {
                 $self->{session}->state()->{theme} = $value;
                 $self->{session}->save();
             }
+            $self->{config}->set('theme', $value);
+            $self->{config}->save();
             $self->display_system_message("Theme set to: $value");
         } else {
             $self->display_error_message("Theme '$value' not found. Use /theme list to see available themes.");
         }
         return;
     }
-    
-    # Set the config value
+
     if ($key eq 'working_directory') {
-        # Validate directory exists and is accessible
-        require CLIO::Util::InputHelpers;
-        my ($valid, $result) = CLIO::Util::InputHelpers::validate_directory($value, 1, 0);
-        unless ($valid) {
-            $self->display_error_message($result);
-            return;
+        $self->{config}->set('working_directory', $value);
+        $self->{config}->save();
+        $self->display_system_message("Global working directory set to: $value");
+        if ($self->{session} && $self->{session}->state()) {
+            $self->{session}->state()->{working_directory} = $value;
+            $self->{session}->save();
+            $self->display_info_message("Applied to the current session too.");
         }
-        $value = $result;  # Use validated/normalized path
+        $self->display_info_message("New sessions still start in the launch directory; use /config workdir for the current session only.");
+        return;
     }
-    
+
+    if ($key eq 'sanitize_mode') {
+        # Applied to the running filter as well as persisted.
+        eval {
+            require CLIO::Util::TextSanitizer;
+            CLIO::Util::TextSanitizer::set_sanitize_mode($value);
+        };
+    }
+
+    if ($key eq 'log_level') {
+        $ENV{CLIO_LOG_LEVEL} = $value;
+    }
+
     $self->{config}->set($key, $value);
-    $self->display_system_message("Config '$key' set to: $value");
-    $self->display_system_message("Use /config save to persist");
+    unless ($self->{config}->save()) {
+        $self->display_error_message("Failed to save $key to the config file");
+        return;
+    }
+
+    $self->display_system_message(sprintf("%s set to: %s", $spec->{label}, $self->_format_config_value($spec, $value)));
+
+    # Consequences the user should know about.
+    $self->display_info_message($spec->{note}) if $spec->{note};
+    if ($spec->{restart}) {
+        $self->display_info_message("Takes effect on the next session start.");
+    }
+    if ($key eq 'block_credential_egress' && !$value) {
+        $self->display_info_message("WARNING: this is the check that keeps a copied key from reaching an aggregator endpoint");
+    }
+    if ($key eq 'redact_level' && $value eq 'off') {
+        $self->display_info_message("WARNING: All secrets and PII may be exposed to the AI and logs");
+    }
+    if ($key eq 'security_level' && $value eq 'relaxed') {
+        $self->display_info_message("WARNING: Network and credential access commands run without a prompt");
+    }
 }
+
+=head2 _config_key_specs()
+
+Return the table of settable /config keys.
+
+One table drives three things that previously drifted: /config set
+validation, the "unknown key" listing, and the SETTABLE KEYS section of
+/config help. Add a key here and it appears in all three.
+
+Spec fields:
+  type    - bool | count | number | jitter | enum | dir | list | string |
+            theme_style | theme
+  label   - name used in the confirmation message
+  desc    - one-line description for /config help
+  group   - help section: ui | runtime | security | network | tools | sessions
+  values  - allowed values (enum)
+  min/max - numeric bounds
+  note    - extra line printed after setting the value
+  restart - value applies on the next session start
+
+=cut
+
+my %CONFIG_KEY_SPECS;
+
+=head2 settable_keys (Class)
+
+Return the canonical /config set key names.
+
+Usable as a class method (C<< CLIO::UI::Commands::Config->settable_keys >>)
+so tab completion and tests can read the table without building a
+command object.
+
+=cut
+
+sub settable_keys {
+    my $self = shift;
+    return sort keys %{ $self->_config_key_specs() };
+}
+
+sub _config_key_specs {
+    my ($self) = @_;
+
+    return \%CONFIG_KEY_SPECS if %CONFIG_KEY_SPECS;
+
+    %CONFIG_KEY_SPECS = (
+        style => {
+            type => 'theme_style', group => 'ui', label => 'Style',
+            desc => 'UI color scheme (see /style list)',
+        },
+        theme => {
+            type => 'theme', group => 'ui', label => 'Theme',
+            desc => 'Banner and template theme (see /theme list)',
+        },
+        show_banner => {
+            type => 'bool', group => 'ui', label => 'Startup banner',
+            desc => 'Display the startup banner (--no-banner overrides once)',
+        },
+        session_replay => {
+            type => 'bool', group => 'ui', label => 'Session replay',
+            desc => 'Render history when resuming or switching sessions',
+        },
+        session_replay_max => {
+            type => 'count', group => 'ui', label => 'Session replay limit',
+            desc => 'Messages replayed before paginating (0 = unlimited)',
+        },
+        log_level => {
+            type => 'enum', group => 'ui', label => 'Log level',
+            values => [qw(ERROR WARNING INFO DEBUG)], upper => 1,
+            desc => 'Log verbosity',
+        },
+        working_directory => {
+            type => 'dir', group => 'ui', label => 'Working directory',
+            desc => 'Project directory (/config workdir sets it for this session only)',
+        },
+        terminal_passthrough => {
+            type => 'bool', group => 'runtime', label => 'Terminal passthrough',
+            desc => 'Force direct terminal access; agent sees exit codes only',
+            note => 'Direct access hides command output from the agent.',
+        },
+        terminal_autodetect => {
+            type => 'bool', group => 'runtime', label => 'Terminal autodetect',
+            desc => 'Route full-screen commands (vim, less, top, tmux, gpg) through the terminal',
+        },
+        redact_level => {
+            type => 'enum', group => 'security', label => 'Redaction level',
+            values => [qw(strict standard api_permissive pii off)],
+            desc => 'Secret/PII redaction: strict, standard, api_permissive, pii, off',
+        },
+        block_credential_egress => {
+            type => 'bool', group => 'security', label => 'Credential egress check',
+            desc => 'Refuse requests whose body contains a configured API key',
+        },
+        security_level => {
+            type => 'enum', group => 'security', label => 'Command security level',
+            values => [qw(relaxed standard strict)],
+            desc => 'Command risk prompts: relaxed, standard, strict',
+        },
+        sanitize_mode => {
+            type => 'enum', group => 'security', label => 'Sanitize mode',
+            values => [qw(strict relaxed)],
+            desc => 'Invisible-character filter: strict warns, relaxed filters silently',
+        },
+        http_proxy => {
+            type => 'string', group => 'network', label => 'HTTP proxy',
+            desc => 'Proxy URL for API and web requests (empty string to clear)',
+        },
+        retry_max_attempts => {
+            type => 'count', group => 'network', label => 'Max retry attempts',
+            desc => 'Total attempts for a transient failure (default 3)',
+        },
+        retry_max_server_attempts => {
+            type => 'count', group => 'network', label => 'Max server-error attempts',
+            desc => 'Attempts for 5xx responses (0 = unlimited, default 0)',
+        },
+        retry_max_rate_limit_attempts => {
+            type => 'count', group => 'network', label => 'Max rate-limit attempts',
+            desc => 'Attempts for 429 responses (0 = unlimited, default 0)',
+        },
+        retry_max_delay => {
+            type => 'number', group => 'network', label => 'Retry delay cap',
+            desc => 'Ceiling on one transient-error wait, seconds (default 300)',
+        },
+        retry_rate_limit_max_delay => {
+            type => 'number', group => 'network', label => 'Rate-limit delay cap',
+            desc => 'Ceiling on one rate-limit wait, seconds (default 900)',
+        },
+        retry_jitter => {
+            type => 'jitter', group => 'network', label => 'Retry jitter',
+            desc => 'Fractional jitter on computed waits, 0 to 0.5 (default 0.2)',
+        },
+        http_connect_timeout => {
+            type => 'number', group => 'network', label => 'Connect timeout',
+            desc => 'Seconds to open one connection (default 10)',
+        },
+        http_stall_timeout => {
+            type => 'count', group => 'network', label => 'Stall timeout',
+            desc => 'Seconds a stalled transfer may idle (0 = disabled)',
+        },
+        enable_subagents => {
+            type => 'bool', group => 'tools', label => 'Sub-agents',
+            desc => 'Expose the agent tool for spawning sub-agents',
+            restart => 1,
+        },
+        enable_remote => {
+            type => 'bool', group => 'tools', label => 'Remote execution',
+            desc => 'Expose the remote execution tool',
+            restart => 1,
+        },
+        auto_discover_skills => {
+            type => 'bool', group => 'tools', label => 'Skill auto-discovery',
+            desc => 'Inject the installed skill catalog and expose the skill tool',
+            restart => 1,
+        },
+        auto_create_skills => {
+            type => 'bool', group => 'tools', label => 'Skill auto-create',
+            desc => 'Let the agent write reusable skills after substantial work',
+        },
+        enabled_tools => {
+            type => 'list', group => 'tools', label => 'Enabled tools',
+            desc => 'Comma-separated allowlist of tool names (overrides disabled_tools)',
+            restart => 1,
+        },
+        disabled_tools => {
+            type => 'list', group => 'tools', label => 'Disabled tools',
+            desc => 'Comma-separated list of tool names to hide',
+            restart => 1,
+        },
+        llamacpp_reasoning_control => {
+            type => 'bool', group => 'tools', label => 'llama.cpp reasoning control',
+            desc => 'Send reasoning_control and use the control endpoint for local servers',
+        },
+        session_auto_prune => {
+            type => 'bool', group => 'sessions', label => 'Session auto-prune',
+            desc => 'Delete old sessions at startup',
+        },
+        session_prune_days => {
+            type => 'count', group => 'sessions', label => 'Session prune age',
+            desc => 'Delete sessions older than this many days (default 30)',
+        },
+        file_umask => {
+            type => 'octal', group => 'sessions', label => 'File umask',
+            desc => 'Permissions removed from new files (octal, e.g. 022, 077)',
+        },
+        editor => {
+            type => 'string', group => 'sessions', label => 'Editor',
+            desc => 'Editor used by /edit and editor-based commands',
+        },
+    );
+
+    return \%CONFIG_KEY_SPECS;
+}
+
+=head2 _validate_config_value($key, $spec, $raw)
+
+Validate and normalize one value against its spec.
+
+Returns: (1, $normalized) on success, (0, undef, $error) on failure.
+
+=cut
+
+sub _validate_config_value {
+    my ($self, $key, $spec, $raw) = @_;
+
+    my $type = $spec->{type};
+
+    if ($type eq 'bool') {
+        return (1, 1) if $raw =~ /^(true|1|yes|on)$/i;
+        return (1, 0) if $raw =~ /^(false|0|no|off)$/i;
+        return (0, undef, "Invalid boolean value for $key: $raw. Use on/off, true/false, yes/no, 1/0.");
+    }
+
+    if ($type eq 'enum') {
+        my $candidate = $spec->{upper} ? uc($raw) : lc($raw);
+        my %valid = map { ($spec->{upper} ? uc($_) : lc($_)) => $_ } @{$spec->{values}};
+        return (0, undef, "Invalid $key: $raw. Valid values: " . join(', ', @{$spec->{values}}))
+            unless exists $valid{$candidate};
+        return (1, $valid{$candidate});
+    }
+
+    if ($type eq 'count') {
+        return (0, undef, "Invalid $key: $raw. Must be a whole number >= 0.") unless $raw =~ /^\d+$/;
+        return (1, int($raw));
+    }
+
+    if ($type eq 'number') {
+        return (0, undef, "Invalid $key: $raw. Must be a positive number.") unless $raw =~ /^\d+(?:\.\d+)?$/;
+        return (0, undef, "Invalid $key: $raw. Must be greater than 0.") unless $raw > 0;
+        return (1, $raw + 0);
+    }
+
+    if ($type eq 'jitter') {
+        return (0, undef, "Invalid $key: $raw. Must be a number between 0 and 0.5.") unless $raw =~ /^\d*(?:\.\d+)?$/ && length $raw;
+        return (0, undef, "Invalid $key: $raw. Must be between 0 and 0.5.") if $raw < 0 || $raw > 0.5;
+        return (1, $raw + 0);
+    }
+
+    if ($type eq 'octal') {
+        return (0, undef, "Invalid $key: $raw. Must be octal digits, e.g. 022 or 077.")
+            unless $raw =~ /^[0-7]{1,4}$/;
+        return (1, oct($raw));
+    }
+
+    if ($type eq 'dir') {
+        require CLIO::Util::InputHelpers;
+        my ($valid, $result) = CLIO::Util::InputHelpers::validate_directory($raw, 1, 0);
+        return (0, undef, $result) unless $valid;
+        return (1, $result);
+    }
+
+    if ($type eq 'list') {
+        my @items = grep { length } map { s/^\s+|\s+$//gr } split /,/, $raw;
+        return (0, undef, "Invalid $key: empty list.") unless @items;
+        return (1, join(',', @items));
+    }
+
+    if ($type eq 'string') {
+        # An empty value is how you clear http_proxy/editor, but the
+        # dispatcher refuses empty values before we get here. Accept the
+        # literal word so clearing stays possible.
+        my $value = ($raw eq 'none' || $raw eq 'unset') ? '' : $raw;
+        return (1, $value);
+    }
+
+    # theme_style / theme are validated by their handler.
+    return (1, $raw);
+}
+
+=head2 _format_config_value($spec, $value)
+
+Render a stored value for the confirmation message.
+
+=cut
+
+sub _format_config_value {
+    my ($self, $spec, $value) = @_;
+
+    my $type = $spec->{type};
+
+    return $value ? 'on' : 'off' if $type eq 'bool';
+    return sprintf('%04o', $value) if $type eq 'octal';
+    return '(cleared)' if $type eq 'string' && $value eq '';
+    return $value;
+}
+
 
 =head2 show_global_config
 
@@ -637,8 +745,12 @@ sub show_global_config {
     $self->display_section_header("UI Settings");
     my $style = $self->{config}->get('style') || 'default';
     my $theme = $self->{config}->get('theme') || 'default';
-    my $loglevel = $ENV{CLIO_LOG_LEVEL} || $self->{config}->get('log_level') || 'ERROR';
-    
+    my $stored_level = $self->{config}->get('log_level') || 'ERROR';
+    my $loglevel = $ENV{CLIO_LOG_LEVEL} || $stored_level;
+    # ENV wins at runtime, so say so rather than hiding the stored value.
+    $loglevel .= " (env override; stored: $stored_level)"
+        if $ENV{CLIO_LOG_LEVEL} && uc($ENV{CLIO_LOG_LEVEL}) ne uc($stored_level);
+
     $self->display_key_value("Color Style", $style, 18);
     $self->display_key_value("Output Theme", $theme, 18);
     $self->display_key_value("Log Level", $loglevel, 18);
@@ -682,7 +794,27 @@ sub show_global_config {
     # Sandbox status
     my $sandbox = $self->{config}->get('sandbox') ? 'ACTIVE' : 'off';
     $self->display_key_value("Sandbox", $sandbox, 18);
-    
+
+    # Network and retries. These come from the Config getters so the
+    # displayed value is the one the HTTP layer will actually use.
+    $self->writeline("", markdown => 0);
+    $self->display_section_header("Network");
+    my $proxy = $self->{config}->get('http_proxy');
+    $proxy = (defined $proxy && length $proxy)
+        ? $proxy
+        : ($ENV{HTTPS_PROXY} || $ENV{HTTP_PROXY} || $ENV{ALL_PROXY} || '[none]');
+    $self->display_key_value("Proxy", $proxy, 18);
+    $self->display_key_value("Connect Timeout", $self->{config}->get_http_connect_timeout() . 's', 18);
+    my $stall = $self->{config}->get_http_stall_timeout();
+    $self->display_key_value("Stall Timeout", ($stall ? "${stall}s" : 'disabled'), 18);
+    my $server_attempts = $self->{config}->get_retry_max_server_attempts();
+    $self->display_key_value("Server Retries",
+        ($server_attempts ? $server_attempts : 'unlimited') . ' (' . $self->{config}->get_retry_max_delay() . 's cap)', 18);
+    my $rl_attempts = $self->{config}->get_retry_max_rate_limit_attempts();
+    $self->display_key_value("Rate-Limit Retries",
+        ($rl_attempts ? $rl_attempts : 'unlimited') . ' (' . $self->{config}->get_retry_rate_limit_max_delay() . 's cap)', 18);
+    $self->display_key_value("Retry Jitter", int($self->{config}->get_retry_jitter() * 100) . '%', 18);
+
     # Feature Switches
     $self->writeline("", markdown => 0);
     $self->display_section_header("Features");
@@ -699,22 +831,42 @@ sub show_global_config {
     my $session_replay = $self->{config}->get('session_replay');
     $session_replay = 1 unless defined $session_replay;
     $self->display_key_value("Session Replay", $session_replay ? 'enabled' : 'disabled', 18);
-    
+
+    my $auto_create = $self->{config}->get('auto_create_skills');
+    $auto_create = 1 unless defined $auto_create;
+    $self->display_key_value("Skill Auto-Create", $auto_create ? 'enabled' : 'disabled', 18);
+
     # Paths
     $self->writeline("", markdown => 0);
     $self->display_section_header("Paths & Files");
     require Cwd;
-    my $workdir = $self->{config}->get('working_directory') || Cwd::getcwd();
+    # The active session's directory wins over the global default; they
+    # are different settings and showing only one of them is how the two
+    # get confused for each other.
+    my $session_workdir = ($self->{session} && $self->{session}->state())
+        ? $self->{session}->state()->{working_directory}
+        : undef;
+    my $global_workdir = $self->{config}->get('working_directory');
+    my $workdir = $session_workdir || $global_workdir || Cwd::getcwd();
     my $config_file = $self->{config}->{config_file};
-    
+
     $self->display_key_value("Working Dir", $workdir, 18);
+    $self->display_key_value("Global Default", ($global_workdir || '[launch directory]'), 18) if $session_workdir;
     $self->display_key_value("Config File", $config_file, 18);
-    $self->display_key_value("Sessions Dir", File::Spec->catdir('.clio', 'sessions'), 18);
+    my $umask = $self->{config}->get('file_umask');
+    $self->display_key_value("New File Umask", (defined $umask ? sprintf('%04o', $umask) : '[process]'), 18);
+    my $prune = $self->{config}->get('session_auto_prune') ? 'enabled' : 'disabled';
+    $self->display_key_value("Session Prune",
+        $prune . ($self->{config}->get('session_auto_prune')
+            ? ' (' . ($self->{config}->get('session_prune_days') || 30) . ' days)'
+            : ''), 18);
+    require CLIO::Util::PathResolver;
+    $self->display_key_value("Sessions Dir", CLIO::Util::PathResolver::get_sessions_dir(), 18);
     $self->display_key_value("Styles Dir", File::Spec->catdir('.', 'styles'), 18);
     $self->display_key_value("Themes Dir", File::Spec->catdir('.', 'themes'), 18);
-    
+
     $self->writeline("", markdown => 0);
-    $self->display_info_message("Use '/config save' to persist changes");
+    $self->display_info_message("Each '/config set' is saved immediately; /config save persists UI state only");
     $self->writeline("", markdown => 0);
 }
 

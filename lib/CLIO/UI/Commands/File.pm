@@ -114,9 +114,12 @@ sub _display_file_help {
     $self->display_command_header("FILE");
     
     $self->display_section_header("COMMANDS");
-    $self->display_command_row("/file read <path>", "Read and display file (markdown rendered)", 25);
+    $self->display_command_row("/file read <path>", "Read and display file (aliases: view, cat)", 25);
     $self->display_command_row("/file edit <path>", "Open file in external editor (\$EDITOR)", 25);
-    $self->display_command_row("/file list [path]", "List directory contents (default: .)", 25);
+    $self->display_command_row("/file list [path]", "List directory contents (alias: ls, default: .)", 25);
+    $self->display_command_row("/file help", "Show this help", 25);
+    $self->writeline("", markdown => 0);
+    $self->display_system_message("Bare aliases also work: /read, /view, /cat, /edit");
     $self->writeline("", markdown => 0);
     
     $self->display_section_header("EXAMPLES");

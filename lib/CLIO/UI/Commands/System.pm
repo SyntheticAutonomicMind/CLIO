@@ -247,6 +247,11 @@ sub handle_security_command {
     my $action = $args[0] || '';
     my $scope  = $args[1];
 
+    if ($action eq 'help' || $action eq '?' || $action eq '-h' || $action eq '--help') {
+        $self->_show_security_help();
+        return;
+    }
+
     if ($action eq 'revoke') {
         $self->_security_revoke(@args[1 .. $#args]);
         return;
@@ -329,6 +334,32 @@ sub handle_security_command {
         $self->display_key_value("Lifetime", "no expiry");
     }
     $self->display_key_value("Tip", "Use /security revoke <number> for one grant, /security reset [scope] for all");
+}
+
+=head2 _show_security_help()
+
+Print the /security subcommands and the grant scopes.
+
+=cut
+
+sub _show_security_help {
+    my ($self) = @_;
+
+    $self->display_command_header("SECURITY");
+    $self->display_section_header("COMMANDS");
+    $self->display_command_row("/security", "Show status and active grants", 34);
+    $self->display_command_row("/security revoke <number>", "Revoke one grant by list number", 34);
+    $self->display_command_row("/security revoke <scope> <key>", "Revoke one grant by scope and key", 34);
+    $self->display_command_row("/security reset [scope]", "Clear grants (all scopes when omitted)", 34);
+    $self->display_command_row("/security help", "Show this help", 34);
+    $self->writeline("", markdown => 0);
+
+    $self->display_section_header("SCOPES");
+    for my $scope (sort keys %SECURITY_SCOPE_LABELS) {
+        $self->display_key_value($scope, $SECURITY_SCOPE_LABELS{$scope}, 12);
+    }
+    $self->writeline("", markdown => 0);
+    $self->display_system_message("Prompts are controlled by /config set security_level and sandbox");
 }
 
 =head2 _security_revoke(@target) (Internal)

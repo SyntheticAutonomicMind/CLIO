@@ -35,6 +35,11 @@ CLIO::UI::Commands::Memory - Long-term memory commands for CLIO
 Handles long-term memory (LTM) management commands including:
 - /memory [list|ls] [type] - List all patterns
 - /memory store <type> [data] - Store a new pattern (via AI)
+- /memory corroborate <text> - Add a corroboration to an entry
+- /memory promote <text> - Promote an entry to the TRUSTED tier
+- /memory tier <text> - Show the trust tier of an entry
+- /memory prune [days] - Prune old or low-confidence entries
+- /memory stats - Show entry counts
 - /memory clear - Clear all LTM patterns
 
 Types: discovery, solution, pattern, workflow, failure, rule
@@ -83,7 +88,10 @@ sub handle_memory_command {
     # Parse subcommand
     my $subcmd = @args ? lc($args[0]) : 'list';
     
-    if ($subcmd eq 'list' || $subcmd eq 'ls' || $subcmd eq '' || $subcmd eq 'help') {
+    if ($subcmd eq 'help' || $subcmd eq '-h' || $subcmd eq '--help') {
+        $self->_print_usage();
+    }
+    elsif ($subcmd eq 'list' || $subcmd eq 'ls' || $subcmd eq '') {
         my $filter_type = $args[1] ? lc($args[1]) : undef;
         $self->_list_patterns($ltm, $filter_type);
     }
@@ -110,16 +118,29 @@ sub handle_memory_command {
     }
     else {
         $self->display_error_message("Unknown subcommand: $subcmd");
-        $self->writeline("Usage:", markdown => 0);
-        $self->display_list_item("/memory [list|ls] [type] - List patterns");
-        $self->display_list_item("/memory store <type> [data] - Store pattern (requires AI)");
-        $self->display_list_item("/memory corroborate <search_text> - Add corroboration to entry");
-        $self->display_list_item("/memory promote <search_text> - Promote entry to TRUSTED tier");
-        $self->display_list_item("/memory tier <search_text> - Show trust tier of entry");
-        $self->display_list_item("/memory prune [max_age_days] - Prune old/low-confidence entries");
-        $self->display_list_item("/memory stats - Show LTM statistics");
-        $self->display_list_item("/memory clear - Clear all patterns");
+        $self->_print_usage();
     }
+}
+
+=head2 _print_usage
+
+Print the /memory subcommand list. Shared by /memory help and the
+unknown-subcommand error so the two cannot list different commands.
+
+=cut
+
+sub _print_usage {
+    my ($self) = @_;
+
+    $self->writeline("Usage:", markdown => 0);
+    $self->display_list_item("/memory [list|ls] [type] - List patterns");
+    $self->display_list_item("/memory store <type> [data] - Store pattern (requires AI)");
+    $self->display_list_item("/memory corroborate <search_text> - Add corroboration to entry");
+    $self->display_list_item("/memory promote <search_text> - Promote entry to TRUSTED tier");
+    $self->display_list_item("/memory tier <search_text> - Show trust tier of entry");
+    $self->display_list_item("/memory prune [max_age_days] - Prune old/low-confidence entries");
+    $self->display_list_item("/memory stats - Show LTM statistics");
+    $self->display_list_item("/memory clear - Clear all patterns");
 }
 
 =head2 _list_patterns($ltm, $filter_type)
@@ -349,10 +370,19 @@ sub _prune_patterns {
         $max_age_days = int($args[0]);
     }
     
-    # Get stats before
+    # get_stats reports the storage keys (problem_solutions, code_patterns).
+    # Reading solutions/patterns here returned undef and made every total
+    # a meaningless sum of zeros.
+    my @stat_keys = qw(discoveries problem_solutions code_patterns workflows failures);
+    my $sum_stats = sub {
+        my ($stats) = @_;
+        my $total = 0;
+        $total += $stats->{$_} // 0 for @stat_keys;
+        return $total;
+    };
+
     my $before = $ltm->get_stats();
-    my $before_total = $before->{discoveries} + $before->{solutions} + 
-                       $before->{patterns} + $before->{workflows} + $before->{failures};
+    my $before_total = $sum_stats->($before);
     
     $self->display_command_header("LTM PRUNING");
     $self->writeline("Before: $before_total entries", markdown => 0);
@@ -364,8 +394,7 @@ sub _prune_patterns {
     
     # Get stats after
     my $after = $ltm->get_stats();
-    my $after_total = $after->{discoveries} + $after->{solutions} + 
-                      $after->{patterns} + $after->{workflows} + $after->{failures};
+    my $after_total = $sum_stats->($after);
     
     # Display results
     $self->writeline("Removed:", markdown => 0);
@@ -515,34 +544,30 @@ sub _show_stats {
     $self->display_command_header("LTM STATISTICS");
     
     $self->writeline("Entries:", markdown => 0);
-    $self->writeline(sprintf("  Discoveries:    %3d", $stats->{discoveries}), markdown => 0);
-    $self->writeline(sprintf("  Solutions:      %3d", $stats->{solutions}), markdown => 0);
-    $self->writeline(sprintf("  Code Patterns:  %3d", $stats->{patterns}), markdown => 0);
-    $self->writeline(sprintf("  Workflows:      %3d", $stats->{workflows}), markdown => 0);
-    $self->writeline(sprintf("  Failures:       %3d", $stats->{failures}), markdown => 0);
-    $self->writeline(sprintf("  Context Rules:  %3d", $stats->{context_rules}), markdown => 0);
+    $self->writeline(sprintf("  Discoveries:    %3d", $stats->{discoveries} // 0), markdown => 0);
+    $self->writeline(sprintf("  Solutions:      %3d", $stats->{problem_solutions} // 0), markdown => 0);
+    $self->writeline(sprintf("  Code Patterns:  %3d", $stats->{code_patterns} // 0), markdown => 0);
+    $self->writeline(sprintf("  Workflows:      %3d", $stats->{workflows} // 0), markdown => 0);
+    $self->writeline(sprintf("  Failures:       %3d", $stats->{failures} // 0), markdown => 0);
+    $self->writeline(sprintf("  Context Rules:  %3d", $stats->{context_rules} // 0), markdown => 0);
     
-    my $total = $stats->{discoveries} + $stats->{solutions} + $stats->{patterns} + 
-                $stats->{workflows} + $stats->{failures};
+    my $total = ($stats->{discoveries} // 0) + ($stats->{problem_solutions} // 0)
+              + ($stats->{code_patterns} // 0) + ($stats->{workflows} // 0)
+              + ($stats->{failures} // 0);
     $self->writeline("  " . box_char('horizontal') x 20, markdown => 0);
     $self->writeline(sprintf("  Total:          %3d", $total), markdown => 0);
     $self->writeline("", markdown => 0);
     
-    # Timestamps
-    if ($stats->{created}) {
-        my @t = localtime($stats->{created});
-        $self->writeline(sprintf("  Created:      %04d-%02d-%02d %02d:%02d", 
-            $t[5]+1900, $t[4]+1, $t[3], $t[2], $t[1]), markdown => 0);
-    }
-    if ($stats->{last_updated}) {
-        my @t = localtime($stats->{last_updated});
-        $self->writeline(sprintf("  Last updated: %04d-%02d-%02d %02d:%02d",
-            $t[5]+1900, $t[4]+1, $t[3], $t[2], $t[1]), markdown => 0);
-    }
-    if ($stats->{last_pruned}) {
-        my @t = localtime($stats->{last_pruned});
-        $self->writeline(sprintf("  Last pruned:  %04d-%02d-%02d %02d:%02d",
-            $t[5]+1900, $t[4]+1, $t[3], $t[2], $t[1]), markdown => 0);
+    # Timestamps get_stats actually reports.
+    for my $t_key (
+        ['Last updated',    $stats->{last_updated}],
+        ['Last consolidated', $stats->{last_consolidated}],
+    ) {
+        my ($label, $epoch) = @$t_key;
+        next unless $epoch;
+        my @t = localtime($epoch);
+        $self->writeline(sprintf("  %-18s %04d-%02d-%02d %02d:%02d",
+            "$label:", $t[5]+1900, $t[4]+1, $t[3], $t[2], $t[1]), markdown => 0);
     }
     
     $self->writeline("", markdown => 0);

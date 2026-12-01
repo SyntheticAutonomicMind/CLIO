@@ -1294,8 +1294,8 @@ sub prune_ltm {
             removed => $removed,
             remaining => {
                 discoveries => $stats->{discoveries},
-                solutions => $stats->{solutions},
-                patterns => $stats->{patterns},
+                solutions => $stats->{problem_solutions},
+                patterns => $stats->{code_patterns},
             },
         );
     };

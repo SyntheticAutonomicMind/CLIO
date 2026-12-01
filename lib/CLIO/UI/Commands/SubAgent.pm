@@ -997,7 +997,7 @@ sub cmd_help {
         ], after => [''] },
         { header => 'COMMUNICATION', rows => [
             ['/subagent inbox',                  'Show UNREAD messages from agents', 35],
-            ['/subagent ack [ids]',              'Mark messages as read', 35],
+            ['/subagent ack [ids]',              'Mark messages as read (alias: acknowledge)', 35],
             ['/subagent history',                'Show ALL messages (read+unread)', 35],
             ['/subagent send <id> <msg>',        'Send message to agent', 35],
             ['/subagent reply <id> <msg>',       'Reply to agent question', 35],
@@ -1013,7 +1013,9 @@ sub cmd_help {
             ['/subagent spawn <task> --dir <path>',     'Spawn agent in project directory', 35],
             ['/subagent spawn <task> --project <name>', 'Spawn agent by project name', 35],
         ], after => [''] },
-        { header => 'MODES', rows => [], after => [
+        { header => 'MODES', rows => [
+            ['/subagent help',                   'Show this help', 35],
+        ], after => [
             $self->colorize('  Oneshot (default): ', 'BOLD') . 'Agent completes one task and exits',
             $self->colorize('  Persistent:        ', 'BOLD') . 'Agent stays alive, polls for messages',
             '',
