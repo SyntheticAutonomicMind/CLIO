@@ -22,6 +22,7 @@ use lib "$FindBin::Bin/../../lib";
 
 use Test::More;
 use CLIO::Core::APIManager;
+use CLIO::Util::JSON qw(decode_json);
 
 # Config stub. The constructor requires a valid api_base; the guard itself
 # only reads block_credential_egress plus credential_values().
@@ -210,7 +211,7 @@ subtest 'every guard call site sets retryable and error_type' => sub {
     my $src = do { local $/; <$fh> };
     close $fh;
 
-    my @sites = $src =~ /_credential_egress_guard\(/g;
+    my @sites = $src =~ /_credential_egress_review\(/g;
     cmp_ok(scalar(@sites), '>=', 3,
         'guard is called from the chat, native and native-retry paths');
 
@@ -222,6 +223,99 @@ subtest 'every guard call site sets retryable and error_type' => sub {
     my $with_nonretry = () = $src =~ /retryable\s*=>\s*0/g;
     cmp_ok($with_nonretry, '>=', 3,
         'the block is marked non-retryable at each site');
+};
+
+# ---------------------------------------------------------------------------
+# Consent path. The guard reports; the decider decides.
+# ---------------------------------------------------------------------------
+subtest 'no decider denies (safe default for headless callers)' => sub {
+    my $m = manager(keys => { openrouter => $KEY });
+    my $review = $m->_credential_egress_review(qq({"c":"$KEY"}), 'chat request');
+
+    is($review->{action}, 'deny', 'denies without a decider');
+    like($review->{error}, qr/openrouter/, 'error names the credential');
+    is_deeply($review->{labels}, ['openrouter'], 'labels are returned');
+};
+
+subtest 'once scrubs the matched value and sends the rewritten body' => sub {
+    my $m = manager(keys => { openrouter => $KEY, nvidia => $OTHER });
+
+    my @asked;
+    $m->set_credential_egress_decider(sub {
+        my ($labels, $what) = @_;
+        push @asked, [@$labels];
+        return 'once';
+    });
+
+    my $body = qq({"model":"m","messages":[{"content":"key is $KEY and $OTHER"}]});
+    my $review = $m->_credential_egress_review($body, 'chat request');
+
+    is($review->{action}, 'scrub', 'returns a scrub action');
+    is_deeply($asked[0], [qw(nvidia openrouter)], 'decider was asked with both labels');
+    unlike($review->{body}, qr/\Q$KEY\E/, 'the key is gone from the scrubbed body');
+    unlike($review->{body}, qr/\Q$OTHER\E/, 'the second key is gone too');
+    like($review->{body}, qr/\[REDACTED:openrouter\]/, 'replacement token names the label');
+
+    # The scrubbed body must still be valid JSON.
+    my $decoded = eval { decode_json($review->{body}) };
+    ok($decoded, 'scrubbed body is still valid JSON') or diag($@);
+};
+
+subtest 'deny keeps the original error and does not rewrite' => sub {
+    my $m = manager(keys => { openrouter => $KEY });
+    $m->set_credential_egress_decider(sub { return 'deny' });
+
+    my $review = $m->_credential_egress_review(qq({"c":"$KEY"}), 'chat request');
+    is($review->{action}, 'deny', 'denies');
+    ok(!exists $review->{body}, 'no body is offered on deny');
+    like($review->{error}, qr/Refusing to send/, 'reason is the refusal');
+};
+
+subtest 'a decider that dies fails closed' => sub {
+    my $m = manager(keys => { openrouter => $KEY });
+    $m->set_credential_egress_decider(sub { die "prompt failed\n" });
+
+    my $review = $m->_credential_egress_review(qq({"c":"$KEY"}), 'chat request');
+    is($review->{action}, 'deny', 'a broken prompt denies rather than sends');
+};
+
+subtest 'all remembers the scrub grant for the conversation' => sub {
+    my $m = manager(keys => { openrouter => $KEY });
+
+    my $asked = 0;
+    $m->set_credential_egress_decider(sub { $asked++; return 'all' });
+
+    my $first = $m->_credential_egress_review(qq({"c":"$KEY"}), 'chat request');
+    is($first->{action}, 'scrub', 'first request is scrubbed');
+    is($asked, 1, 'the user was asked once');
+
+    my $second = $m->_credential_egress_review(qq({"c":"$KEY"}), 'chat request');
+    is($second->{action}, 'scrub', 'second request is scrubbed');
+    is($asked, 1, 'the conversation grant means no second prompt');
+    unlike($second->{body}, qr/\Q$KEY\E/, 'the key is still removed');
+};
+
+subtest 'once does not remember the grant' => sub {
+    my $m = manager(keys => { openrouter => $KEY });
+
+    my $asked = 0;
+    $m->set_credential_egress_decider(sub { $asked++; return 'once' });
+
+    $m->_credential_egress_review(qq({"c":"$KEY"}), 'chat request');
+    $m->_credential_egress_review(qq({"c":"$KEY"}), 'chat request');
+
+    is($asked, 2, 'once is honored per request, not remembered');
+};
+
+subtest 'block_credential_egress=0 bypasses the prompt entirely' => sub {
+    my $m = manager(keys => { openrouter => $KEY }, block => 0);
+
+    my $asked = 0;
+    $m->set_credential_egress_decider(sub { $asked++; return 'once' });
+
+    my $review = $m->_credential_egress_review(qq({"c":"$KEY"}), 'chat request');
+    is($review->{action}, 'send', 'opt-out sends the body unchanged');
+    is($asked, 0, 'the user is not prompted when the guard is off');
 };
 
 done_testing();
