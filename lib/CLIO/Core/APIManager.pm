@@ -49,7 +49,7 @@ use CLIO::Core::API::MessageValidator qw(
 use CLIO::Core::API::PayloadSanitizer qw(sanitize_payload);
 use CLIO::Core::API::ResponseHandler;
 use CLIO::Util::TextSanitizer qw(sanitize_text);
-use CLIO::Security::SecretRedactor qw(find_known_secrets);
+use CLIO::Security::SecretRedactor qw(find_known_secrets redact_known_secrets);
 use CLIO::UI::Terminal qw(ui_char);
 use CLIO::Core::RateLimiter;
 use CLIO::Util::CABundle;
@@ -4228,15 +4228,19 @@ sub _prepare_api_request {
     my $json = $self->_encode_payload_json($payload, $is_streaming);
     return { error_result => $json } if ref($json) eq 'HASH' && !$json->{success};
 
-    # Last look before the body leaves the process.
-    if (my $err = $self->_credential_egress_guard($json, 'chat request')) {
+    # Last look before the body leaves the process. A 'scrub' result has
+    # already been approved by the user and carries the replacement body.
+    my $egress = $self->_credential_egress_review($json, 'chat request');
+    if ($egress->{action} eq 'deny') {
         return { error_result => {
             success   => 0,
-            error     => $err,
+            error     => $egress->{error},
             retryable => 0,
             error_type => 'credential_egress_blocked',
+            credential_labels => $egress->{labels},
         } };
     }
+    $json = $egress->{body} if $egress->{action} eq 'scrub';
 
     # Create HTTP client with appropriate timeout for the provider tier.
     # The slow tier is derived from this request's output budget, so a local
@@ -4325,15 +4329,34 @@ sub _encode_payload_json {
     return $json;
 }
 
-=head2 _credential_egress_guard($body, $what)
+=head2 set_credential_egress_decider($coderef)
 
-Check a serialized request body for configured credentials before it is
-sent. Returns an error message when the request must not go out, or undef
-when it may proceed.
+Install a callback that decides what to do when an outbound body carries a
+configured credential. The callback receives C<< (\@labels, $what) >> and
+returns C<'once'> to scrub this request, C<'all'> to scrub this and later
+requests in the conversation, or C<'deny'> to refuse.
 
-    if (my $err = $self->_credential_egress_guard($json, 'chat request')) {
-        return { success => 0, error => $err };
-    }
+APIManager sits below the UI layer and has no way to prompt. The
+orchestrator owns the terminal, so it installs the decider. Without one,
+the guard denies, which is the safe default for sub-agents, C<--input>
+runs, and embedded callers.
+
+=cut
+
+sub set_credential_egress_decider {
+    my ($self, $decider) = @_;
+    $self->{credential_egress_decider} = $decider;
+    return 1;
+}
+
+=head2 _credential_egress_review($body, $what)
+
+Decide what to do about configured credentials in a serialized request
+body. Returns a hashref:
+
+    { action => 'send',  body => $body }
+    { action => 'scrub', body => $scrubbed, labels => [...] }
+    { action => 'deny',  error => $message, labels => [...] }
 
 A credential belongs in a header. When one appears in a body it arrived
 there by accident - copied from a config dump, echoed by a tool result
@@ -4342,11 +4365,11 @@ Sending it hands the key to whoever terminates the connection, which for
 an aggregator model is a third party rather than the provider configured
 locally.
 
-Detection only, never rewriting. By this point the body is the exact bytes
-about to be transmitted; substituting inside it would send a payload that
-differs from the one the caller assembled, and a provider that rejects it
-would be debugged against a request nobody wrote. The caller is told which
-label matched and gets to decide.
+Detection never rewrites on its own. By this point the body is the exact
+bytes about to be transmitted; substituting inside it silently would send
+a payload that differs from the one the caller assembled. When a decider
+approves C<'once'>, the rewrite is explicit and the caller sends the
+returned body.
 
 C<block_credential_egress> is on by default. Set to 0 to log and send.
 The scan is a handful of literal substring searches over a string that was
@@ -4355,35 +4378,106 @@ allowlist: no provider puts an API key in a request body.
 
 =cut
 
-sub _credential_egress_guard {
+sub _credential_egress_review {
     my ($self, $body, $what) = @_;
-    return undef unless defined $body && length $body;
-    return undef unless $self->{config};
+
+    my $pass = { action => 'send', body => $body };
+    return $pass unless defined $body && length $body;
+    return $pass unless $self->{config};
 
     my %secrets = eval { $self->{config}->credential_values };
-    return undef unless %secrets;
+    return $pass unless %secrets;
 
     my @leaking = eval { find_known_secrets($body, secrets => \%secrets) };
-    return undef unless @leaking;
+    return $pass unless @leaking;
 
-    my $labels = join(', ', sort @leaking);
+    my @labels = sort @leaking;
+    my $labels = join(', ', @labels);
     my $block  = $self->{config}->get('block_credential_egress');
     $block = 1 unless defined $block;
 
     if (!$block) {
         log_warning('APIManager',
             "Credential(s) present in outgoing $what body but block_credential_egress is off: $labels");
-        return undef;
+        return $pass;
+    }
+
+    my $err = $self->_credential_egress_message($what, $labels);
+
+    # A conversation that already approved scrubbing for every matched
+    # label does not need to be asked again. Scrubbing is the only granted
+    # action, so remembering it cannot widen what leaves the process.
+    my $granted = $self->{_credential_scrub_grant} || {};
+    my @ungranted = grep { !$granted->{$_} } @labels;
+    if (!@ungranted) {
+        my ($scrubbed, $hits) = redact_known_secrets($body, secrets => \%secrets);
+        log_warning('APIManager',
+            "Scrubbed $hits occurrence(s) of credential(s) previously approved for this conversation from $what: $labels");
+        return { action => 'scrub', body => $scrubbed, labels => [@labels] };
+    }
+
+    # No decider means no way to ask. Deny, which is the pre-consent behavior.
+    my $decider = $self->{credential_egress_decider};
+    if ($decider) {
+        my $decision = eval { $decider->([@labels], $what) };
+        if ($@) {
+            log_warning('APIManager', "Credential egress decider failed: $@");
+            $decision = 'deny';
+        }
+
+        if (defined $decision && ($decision eq 'once' || $decision eq 'all')) {
+            if ($decision eq 'all') {
+                $self->{_credential_scrub_grant}{$_} = 1 for @labels;
+                log_debug('APIManager',
+                    "Scrub approved for this conversation: $labels");
+            }
+            my ($scrubbed, $hits) = redact_known_secrets($body, secrets => \%secrets);
+            log_warning('APIManager',
+                "Scrubbed $hits occurrence(s) of configured credential(s) from approved $what: $labels");
+            return { action => 'scrub', body => $scrubbed, labels => [@labels] };
+        }
+
+        log_debug('APIManager', "User denied credential egress for $what: $labels");
+        return { action => 'deny', error => $err, labels => [@labels] };
     }
 
     log_warning('APIManager',
         "Blocked $what containing configured credential(s): $labels");
+    return { action => 'deny', error => $err, labels => [@labels] };
+}
+
+=head2 _credential_egress_message($what, $labels)
+
+Build the user-facing refusal. Names the matched labels and the opt-out,
+and says plainly that nothing was transmitted.
+
+=cut
+
+sub _credential_egress_message {
+    my ($self, $what, $labels) = @_;
     return "Refusing to send $what: its body contains what looks like a "
          . "configured API key ($labels). Credentials belong in a request "
          . "header, so this is almost certainly accidental. Nothing was "
          . "sent. Check whether a key was copied into the conversation or "
          . "a config file was read into context. To send anyway, set "
          . "block_credential_egress to 0.";
+}
+
+=head2 _credential_egress_guard($body, $what)
+
+Compatibility wrapper over L</_credential_egress_review> for callers that
+only need the refusal message. Returns the error string (or undef when the
+request may proceed), and in list context also the matched labels. A body
+approved for scrubbing reports undef here; callers that must send the
+scrubbed bytes use the review method directly.
+
+=cut
+
+sub _credential_egress_guard {
+    my ($self, $body, $what) = @_;
+    my $review = $self->_credential_egress_review($body, $what);
+    return undef unless $review->{action} eq 'deny';
+    return wantarray ? ($review->{error}, $review->{labels}) : $review->{error};
 }
 
 # Log JSON encoding/validation errors to /tmp/clio_json_errors.log
@@ -7125,13 +7219,17 @@ sub _send_native_streaming {
     # Same check as the OpenAI-compatible path: a native body is assembled
     # by the provider module, so it needs its own look before sending.
     if ($request) {
-        my $err = $self->_credential_egress_guard($request->{body}, 'native request');
-        return {
-            success    => 0,
-            error      => $err,
-            retryable  => 0,
-            error_type => 'credential_egress_blocked',
-        } if $err;
+        my $egress = $self->_credential_egress_review($request->{body}, 'native request');
+        if ($egress->{action} eq 'deny') {
+            return {
+                success           => 0,
+                error             => $egress->{error},
+                retryable         => 0,
+                error_type        => 'credential_egress_blocked',
+                credential_labels => $egress->{labels},
+            };
+        }
+        $request->{body} = $egress->{body} if $egress->{action} eq 'scrub';
     }
     
     # Initialize tracking
@@ -7546,14 +7644,17 @@ sub _send_native_streaming {
                     );
 
                 # Rebuilt body, so it gets the same check as the first one.
-                if (my $err = $self->_credential_egress_guard($request_retry->{body}, 'native retry request')) {
+                my $egress = $self->_credential_egress_review($request_retry->{body}, 'native retry request');
+                if ($egress->{action} eq 'deny') {
                     return {
-                        success    => 0,
-                        error      => $err,
-                        retryable  => 0,
-                        error_type => 'credential_egress_blocked',
+                        success           => 0,
+                        error             => $egress->{error},
+                        retryable         => 0,
+                        error_type        => 'credential_egress_blocked',
+                        credential_labels => $egress->{labels},
                     };
                 }
+                $request_retry->{body} = $egress->{body} if $egress->{action} eq 'scrub';
 
                 my $retry_response;
                 eval {

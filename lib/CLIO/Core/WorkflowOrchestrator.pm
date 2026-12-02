@@ -128,6 +128,17 @@ sub new {
     
     bless $self, $class;
 
+    # Let the credential egress guard ask before refusing a request whose
+    # body carries a configured key. APIManager has no UI handle, so the
+    # decision has to come from here. The closure reads ui/spinner lazily
+    # because Chat sets them after construction and replaces the spinner
+    # between turns.
+    if ($args{api_manager} && $args{api_manager}->can('set_credential_egress_decider')) {
+        $args{api_manager}->set_credential_egress_decider(sub {
+            return $self->_decide_credential_egress(@_);
+        });
+    }
+
     # Initialize tool output formatter
     $self->{formatter} = CLIO::UI::ToolOutputFormatter->new(
         ui => $args{ui},
@@ -370,6 +381,68 @@ sub _session_max_iterations {
     my $value = $state->{api_config}{max_iterations};
     return undef unless defined $value;
     return $value + 0;
+}
+
+=head2 _decide_credential_egress(\@labels, $what)
+
+Ask the user what to do about a request body that carries a configured
+credential. Returns C<'once'> to scrub the matched values from this
+request, C<'all'> to do the same for the rest of the conversation, or
+C<'deny'>.
+
+Called from APIManager's egress guard through the decider installed in the
+constructor. Denies without prompting when there is no terminal, when the
+run is non-interactive, or when no UI is attached: those contexts cannot
+present a choice, and the guard must not block on a prompt nobody sees.
+
+The only grantable action is scrubbing. A credential in a body is never
+sent raw on this path: the choice is between replacing it for one request,
+replacing it for the conversation, and refusing. Because the value stays
+in stored history, a conversation-wide grant is what keeps a poisoned
+transcript from asking on every turn.
+
+=cut
+
+sub _decide_credential_egress {
+    my ($self, $labels, $what) = @_;
+
+    return 'deny' if $self->{non_interactive};
+    return 'deny' unless -t STDIN;
+
+    my $ui = $self->{ui};
+    return 'deny' unless $ui && $ui->can('colorize');
+
+    # Chat replaces the spinner between turns and the orchestrator's
+    # reference is refreshed by SimpleAIAgent; prefer the UI's live one.
+    my $spinner = $self->{spinner} || ($ui ? $ui->{spinner} : undef);
+
+    require CLIO::Security::Consent;
+
+    my @labels = @{ $labels || [] };
+    my $label_text = join(', ', @labels) || 'configured credential';
+    my $options = CLIO::Security::Consent::options_text(
+        allow_label => 'this conversation',
+        grantable   => 1,
+    );
+
+    my $decision = CLIO::Security::Consent::read_answer(
+        caller    => 'CredentialEgress',
+        spinner   => $spinner,
+        grantable => 1,
+        prompt    => sub {
+            print "\n";
+            print $ui->colorize('  SECURITY CHECK ', 'WARNING'), "\n\n";
+            print "  The outbound $what body contains configured credential(s): $label_text\n";
+            print "  Approving replaces those values with [REDACTED:label] before sending.\n";
+            print "  The stored conversation is not modified; a conversation grant is\n";
+            print "  remembered for this session only.\n";
+            print "  $options: ";
+        },
+    );
+
+    log_debug('WorkflowOrchestrator', "Credential egress decision: $decision ($label_text)");
+    return $decision if $decision eq 'once' || $decision eq 'all';
+    return 'deny';
 }
 
 # _looks_premature_stop retained as a deprecated compatibility shim.
