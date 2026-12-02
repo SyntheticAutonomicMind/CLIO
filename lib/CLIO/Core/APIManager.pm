@@ -4361,9 +4361,11 @@ body. Returns a hashref:
 A credential belongs in a header. When one appears in a body it arrived
 there by accident - copied from a config dump, echoed by a tool result
 that is now part of the conversation, or interpolated into a message.
-Sending it hands the key to whoever terminates the connection, which for
-an aggregator model is a third party rather than the provider configured
-locally.
+Sending it transmits the key to whatever endpoint is configured, and that
+endpoint records prompts. For a hosted aggregator the recipient is a third
+party rather than the provider the key belongs to; for a local inference
+server it is a log file on the same machine. Both are reasons not to send
+it, so the check does not need to know which kind of endpoint it is.
 
 Detection never rewrites on its own. By this point the body is the exact
 bytes about to be transmitted; substituting inside it silently would send
@@ -4458,8 +4460,10 @@ sub _credential_egress_message {
     return "Refusing to send $what: its body contains what looks like a "
          . "configured API key ($labels). Credentials belong in a request "
          . "header, so this is almost certainly accidental. Nothing was "
-         . "sent. Check whether a key was copied into the conversation or "
-         . "a config file was read into context. To send anyway, set "
+         . "sent. A tool result that echoed the environment or read a "
+         . "config file is the usual source. Approving the request "
+         . "replaces these values with [REDACTED:label] before it leaves "
+         . "the process; to disable the check entirely, set "
          . "block_credential_egress to 0.";
 }
 

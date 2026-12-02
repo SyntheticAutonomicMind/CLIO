@@ -11,6 +11,7 @@ use parent 'CLIO::UI::Commands::Base';
 use Carp qw(croak);
 use CLIO::Util::PathResolver qw(expand_tilde);
 use CLIO::Core::Logger qw(should_log log_debug log_warning);
+use CLIO::Security::SecretRedactor qw(redact_structure MIN_SECRET_LENGTH);
 
 =head1 NAME
 
@@ -177,6 +178,12 @@ sub handle_session_command {
         return;
     }
     
+    # /session scrub - replace stored credentials in place
+    if ($action eq 'scrub') {
+        $self->_scrub_session_credentials();
+        return;
+    }
+    
     # /session trim [days] - prune old sessions
     if ($action eq 'trim' || $action eq 'prune') {
         $self->_trim_sessions(@args);
@@ -219,6 +226,7 @@ sub _display_session_help {
     $self->display_command_row("/session name [name]", "Show or set session name", 30);
     $self->display_command_row("/session new", "Show how to create new session", 30);
     $self->display_command_row("/session clear", "Clear current session history", 30);
+    $self->display_command_row("/session scrub", "Replace stored credentials in this session", 30);
     $self->display_command_row("/session view [N|all]", "Replay history (alias: replay)", 30);
     $self->display_command_row("/session trim [days]", "Remove old sessions (alias: prune)", 30);
     $self->display_command_row("/session export [file]", "Export current session to HTML", 30);
@@ -231,6 +239,7 @@ sub _display_session_help {
     $self->display_command_row("/session name \"My project\"", "Set friendly name", 35);
     $self->display_command_row("/session view 50", "Replay last 50 messages", 35);
     $self->display_command_row("/session view all", "Replay full session history", 35);
+    $self->display_command_row("/session scrub", "Clean a session that captured an API key", 35);
     $self->writeline("", markdown => 0);
 }
 
@@ -459,6 +468,114 @@ sub _clear_session_history {
     $self->{session}->save();
     
     $self->display_system_message("Session history cleared");
+}
+
+=head2 _scrub_session_credentials
+
+Replace configured credential values that are already stored in this
+session with labelled tokens, and save.
+
+This is the repair path for a transcript that captured a key before the
+tool-output scrub existed, or while C<redact_level> allowed it. The egress
+guard refuses requests built from such a transcript, and the only other
+remedies are discarding the conversation or disarming the guard. Scrubbing
+the stored copies resolves the condition instead of working around it.
+
+Both persisted copies are covered: C<history>, which conversation history
+is read from, and C<yarn>, which holds the compression threads. C<stm>,
+C<input_history>, and C<context_files> are included for the same reason.
+C<api_config>, C<security>, C<billing>, and C<api_keys> are skipped - they
+hold the credentials the process needs, and rewriting them would destroy
+the configuration rather than clean the transcript.
+
+Only values this config already knows are matched, so detection does not
+depend on a key's format. Short values are ignored for the same reason the
+tool-output scrub ignores them: a four-character local placeholder would
+rewrite unrelated text.
+
+=cut
+
+sub _scrub_session_credentials {
+    my ($self) = @_;
+
+    my $session = $self->{session} || $self->{chat}->{session};
+    unless ($session && $session->can('state')) {
+        $self->display_error_message("No active session");
+        return;
+    }
+
+    my $config = $self->{chat}->{config};
+    unless ($config && $config->can('credential_values')) {
+        $self->display_error_message("No configuration available");
+        return;
+    }
+
+    my %secrets = eval { $config->credential_values };
+    if ($@) {
+        $self->display_error_message("Could not read configured credentials: $@");
+        return;
+    }
+    unless (%secrets) {
+        $self->display_info_message("No credentials are configured - nothing to scrub");
+        return;
+    }
+
+    my $state = $session->state();
+
+    # Containers that carry conversation text. Everything else is left alone,
+    # including the config-shaped keys named in skip_keys below.
+    my @containers = grep { defined $state->{$_} }
+                     qw(history yarn stm input_history context_files);
+
+    my %skip_keys = map { $_ => 1 }
+                    qw(api_config security billing api_keys credential_labels);
+
+    my $total = 0;
+    my %per_container;
+
+    for my $name (@containers) {
+        my $hits = eval {
+            redact_structure(
+                $state->{$name},
+                secrets   => \%secrets,
+                skip_keys => \%skip_keys,
+            );
+        };
+        if ($@) {
+            log_warning('Session', "Scrub of $name failed: $@");
+            next;
+        }
+        next unless $hits;
+        $per_container{$name} = $hits;
+        $total += $hits;
+    }
+
+    if (!$total) {
+        $self->display_info_message(
+            "No configured credentials found in this session - nothing to scrub");
+        return;
+    }
+
+    unless ($session->save()) {
+        $self->display_error_message(
+            "Credentials were scrubbed in memory but the session could not be saved");
+        return;
+    }
+
+    my $labels = join(', ', sort grep { length $secrets{$_} >= MIN_SECRET_LENGTH }
+                           keys %secrets);
+    $self->display_success_message(
+        "Scrubbed $total credential occurrence(s) from this session");
+    $self->display_key_value("Replaced", $labels, 22);
+    for my $name (sort keys %per_container) {
+        $self->display_key_value(ucfirst($name), $per_container{$name}, 22);
+    }
+    $self->display_info_message(
+        "The session file was rewritten. Values are now [REDACTED:label].");
+
+    my $session_id = $session->can('session_id') ? $session->session_id : 'unknown';
+    log_debug('Session',
+        "Scrubbed $total credential occurrence(s) from session $session_id");
 }
 
 =head2 _trim_sessions($days)

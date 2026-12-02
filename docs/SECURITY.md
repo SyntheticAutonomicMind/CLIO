@@ -10,7 +10,7 @@ prompt injection, data exfiltration, credential theft, and accidental system dam
 | Layer | Module | Purpose |
 |-------|--------|---------|
 | **1. Invisible Character Filter** | `InvisibleCharFilter.pm` | Block unicode prompt injection |
-| **2. Secret Redaction** | `SecretRedactor.pm` | Strip credentials from AI context |
+| **2. Secret Redaction** | `SecretRedactor.pm` | Strip credentials from AI context, refuse them outbound |
 | **3. Path Authorization** | `PathAuthorizer.pm` | Control file system access |
 | **4. Command Analysis** | `CommandAnalyzer.pm` | Classify command risk and intent |
 | **5. Web Security** | `WebOperations.pm` | Gate outbound HTTP requests |
@@ -19,9 +19,14 @@ prompt injection, data exfiltration, credential theft, and accidental system dam
 ### What these layers do not cover
 
 These six layers defend against content arriving at, or being written by, the
-agent. None of them restrict where your data goes once you have chosen a
-provider. CLIO sends your prompts, your source code, and your tool results to
-the provider you select, and that is by design - it is how a hosted model works.
+agent. With one exception they do not restrict where your data goes once you
+have chosen a provider. CLIO sends your prompts, your source code, and your tool
+results to the provider you select, and that is by design - it is how a hosted
+model works.
+
+The exception is credentials. Layer 2 checks every outbound request body for an
+API key that is configured in this installation and refuses to send it. That
+covers keys, not source code or prompts.
 
 If you select a gateway, a second operator sits in that path and forwards your
 requests to models authored by other labs. CLIO labels these providers in
@@ -55,9 +60,11 @@ but instruct the AI to perform malicious actions.
 
 ## Layer 2: Secret Redaction
 
-**Module:** `lib/CLIO/Security/SecretRedactor.pm`
+**Modules:** `lib/CLIO/Security/SecretRedactor.pm`, `lib/CLIO/Core/ToolExecutor.pm`,
+`lib/CLIO/Core/APIManager.pm`
 
-Detects and redacts secrets from tool output BEFORE it reaches the AI or logs.
+Detects and redacts secrets from tool output BEFORE it reaches the AI or logs,
+and refuses to send a request body that still carries a considered credential.
 
 **Redaction Levels** (configurable via `/config set redact_level`):
 
@@ -74,6 +81,71 @@ addresses, credit card numbers, SSNs, and more.
 
 **Key Property:** Even if the AI is tricked into reading `~/.ssh/id_rsa`, the key
 content is redacted before the AI can see or exfiltrate it.
+
+### Configured credentials are matched exactly
+
+Patterns match key *shapes*, and a shape is only caught once someone has
+described it. Providers introduce new formats regularly, so a key whose format
+is not yet in the pattern list passes through a level that promises to redact
+API keys. A credential configured in this installation is known exactly, so it
+is also matched literally against tool output and replaced with
+`[REDACTED:label]`. This works regardless of format.
+
+Values shorter than 20 characters are skipped, so a local placeholder such as
+`1234` does not rewrite every port number and byte count in your output.
+
+### Outbound check (`block_credential_egress`)
+
+Before a request leaves the process, its serialized body is checked for every
+configured credential value. If one is present the request is refused, because a
+credential belongs in a request header - arriving in a body means it came from a
+tool result, a config file, or a message.
+
+| Setting | Behavior |
+|---------|----------|
+| On (default, or unset) | Refuse, and offer a choice when a terminal is available |
+| `0` | Log a warning and send |
+
+When a terminal is available the refusal is a decision, not a dead end:
+
+```
+(o)nce | (a)llow this conversation | (n)o deny
+```
+
+Approving replaces the matched values with `[REDACTED:label]` in that request
+only. The stored conversation is not modified. `(a)llow this conversation`
+remembers the scrub for the rest of the session, so a transcript holding a key
+does not ask on every turn. There is no option that sends the raw value:
+scrubbing is the most permissive answer offered.
+
+Non-interactive runs (`--input`), sub-agent sessions, and any caller without a
+UI deny without prompting. A prompt that nobody can see must not block a
+request.
+
+**Interaction with `redact_level`:** these two settings answer different
+questions. `redact_level` decides whether a *pattern* rewrites text.
+`block_credential_egress` decides whether a *known configured value* may be
+transmitted. When the outbound check is armed it wins, because retaining the
+value in a tool result cannot succeed - the request carrying it would be
+refused. To let the agent work with keys, set `redact_level api_permissive`
+**and** `block_credential_egress 0`. That pairing is coherent and is left alone.
+
+### Repairing a session that already captured a key
+
+The outbound check refuses requests built from a transcript that contains a
+credential, which leaves a session that can only be discarded or disarmed. Both
+are worse than fixing the transcript:
+
+```
+/session scrub
+```
+
+This rewrites `[REDACTED:label]` over every configured credential value stored in
+the session - `history`, `yarn` threads, short-term memory, input history, and
+context files - then saves. `api_config` and `security` are skipped, so the
+configuration holding the credentials is untouched. The command reports how many
+occurrences it replaced and in which containers, and is a no-op the second time
+because the values are already gone.
 
 ---
 
@@ -373,6 +445,13 @@ The attacker would need to bypass ALL layers simultaneously to succeed.
 /config set redact_level standard       # Default: redact everything (recommended)
 /config set redact_level pii            # Only PII
 /config set redact_level off           # No redaction (dangerous)
+
+# Control the outbound credential check
+/config set block_credential_egress on  # Default: refuse a body carrying a key
+/config set block_credential_egress off # Send anyway (logged as a warning)
+
+# Repair a session that already captured a key
+/session scrub
 
 # Enable sandbox mode
 clio --sandbox --new

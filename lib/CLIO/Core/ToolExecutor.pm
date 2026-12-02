@@ -972,10 +972,33 @@ that matches no pattern passes straight through a level that promises to
 redact API keys. A configured value is known exactly, so matching it
 exactly cannot miss regardless of format.
 
-The level decides, via the redactor's own table, rather than a hardcoded
-level name. That keeps C<api_permissive> doing what it exists to do - let
-the agent work with API keys - and keeps C<off> an honest opt-out. Forcing
-a stronger level here would silently break both.
+There are two independent reasons to scrub a known value, and either one
+is sufficient:
+
+=over 4
+
+=item * The redaction level puts API keys in scope. The level decides via
+the redactor's own table rather than a hardcoded name, which keeps
+C<api_permissive> doing what it exists to do and keeps C<off> an honest
+opt-out.
+
+=item * C<block_credential_egress> is armed. That setting refuses any
+request whose body carries a configured value, so a key retained here
+cannot reach the model as part of a tool result. It reaches the egress
+guard instead, and the request is refused. Scrubbing is the only outcome
+that lets the tool result through.
+
+=back
+
+The second case is what keeps C<redact_level> of C<off> from being a
+half-promise. C<off> is a statement about pattern-based rewriting, not a
+decision to keep a credential the process already holds exactly in
+conversation history. When the guard is armed the two would otherwise
+contradict, and the contradiction resolves as a failed request.
+
+The combination that still bypasses both is C<redact_level=api_permissive>
+with C<block_credential_egress=0>: the agent works with keys and the guard
+does not stand in the way. That pairing is coherent and is left alone.
 
 Short configured values are skipped by
 L<CLIO::Security::SecretRedactor/redact_known_secrets>. A local provider
@@ -986,9 +1009,16 @@ whose key is C<1234> would otherwise rewrite every 1234 in a tool result.
 sub _scrub_configured_credentials {
     my ($self, $output, $level) = @_;
     return $output unless defined $output && length $output;
-    return $output
-        unless CLIO::Security::SecretRedactor->level_redacts_api_keys($level);
     return $output unless $self->{config};
+
+    my $level_says_scrub =
+        CLIO::Security::SecretRedactor->level_redacts_api_keys($level);
+
+    # Undefined means the default (armed), matching APIManager's guard.
+    my $guard_armed = $self->{config}->get('block_credential_egress');
+    $guard_armed = 1 unless defined $guard_armed;
+
+    return $output unless $level_says_scrub || $guard_armed;
 
     my %secrets = eval { $self->{config}->credential_values };
     return $output unless %secrets;
@@ -997,7 +1027,8 @@ sub _scrub_configured_credentials {
     return $output unless $hits;
 
     log_debug('ToolExecutor',
-        "Scrubbed $hits configured credential occurrence(s) from tool output");
+        "Scrubbed $hits configured credential occurrence(s) from tool output"
+        . ($level_says_scrub ? '' : ' (retained by redact_level, scrubbed because block_credential_egress is armed)'));
     return $scrubbed;
 }
 
