@@ -55,9 +55,29 @@ sub new {
     # Assign object references separately
     $self->{session} = $args{session};
     $self->{api_manager} = $args{api_manager};
+    # Preferred over api_manager: reinit_api_manager() replaces the agent's
+    # api object when the model or provider changes, so a reference captured
+    # at construction time goes stale.
+    $self->{ai_agent} = $args{ai_agent};
     
     bless $self, $class;
     return $self;
+}
+
+=head2 _api_manager
+
+Return the live APIManager, if one is available. Prefers the AI agent's
+current api object so model switches are reflected immediately.
+
+=cut
+
+sub _api_manager {
+    my ($self) = @_;
+
+    if ($self->{ai_agent} && $self->{ai_agent}->{api}) {
+        return $self->{ai_agent}->{api};
+    }
+    return $self->{api_manager};
 }
 
 
@@ -261,15 +281,36 @@ sub _display_memory_stats {
     # Last request's budget record. This is the authority: the numbers come
     # from the code that enforced the budget for that request.
     my $entries = $state->can('context_stats') ? $state->context_stats() : [];
-    my $last = (@$entries) ? $entries->[-1] : undef;
+
+    my $api = $self->_api_manager();
+    my $current_model = $api ? eval { $api->get_current_model() } : undef;
+
+    # Prefer a plan recorded for the model in effect now. After a model
+    # switch the newest entry describes the previous model, and rendering
+    # it as "Context window" reports the old window as if it were current.
+    my $last;
+    if ($current_model) {
+        for my $entry (reverse @$entries) {
+            next unless ref($entry) eq 'HASH';
+            if (($entry->{model} // '') eq $current_model) {
+                $last = $entry;
+                last;
+            }
+        }
+    } else {
+        # No live APIManager (unit tests, early init): fall back to the
+        # newest record rather than dropping the budget display entirely.
+        $last = (@$entries) ? $entries->[-1] : undef;
+    }
+
     my $budget = ($last && ref($last->{budget}) eq 'HASH') ? $last->{budget} : {};
     my $breakdown = ref($budget->{breakdown}) eq 'HASH' ? $budget->{breakdown} : {};
 
     # Fall back to the model caps when no request has been recorded yet
-    # (first turn of a session).
+    # (first turn of a session, or the first turn after a model switch).
     my $context_window = $budget->{context_window};
-    if (!defined $context_window && $self->{api_manager}) {
-        my $caps = $self->{api_manager}->get_model_capabilities($self->{api_manager}->get_current_model());
+    if (!defined $context_window && $api) {
+        my $caps = eval { $api->get_model_capabilities($current_model) };
         $context_window = $caps->{max_context_window_tokens} || $caps->{context_window} if $caps;
     }
 
@@ -280,7 +321,11 @@ sub _display_memory_stats {
     $estimated = $active_tokens if !defined $estimated;
 
     my $status;
-    if (defined $effective_limit && defined $estimated && $estimated > $effective_limit) {
+    if (!$last) {
+        # Say so explicitly rather than calling an empty plan "Healthy".
+        my $on_model = $current_model ? " on $current_model" : '';
+        $status = $self->colorize("No request recorded$on_model yet", 'DIM');
+    } elsif (defined $effective_limit && defined $estimated && $estimated > $effective_limit) {
         $status = $self->colorize("OVER BUDGET - next request will trim", 'ERROR');
     } elsif (defined $trim_target && defined $estimated && $estimated > $trim_target) {
         $status = $self->colorize("Within budget, above trim target", 'WARN');
@@ -304,7 +349,14 @@ sub _display_memory_stats {
     }
 
     $self->writeline("", markdown => 0);
-    $self->writeline(sprintf("%-22s %s", "Model:", $last ? $last->{model} : ($self->{api_manager} ? $self->{api_manager}->get_current_model() : 'unknown')), markdown => 0);
+    my $model_display = $current_model || ($last ? $last->{model} : 'unknown');
+    $self->writeline(sprintf("%-22s %s", "Model:", $model_display), markdown => 0);
+    if (!$last && @$entries && $current_model) {
+        my $previous = $entries->[-1]{model} // 'unknown';
+        $self->writeline(sprintf("%-22s %s", "",
+            "no request recorded on this model yet (last request used $previous)"),
+            markdown => 0);
+    }
     $self->writeline(sprintf("%-22s %s", "Context window:",
         $self->_format_tokens($context_window)), markdown => 0);
 

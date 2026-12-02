@@ -50,14 +50,33 @@ use CLIO::UI::Commands::Context;
 
     sub new { return bless { state => $_[1] }, shift }
     sub state { return $_[0]{state} }
+
+    package FakeAPI;
+
+    sub new {
+        my ($class, %args) = @_;
+        return bless { model => $args{model}, caps => $args{caps} || {} }, $class;
+    }
+
+    sub get_current_model { return $_[0]{model} }
+
+    sub get_model_capabilities {
+        my ($self, $model) = @_;
+        return $self->{caps}{$model // $self->{model}};
+    }
+
+    package FakeAI;
+
+    sub new { return bless { api => $_[1] }, shift }
 }
 
 sub rendered {
-    my ($state) = @_;
+    my ($state, $api) = @_;
     my $chat = FakeChat->new();
     my $cmd = CLIO::UI::Commands::Context->new(
         chat    => $chat,
         session => FakeSession->new($state),
+        ai_agent => $api ? FakeAI->new($api) : undef,
     );
     $cmd->_display_memory_stats();
     return join("\n", $chat->lines());
@@ -143,6 +162,85 @@ subtest 'renders with no recorded request' => sub {
     my $out = rendered($state);
     like($out, qr/Status:/, 'status rendered without a plan');
     unlike($out, qr/Effective limit:/, 'plan fields omitted when no request was recorded');
+    $state->cleanup();
+};
+
+subtest 'previous model plan is not reported as the current window' => sub {
+    my $state = make_state();
+    $state->record_context_stats({
+        timestamp => time(),
+        model     => 'openrouter/old-model',
+        budget    => {
+            context_window  => 1_048_576,
+            prompt_budget   => 866_304,
+            tool_tokens     => 18_996,
+            effective_limit => 847_308,
+            trim_target     => 635_481,
+            estimated_after => 240_000,
+            trimmed         => 0,
+        },
+        usage_prompt_tokens => 244_703,
+    });
+
+    my $api = FakeAPI->new(
+        model => 'openrouter/new-model',
+        caps  => {
+            'openrouter/new-model' => {
+                max_context_window_tokens => 32_000,
+                max_output_tokens         => 8_000,
+            },
+        },
+    );
+
+    my $out = rendered($state, $api);
+    like($out, qr/Model:\s+openrouter\/new-model/,
+        'current model is displayed, not the previous model');
+    like($out, qr/Context window:\s+32K tokens/,
+        'current model context window is displayed');
+    like($out, qr/no request recorded on this model yet/,
+        'stale plan is called out explicitly');
+    unlike($out, qr/Effective limit:/,
+        'previous model budget is not rendered as current');
+    unlike($out, qr/1\.0M tokens/,
+        'previous model window is not shown');
+    $state->cleanup();
+};
+
+subtest 'the newest plan for the active model is rendered' => sub {
+    my $state = make_state();
+    $state->record_context_stats({
+        timestamp => time(),
+        model     => 'openrouter/old-model',
+        budget    => {
+            context_window  => 1_048_576,
+            effective_limit => 847_308,
+            trim_target     => 635_481,
+            estimated_after => 240_000,
+        },
+    });
+    $state->record_context_stats({
+        timestamp => time(),
+        model     => 'openrouter/new-model',
+        budget    => {
+            context_window  => 32_000,
+            effective_limit => 24_000,
+            trim_target     => 18_000,
+            estimated_after => 12_000,
+            trimmed         => 0,
+        },
+    });
+
+    my $api = FakeAPI->new(
+        model => 'openrouter/new-model',
+        caps  => {
+            'openrouter/new-model' => { max_context_window_tokens => 32_000 },
+        },
+    );
+
+    my $out = rendered($state, $api);
+    like($out, qr/Context window:\s+32K tokens/, 'active model window');
+    like($out, qr/Effective limit:\s+24K tokens/, 'active model plan');
+    unlike($out, qr/no request recorded on this model yet/, 'plan exists');
     $state->cleanup();
 };
 

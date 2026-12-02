@@ -839,8 +839,16 @@ build_endpoint_config). Returns undef if the provider has no schema.
 
 sub _get_current_provider_schema {
     my ($self) = @_;
-    my $provider = $self->{config}->get('provider') || 'openai';
-    my $api_key = $self->{config}->get('api_key') || '';
+
+    my $state = ($self->{session} && $self->{session}->can('state'))
+        ? $self->{session}->state() : undef;
+    my $ac = ($state && ref($state->{api_config}) eq 'HASH')
+        ? $state->{api_config} : {};
+
+    my $provider = (defined $ac->{provider} && length $ac->{provider})
+        ? $ac->{provider} : ($self->{config}->get('provider') || 'openai');
+    my $api_key = (defined $ac->{api_key} && length $ac->{api_key})
+        ? $ac->{api_key} : ($self->{config}->get('api_key') || '');
     require CLIO::Providers;
     my $endpoint_config = CLIO::Providers::build_endpoint_config($provider, $api_key);
     return $endpoint_config->{reasoning_schema};
@@ -859,7 +867,7 @@ sub _set_key {
         return;
     }
 
-    my $current_provider = $self->{config}->get('provider');
+    my $current_provider = $self->_effective_provider();
     $self->{config}->set_provider_key($current_provider, $value);
     $self->{config}->set('api_key', $value);
 
@@ -978,7 +986,7 @@ sub _set_base {
     # ("File Not Found") from the server because the request hits the
     # server root instead of the chat endpoint. Normalize so the user
     # doesn't have to memorize the convention.
-    my $current_provider = $self->{config}->get('provider') || '';
+    my $current_provider = $self->_effective_provider();
     my ($normalized, $normalize_msg) = $self->_normalize_local_inference_url($value, $current_provider);
     if ($normalize_msg) {
         $value = $normalized;
@@ -1074,7 +1082,7 @@ sub _set_model_candidates {
         my ($full_model, $display_model, $target_provider, $api_model) =
             $self->_resolve_model_details($m);
 
-        if ($target_provider ne ($self->{config}->get('provider') || '')) {
+        if ($target_provider ne $self->_effective_provider()) {
             my ($has_auth, $auth_error) = $self->_check_provider_auth($target_provider);
             unless ($has_auth) {
                 $self->display_error_message($auth_error);
@@ -1818,7 +1826,7 @@ sub _set_model {
 
     # Validate that the target provider has credentials configured.
     # Skipped when the target provider is already the current one (no switch implied).
-    if ($target_provider ne ($self->{config}->get('provider') || '')) {
+    if ($target_provider ne $self->_effective_provider()) {
         my ($has_auth, $auth_error) = $self->_check_provider_auth($target_provider);
         unless ($has_auth) {
             $self->display_error_message($auth_error);
@@ -1864,7 +1872,7 @@ sub _resolve_model_details {
     my ($self, $value) = @_;
 
     require CLIO::Providers;
-    my $current_provider = $self->{config}->get('provider') || '';
+    my $current_provider = $self->_effective_provider();
     my $full_model = $value;
     my $display_model = $value;
     my $has_provider_prefix = 0;
@@ -1935,7 +1943,7 @@ Arguments:
 sub _activate_model_with_provider {
     my ($self, $full_model, $target_provider, $session_only) = @_;
 
-    my $current_provider = $self->{config}->get('provider') || '';
+    my $current_provider = $self->_effective_provider();
     my $needs_switch = $target_provider && length($target_provider)
                        && $target_provider ne $current_provider;
 
@@ -2095,6 +2103,22 @@ sub _set_provider {
                 if ($provider_key) {
                     $state->{api_config}{api_key} = $provider_key;
                 }
+
+                # Match the global provider switch: activate the provider's
+                # default model. Without this the previous provider's model
+                # string stays active, its prefix wins in
+                # _prepare_endpoint_config, and the request goes to the old
+                # provider even though the session says otherwise.
+                my $default_model = $provider_config->{model};
+                if (defined $default_model && length $default_model) {
+                    if ($default_model =~ m{^\Q$base_provider\E/}
+                        || $provider_config->{keep_model_prefix}) {
+                        (my $stripped = $default_model) =~ s{^\Q$base_provider\E/}{};
+                        $state->{api_config}{model} = "$value/$stripped";
+                    } else {
+                        $state->{api_config}{model} = "$value/$default_model";
+                    }
+                }
             }
 
             $self->{session}->save();
@@ -2144,8 +2168,13 @@ sub _set_provider {
     }
     $self->_get_auth_helper()->reinit_api_manager();
 
-    # Update billing state for /usage
-    my $new_model = $self->{config}->get('model') || '';
+    # Update billing state for /usage. Ask the live manager for the model
+    # actually in effect: a session-only provider switch changes the active
+    # model without touching the global config.
+    my $api_manager = $self->_current_api_manager();
+    my $new_model = ($api_manager && $api_manager->can('get_current_model'))
+        ? $api_manager->get_current_model()
+        : ($self->{config}->get('model') || '');
     $self->_update_billing_state($new_model, $value);
 }
 
@@ -2459,15 +2488,133 @@ sub _set_capability_force {
     $self->display_system_message("$setting forced: $forced" . $self->_scope_tag($session_only));
 }
 
+=head2 _current_api_manager
+
+Return the live APIManager. The command modules hold the AI agent, and
+reinit_api_manager() replaces the agent's api object when the model or
+provider changes; a reference captured at construction time would be
+stale. `api_manager` is kept as a fallback for callers that inject one.
+
+=cut
+
+sub _current_api_manager {
+    my ($self) = @_;
+
+    if ($self->{ai_agent} && $self->{ai_agent}->{api}) {
+        return $self->{ai_agent}->{api};
+    }
+    return $self->{api_manager};
+}
+
+=head2 _effective_provider
+
+Provider currently in effect: the live APIManager knows about session-only
+provider overrides, so ask it first. Falls back to the global config when
+no manager is available (early startup, unit tests).
+
+=cut
+
+sub _effective_provider {
+    my ($self) = @_;
+
+    my $api_manager = $self->_current_api_manager();
+    if ($api_manager && $api_manager->can('get_current_provider')) {
+        my $provider = eval { $api_manager->get_current_provider() };
+        return $provider if defined $provider && length $provider;
+    }
+
+    return $self->{config} ? ($self->{config}->get('provider') || '') : '';
+}
+
+=head2 _sync_session_model_limits($model, $provider)
+
+Refresh the session's model-derived limits after a model change.
+
+State::max_tokens and State::max_output_tokens are initialized from the
+model in effect when the session starts. They are read by tools that
+inspect a session budget and are persisted into the session file, so a
+model switch that leaves the old model's values behind means the session
+reports and preserves a stale context window.
+
+Both values are overwritten unconditionally. When the capability lookup
+fails (new model, provider unreachable, unknown local server), the
+provider's default context window and the default output cap are used.
+Conditionally updating only when caps are present would preserve the
+previous model's numbers, which is the failure this exists to prevent.
+
+Arguments:
+  $model    - Full model id, including the provider prefix
+  $provider - Provider name (optional; resolved from config when omitted)
+
+=cut
+
+sub _sync_session_model_limits {
+    my ($self, $model, $provider) = @_;
+
+    return unless $model;
+    return unless $self->{session} && $self->{session}->can('state');
+    my $state = $self->{session}->state();
+    return unless $state;
+
+    my $api_manager = $self->_current_api_manager();
+    my $caps;
+    if ($api_manager && $api_manager->can('get_model_capabilities')) {
+        $caps = eval { $api_manager->get_model_capabilities($model) };
+        log_debug('Config', "Model caps lookup for $model failed: $@") if $@;
+    }
+
+    my $provider_name = $provider || $self->{config}->get('provider') || '';
+    my $base_provider = $provider_name;
+    if ($self->{config}->can('resolve_custom_provider')) {
+        $base_provider = $self->{config}->resolve_custom_provider($provider_name);
+    }
+
+    my $ctx_window = $caps && ($caps->{max_context_window_tokens}
+                            || $caps->{context_window}
+                            || $caps->{max_prompt_tokens});
+    if (!$ctx_window) {
+        require CLIO::Providers;
+        $ctx_window = CLIO::Providers::default_context_window($base_provider);
+    }
+    if ($ctx_window && $ctx_window > 0
+        && ($state->{max_tokens} // 0) != $ctx_window) {
+        log_debug('Config', "Updated session max_tokens to $ctx_window"
+            . " (model $model context window)");
+        $state->{max_tokens} = $ctx_window;
+    }
+
+    require CLIO::Core::Defaults;
+    my $max_output = ($caps && $caps->{max_output_tokens})
+        || CLIO::Core::Defaults::DEFAULT_MAX_OUTPUT_TOKENS();
+    if ($max_output && $max_output > 0
+        && ($state->{max_output_tokens} // 0) != $max_output) {
+        log_debug('Config', "Updated session max_output_tokens to $max_output"
+            . " (model $model output cap)");
+        $state->{max_output_tokens} = $max_output;
+    }
+
+    # Persist immediately: on resume the session loads these values before
+    # the first request, so an unsaved change would be lost.
+    $self->{session}->save() if $self->{session}->can('save');
+}
+
 # Update session billing state when provider or model changes mid-session.
 # Ensures /usage shows correct model name and quota without restart.
-# Also updates max_tokens so State::add_message trims at the correct threshold.
+# Also refreshes the model-derived session limits (context window and output
+# cap) so trimming and /context use the new model's values immediately.
 sub _update_billing_state {
     my ($self, $model, $provider) = @_;
 
     return unless $self->{session};
     my $state = $self->{session}->can('state') ? $self->{session}->state() : undef;
-    return unless $state && $state->{billing};
+    return unless $state;
+
+    # Model-derived limits are not billing data. Refresh them even when the
+    # session has no billing block (e.g. a synthetic/test session), and do it
+    # before the billing-only updates so a missing billing hash cannot skip it.
+    $self->_sync_session_model_limits($model, $provider);
+
+    return unless $state->{billing};
 
     # Update model name
     $state->{billing}{model} = $model if $model;
@@ -2477,28 +2624,6 @@ sub _update_billing_state {
 
     # Update selected_provider for Billing.pm's _get_active_provider()
     $state->{selected_provider} = $provider if $provider;
-
-    # Update max_tokens from model capabilities so State::add_message
-    # trims at the correct threshold for the model's context window.
-    # Also update max_output_tokens so the new prompt-budget formula
-    # (compute_prompt_budget) can reserve the actual output cap
-    # rather than the 25% SAFE_CONTEXT_PERCENT heuristic.
-    if ($model) {
-        eval {
-            my $api_manager = $self->{api_manager};
-            if ($api_manager && $api_manager->can('get_model_capabilities')) {
-                my $caps = $api_manager->get_model_capabilities($model);
-                if ($caps && $caps->{max_context_window_tokens}) {
-                    $state->{max_tokens} = $caps->{max_context_window_tokens};
-                    log_debug('Config', "Updated session max_tokens to $caps->{max_context_window_tokens} (model context window)");
-                }
-                if ($caps && $caps->{max_output_tokens}) {
-                    $state->{max_output_tokens} = $caps->{max_output_tokens};
-                    log_debug('Config', "Updated session max_output_tokens to $caps->{max_output_tokens} (model output cap)");
-                }
-            }
-        };
-    }
 
     # Fetch billing multiplier for GitHub Copilot models
     if ($provider && $provider eq 'github_copilot' && $model) {
@@ -2563,10 +2688,21 @@ sub display_config {
 
     $self->display_command_header("API Configuration");
 
-    my $provider = $self->{config}->get('provider') || 'not set';
-    my $model    = $self->{config}->get('model')    || 'not set';
-    my $api_base = $self->{config}->get('api_base') || 'not set';
-    my $api_key  = $self->{config}->get('api_key')  || '';
+    # Session-only overrides win over the global config; show what a
+    # request will actually use rather than the global value with a tag.
+    my $state = ($self->{session} && $self->{session}->can('state'))
+        ? $self->{session}->state() : undef;
+    my $ac = ($state && ref($state->{api_config}) eq 'HASH')
+        ? $state->{api_config} : {};
+
+    my $provider = (defined $ac->{provider} && length $ac->{provider})
+        ? $ac->{provider} : ($self->{config}->get('provider') || 'not set');
+    my $model    = (defined $ac->{model} && length $ac->{model})
+        ? $ac->{model} : ($self->{config}->get('model') || 'not set');
+    my $api_base = (defined $ac->{api_base} && length $ac->{api_base})
+        ? $ac->{api_base} : ($self->{config}->get('api_base') || 'not set');
+    my $api_key  = (defined $ac->{api_key} && length $ac->{api_key})
+        ? $ac->{api_key} : ($self->{config}->get('api_key') || '');
 
     my $display_key = $api_key
         ? substr($api_key, 0, 8) . '...' . substr($api_key, -4)
@@ -2574,13 +2710,9 @@ sub display_config {
 
     # Check for session-only overrides
     my %session_overrides;
-    if ($self->{session} && $self->{session}->state()) {
-        my $state = $self->{session}->state();
-        if ($state->{api_config}) {
-            for my $key (qw(provider model api_base api_key max_iterations)) {
-                $session_overrides{$key} = 1 if exists $state->{api_config}{$key};
-            }
-        }
+    for my $key (qw(provider model api_base api_key max_iterations)) {
+        $session_overrides{$key} = 1
+            if exists $ac->{$key} && defined $ac->{$key} && length $ac->{$key};
     }
 
     my $session_tag = sub { $session_overrides{$_[0]} ? $self->colorize(" (session)", 'SYSTEM') : "" };
@@ -2605,7 +2737,9 @@ sub display_config {
             my $auth = CLIO::Core::AnthropicAuth->new(
                 config        => $self->{config},
                 api_base      => $api_base ne 'not set' ? $api_base : $endpoint,
-                api_key       => $self->{config}->get_provider_key($provider),
+                api_key       => (defined $ac->{api_key} && length $ac->{api_key})
+                    ? $ac->{api_key}
+                    : $self->{config}->get_provider_key($provider),
                 provider_name => $provider,
             );
             $auth->describe($provider);
