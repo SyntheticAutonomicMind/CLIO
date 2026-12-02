@@ -427,9 +427,12 @@ sub new {
     # triggers (e.g. OpenAI "Slow Down" 503 -> report_rate_limit_for_model).
     $self->{response_handler}->set_apimanager($self);
     
-    # Initialize API key (check GitHub auth first, then config)
-
-    $self->{api_key} = $self->_get_api_key();
+    # Initialize API key (check GitHub auth first, then config).
+    # Ignore session-only overrides here: this field is the configured
+    # provider's credential, and request paths consult _effective_api_key()
+    # for the session override. Baking an override in would leave the field
+    # pointing at the wrong provider after the override is cleared.
+    $self->{api_key} = $self->_get_api_key({ ignore_session => 1 });
     
     # Sync initial token ratio to the global TokenEstimator so ALL estimation
     # (MessageValidator, ConversationManager, etc.) uses the same ratio from the start.
@@ -780,7 +783,12 @@ sub refresh_api_key {
     my $new_key = $self->_get_api_key();
     
     if ($new_key && $new_key ne $old_key) {
-        $self->{api_key} = $new_key;
+        # A session-only provider/key override owns the effective credential.
+        # Do not copy it into the configured-provider field: clearing the
+        # override would then leave the wrong provider's key behind.
+        my $session_active = defined $self->session_config_value('api_key')
+                          || defined $self->session_config_value('provider');
+        $self->{api_key} = $new_key unless $session_active;
         my $new_key_prefix = substr($new_key, 0, 10) . '...';
         log_debug('APIManager', "API key refreshed successfully ($old_key_prefix -> $new_key_prefix)");
         return 1;
@@ -835,12 +843,12 @@ sub _attempt_token_recovery {
     
     # Determine if this is a GitHub Copilot provider (check both api_base URL and provider name)
     my $is_copilot_provider = 0;
-    my $detected = provider_from_url($self->{api_base} // '');
+    my $detected = provider_from_url($self->_effective_api_base() // '');
     if ($detected && $detected eq 'github_copilot') {
         $is_copilot_provider = 1;
     }
-    if (!$is_copilot_provider && $self->{config} && $self->{config}->can('get')) {
-        my $provider = $self->{config}->get('provider') || '';
+    if (!$is_copilot_provider) {
+        my $provider = $self->_effective_provider();
         require CLIO::Providers;
         my $pdef = CLIO::Providers::get_provider($provider);
         $is_copilot_provider = 1 if $pdef && $pdef->{requires_auth} && $pdef->{requires_auth} eq 'copilot';
@@ -906,6 +914,110 @@ sub _attempt_token_recovery {
     return $refreshed ? 1 : 0;
 }
 
+=head2 _session_api_config
+
+Return the session's API override namespace, or an empty hashref.
+
+`/api set ... --session` writes model, provider, api_base, and api_key into
+C<state->{api_config}>. The config object must stay untouched so the override
+is not persisted globally, which means APIManager has to read those values
+itself. The caps/forces/max_iterations entries in the same namespace are
+already read in C<_apply_capability_overrides>.
+
+=cut
+
+sub _session_api_config {
+    my ($self) = @_;
+
+    my $session = $self->{session};
+    return {} unless $session;
+
+    my $state = (blessed($session) && $session->can('state'))
+        ? eval { $session->state() }
+        : $session;
+    return {} unless $state && ref($state->{api_config}) eq 'HASH';
+
+    return $state->{api_config};
+}
+
+=head2 session_config_value($key)
+
+Return a session-only override for C<$key>, or undef when none is set.
+Empty strings are treated as unset; clearing an override deletes the key,
+but an older session may have persisted an empty value.
+
+=cut
+
+sub session_config_value {
+    my ($self, $key) = @_;
+
+    my $api_config = $self->_session_api_config();
+    return undef unless exists $api_config->{$key};
+
+    my $value = $api_config->{$key};
+    return undef unless defined $value;
+    return undef if !ref($value) && $value eq '';
+
+    return $value;
+}
+
+=head2 _effective_provider
+
+Provider in effect for the next request: session override first, then the
+configured provider. Used anywhere request routing or capability lookup
+previously read C<config->{provider}> directly.
+
+=cut
+
+sub _effective_provider {
+    my ($self) = @_;
+
+    my $override = $self->session_config_value('provider');
+    return $override if defined $override;
+
+    return $self->{config} ? ($self->{config}->get('provider') || '') : '';
+}
+
+=head2 _effective_api_base
+
+API base URL in effect for the next request. A session-only api_base
+override wins over the configured value.
+
+=cut
+
+sub _effective_api_base {
+    my ($self) = @_;
+
+    my $override = $self->session_config_value('api_base');
+    return $override if defined $override;
+
+    return $self->{api_base};
+}
+
+=head2 _effective_api_key
+
+API key in effect for the next request. A session-only key wins; when a
+session provider override is active without its own key, resolve the new
+provider's credential instead of reusing the previous provider's key.
+
+=cut
+
+sub _effective_api_key {
+    my ($self) = @_;
+
+    my $override = $self->session_config_value('api_key');
+    return $override if defined $override;
+
+    # A session provider switch needs the destination provider's key. The
+    # instance field still holds the key loaded for the startup provider,
+    # and sending it to a different host is a credential leak.
+    if (defined $self->session_config_value('provider')) {
+        return $self->_get_api_key();
+    }
+
+    return $self->{api_key};
+}
+
 =head2 _get_api_key
 
 Get API key with priority: GitHub Copilot token > Config api_key
@@ -915,19 +1027,33 @@ No ENV variable fallback - config is the authority.
 =cut
 
 sub _get_api_key {
-    my ($self) = @_;
-    
+    my ($self, $opts) = @_;
+
+    # $opts->{ignore_session} is used by the constructor to load the
+    # configured provider's key into the instance field. Every request path
+    # uses the session-aware default.
+    my $ignore_session = ref($opts) eq 'HASH' && $opts->{ignore_session};
+
+    # Session-only credential/provider overrides apply here too. The key is
+    # returned before any lookup: the user explicitly selected it.
+    my $session_key = $ignore_session ? undef : $self->session_config_value('api_key');
+    return $session_key if defined $session_key;
+
+    my $provider = $ignore_session
+        ? ($self->{config} ? ($self->{config}->get('provider') || '') : '')
+        : $self->_effective_provider();
+    my $effective_base = $ignore_session ? $self->{api_base} : $self->_effective_api_base();
+
     # Priority 1: Check for GitHub Copilot authentication
     # Must check BOTH api_base URL AND provider name because users may override
     # api_base to a proxy (e.g. http://flip:9090) while still using GitHub auth.
     my $is_copilot_provider = 0;
-    my $detected_provider = provider_from_url($self->{api_base} // '');
+    my $detected_provider = provider_from_url($effective_base // '');
     if ($detected_provider && $detected_provider eq 'github_copilot') {
         $is_copilot_provider = 1;
     }
     # Also check by provider name (handles custom api_base proxies)
-    if (!$is_copilot_provider && $self->{config} && $self->{config}->can('get')) {
-        my $provider = $self->{config}->get('provider') || '';
+    if (!$is_copilot_provider && $provider) {
         require CLIO::Providers;
         my $pdef = CLIO::Providers::get_provider($provider);
         $is_copilot_provider = 1 if $pdef && $pdef->{requires_auth} && $pdef->{requires_auth} eq 'copilot';
@@ -960,11 +1086,10 @@ sub _get_api_key {
         log_debug('APIManager', "GitHub Copilot not authenticated via GitHub, checking for static key");
     }
     
-    # Priority 2: Check per-provider stored API key for the current provider.
+    # Priority 2: Check per-provider stored API key for the effective provider.
     # Custom providers (e.g., 'anthropic_test') store their keys via
     # set_provider_key('anthropic_test', ...). Also check for built-in per-provider keys.
     if ($self->{config} && $self->{config}->can('get') && $self->{config}->can('get_provider_key')) {
-        my $provider = $self->{config}->get('provider') || '';
         my $per_provider_key = $self->{config}->get_provider_key($provider);
         if ($per_provider_key && length($per_provider_key) > 0) {
             log_debug('APIManager', "Using per-provider API key for '$provider'");
@@ -972,9 +1097,13 @@ sub _get_api_key {
             return $per_provider_key;
         }
     }
-    
-    # Priority 3: Config api_key (fallback for GitHub Copilot or primary for other providers)
-    if ($self->{config} && $self->{config}->can('get')) {
+
+    # Priority 3: Config api_key (fallback for GitHub Copilot or primary for
+    # other providers). Skip it when a session provider override is active:
+    # config->{api_key} was loaded for the startup provider, so returning it
+    # would send that provider's credential to the overridden one.
+    if (($ignore_session || !defined $self->session_config_value('provider'))
+        && $self->{config} && $self->{config}->can('get')) {
         my $key = $self->{config}->get('api_key');
         if ($key && length($key) > 0) {
             log_debug('APIManager', "Using API key from Config");
@@ -991,8 +1120,6 @@ sub _get_api_key {
     }
     
     # No API key available - only warn if provider actually requires one
-    my $provider = ($self->{config} && $self->{config}->can('get'))
-        ? ($self->{config}->get('provider') || '') : '';
     if ($provider) {
         require CLIO::Providers;
         my $provider_def = CLIO::Providers::get_provider($provider);
@@ -1015,7 +1142,15 @@ sub get_current_model {
         return $self->{model};
     }
     
-    # Priority 2: Config is the authority for the main session
+    # Priority 2: Session-only override from /api set model ... --session.
+    # It must win over config without mutating it, so the global value is
+    # preserved when the override is cleared or the session ends.
+    my $session_model = $self->session_config_value('model');
+    if (defined $session_model && length $session_model) {
+        return $session_model;
+    }
+
+    # Priority 3: Config is the authority for the main session
     if ($self->{config} && $self->{config}->can('get')) {
        my $model = $self->{config}->get('model');
        if ($model) {
@@ -1316,7 +1451,14 @@ sub get_role_candidates {
 # Get current provider - reads from Config (PUBLIC method)
 sub get_current_provider {
     my ($self) = @_;
-    
+
+    # Session-only provider override wins over config. Read it through the
+    # same precedence used for the request path.
+    my $session_provider = $self->session_config_value('provider');
+    if (defined $session_provider && length $session_provider) {
+        return $session_provider;
+    }
+
     # Config is the authority (set_provider configures this correctly)
     if ($self->{config} && $self->{config}->can('get')) {
         my $provider = $self->{config}->get('provider');
@@ -1363,11 +1505,12 @@ sub provider_for_model {
 # Endpoint-specific configuration
 sub get_endpoint_config {
     my ($self) = @_;
-    
-    my $provider_name = $self->{config}->get('provider') || 'openai';
-    
+
+    my $provider_name = $self->_effective_provider() || 'openai';
+    my $api_key = $self->_effective_api_key();
+
     require CLIO::Providers;
-    return CLIO::Providers::build_endpoint_config($provider_name, $self->{api_key});
+    return CLIO::Providers::build_endpoint_config($provider_name, $api_key);
 }
 
 # Per-model proactive request throttle.
@@ -2149,15 +2292,15 @@ sub get_model_capabilities {
 
     # Parse provider prefix from model name
     my ($target_provider, $api_model) = $self->_parse_model_provider($model);
-    my $eff_provider = $target_provider || ($self->{config} ? ($self->{config}->get('provider') || '') : '');
+    my $eff_provider = $target_provider || $self->_effective_provider();
 
     # Determine API base for the model's provider — needed before MCM
     # so we can resolve the local_model sentinel to the actual model name.
     my $api_base;
     if ($target_provider) {
-        my $current_provider = $self->{config} ? ($self->{config}->get('provider') || '') : '';
+        my $current_provider = $self->_effective_provider();
         if ($target_provider eq $current_provider) {
-            $api_base = $self->{api_base};
+            $api_base = $self->_effective_api_base();
         } else {
             my $stored_base = $self->{config} ? $self->{config}->get_provider_base($target_provider) : undef;
             if ($stored_base) {
@@ -2165,11 +2308,11 @@ sub get_model_capabilities {
             } else {
                 require CLIO::Providers;
                 my $provider_def = CLIO::Providers::get_provider($target_provider);
-                $api_base = $provider_def ? $provider_def->{api_base} : $self->{api_base};
+                $api_base = $provider_def ? $provider_def->{api_base} : $self->_effective_api_base();
             }
         }
     } else {
-        $api_base = $self->{api_base};
+        $api_base = $self->_effective_api_base();
     }
 
     # Resolve local_model/local-model sentinel to the actual model name
@@ -2349,16 +2492,20 @@ sub _apply_capability_overrides {
         }
     }
 
-    # Resolve effective values (session override > global config)
+    # Resolve effective values (session override > global config).
+    # _session_api_config handles both shapes APIManager receives in
+    # production and tests: the Session::State object directly (from
+    # clio/Auth) and a wrapper exposing state(). The old code only
+    # handled the wrapper, so in production --session caps and forces
+    # were silently ignored.
     my %effective;
+    my $session_overrides = $self->_session_api_config();
     for my $key (qw(cap_context_window cap_max_output cap_max_prompt
                     force_tools force_vision force_reasoning)) {
         my $val;
-        if ($self->{session} && $self->{session}->can('state')) {
-            my $state = $self->{session}->state();
-            if ($state && $state->{api_config} && exists $state->{api_config}{$key}) {
-                $val = $state->{api_config}{$key};
-            }
+        if (exists $session_overrides->{$key}) {
+            my $candidate = $session_overrides->{$key};
+            $val = $candidate if defined $candidate;
         }
         unless (defined $val) {
             $val = $self->{config} ? $self->{config}->get($key) : undef;
@@ -2643,7 +2790,7 @@ sub validate_and_truncate_messages {
         tools              => $tools,
         token_ratio        => $self->{learned_token_ratio},
         config             => $self->{config},
-        api_base           => $self->{api_base},
+        api_base           => $self->_effective_api_base(),
         debug              => $self->{debug},
         model              => $model,
         active_task        => $self->{_active_task_for_trim} // '',
@@ -2743,7 +2890,7 @@ sub note_provider_input_limit {
     # capability lookup uses, so the disk entry is the one that will be
     # read next session.
     my ($provider, $api_model) = $self->_parse_model_provider($model);
-    $provider ||= ($self->{config} ? ($self->{config}->get('provider') || '') : '');
+    $provider ||= $self->_effective_provider();
     $api_model ||= $model;
     if ($provider) {
         eval {
@@ -2881,7 +3028,7 @@ sub _model_uses_responses_api {
     return 0 unless $model;
     
     # Only applies to GitHub Copilot provider
-    my $provider = $self->{config} ? $self->{config}->get('provider') : '';
+    my $provider = $self->_effective_provider();
     return 0 unless $provider;
     require CLIO::Providers;
     my $pdef = CLIO::Providers::get_provider($provider);
@@ -3228,8 +3375,11 @@ sub _prepare_endpoint_config {
     
     my $endpoint_config;
     my $endpoint;
-    
-    if ($target_provider && $target_provider ne ($self->{config}->get('provider') || '')) {
+
+    my $current_provider = $self->_effective_provider();
+    my $effective_base = $self->_effective_api_base();
+
+    if ($target_provider && $target_provider ne $current_provider) {
         # Model specifies a different provider - resolve its config
         $endpoint_config = $self->_get_endpoint_config_for_provider($target_provider);
         
@@ -3245,12 +3395,12 @@ sub _prepare_endpoint_config {
                 $base_provider = $self->{config}->resolve_custom_provider($target_provider);
             }
             my $provider_def = CLIO::Providers::get_provider($base_provider);
-            $endpoint = $provider_def ? $provider_def->{api_base} : $self->{api_base};
+            $endpoint = $provider_def ? $provider_def->{api_base} : $effective_base;
         }
     } else {
-        # Use current provider config
+        # Use current provider config (session override wins when present)
         $endpoint_config = $self->get_endpoint_config();
-        $endpoint = $self->{api_base};
+        $endpoint = $effective_base;
     }
     
     # Resolve local_model/local-model sentinel for llama.cpp and LM Studio providers.
@@ -3278,7 +3428,7 @@ sub _prepare_endpoint_config {
         config => $endpoint_config,
         endpoint => $endpoint,
         model => $api_model,
-        target_provider => $target_provider // $self->{config}->get('provider'),
+        target_provider => $target_provider // $current_provider,
     };
 }
 
@@ -3347,7 +3497,15 @@ sub _get_endpoint_config_for_provider {
     
     # Resolve API key for the target provider.
     # Custom providers store their key under their own name in api_keys.
-    my $api_key = $self->{config}->get_provider_key($provider_name);
+    # When the target is the provider selected with --session, the session
+    # key (set by the provider switch) takes precedence.
+    my $api_key;
+    my $session_provider = $self->session_config_value('provider');
+    if (defined $session_provider && $session_provider eq $provider_name) {
+        $api_key = $self->session_config_value('api_key');
+    }
+    $api_key = $self->{config}->get_provider_key($provider_name)
+        unless defined $api_key && length $api_key;
     
     # For copilot auth providers, use OAuth token
     require CLIO::Providers;
@@ -3957,13 +4115,26 @@ sub _prepare_api_request {
         log_debug('APIManager', "Model: $model");
     }
 
-    if (!$self->{api_key}) {
-        # A missing credential is permanent: no retry, backoff, or provider
-        # rotation produces a key that was never configured. With neither
-        # retryable nor error_type set, this fell through to the generic
-        # retry path and consumed the entire session error budget (12
-        # attempts) before finally reporting, which then told the user to
-        # start a new session because the counter was exhausted.
+    # A missing credential is permanent for providers that require one: no
+    # retry, backoff, or provider rotation produces a key that was never
+    # configured. With neither retryable nor error_type set, this fell
+    # through to the generic retry path and consumed the entire session
+    # error budget (12 attempts) before finally reporting, which then told
+    # the user to start a new session because the counter was exhausted.
+    #
+    # Providers with requires_auth => 'none' (local inference) legitimately
+    # have no key. Checking only $self->{api_key} made a session provider
+    # override look unauthenticated because the field still held the
+    # startup provider's credential.
+    my $effective_provider = $self->_effective_provider();
+    my $requires_key = 1;
+    if ($effective_provider) {
+        require CLIO::Providers;
+        my $pdef = CLIO::Providers::get_provider($effective_provider);
+        $requires_key = 0
+            if $pdef && defined $pdef->{requires_auth} && $pdef->{requires_auth} eq 'none';
+    }
+    if ($requires_key && !$self->_effective_api_key()) {
         return { error_result => {
             success => 0,
             error => "Missing API key. Please configure a provider with /api provider <name> or set key with /api key <value>",
@@ -6663,7 +6834,7 @@ sub _endpoint_supports_thinking {
     # $self->{provider} always returned empty and disabled thinking
     # entirely; reading through config matches every other provider
     # check in this file.
-    my $provider_name = $self->{config} ? ($self->{config}->get('provider') // '') : '';
+    my $provider_name = $self->_effective_provider();
 
     # Resolve via provider registry. Anthropic, Google, MiniMax, Z.AI,
     # NVIDIA, OpenAI, DeepSeek, GitHub Copilot, OpenRouter - all declare
@@ -6706,7 +6877,7 @@ sub _get_native_provider {
     # 2. Config provider
     # 3. $self->{provider} from sub-agents
     my $provider_name = $target_provider;
-    $provider_name //= $self->{config} ? $self->{config}->get('provider') : undef;
+    $provider_name //= $self->_effective_provider();
     $provider_name //= $self->{provider};
 
     # Resolve custom provider aliases (e.g. "anthropic_test" -> "anthropic")
@@ -6749,7 +6920,7 @@ sub _get_native_provider {
         my $stored_base = $self->{config} ? $self->{config}->get_provider_base($target_provider) : undef;
         $effective_api_base = $stored_base // $provider_config->{api_base};
     } else {
-        $effective_api_base = $self->{api_base} // $provider_config->{api_base};
+        $effective_api_base = $self->_effective_api_base() // $provider_config->{api_base};
     }
     
     # Build custom headers from endpoint config (e.g., Anthropic's anthropic-version)
@@ -6768,10 +6939,15 @@ sub _get_native_provider {
     # and sending it to the target host is a leak (the target rejects it
     # anyway). An empty key lets the provider module resolve its own
     # credential or report a clear authentication error.
-    my $native_api_key = $self->{api_key};
-    if ($target_provider && $self->{config}
-        && $target_provider ne ($self->{config}->get('provider') // '')) {
-        $native_api_key = $self->{config}->get_provider_key($target_provider) // '';
+    my $native_api_key = $self->_effective_api_key();
+    if ($target_provider) {
+        my $effective_provider = $self->_effective_provider();
+        if (!defined $effective_provider || $target_provider ne $effective_provider) {
+            # Cross-provider routing (e.g. a NVIDIA model while the main
+            # provider is GitHub Copilot). $self->{api_key} holds the main
+            # provider's key; never send it to a different host.
+            $native_api_key = $self->{config}->get_provider_key($target_provider) // '';
+        }
     }
     
     my $provider = $module->new(
@@ -6890,7 +7066,7 @@ sub _send_native_streaming {
             };
         }
         elsif ($thinking_mode eq 'auto') {
-            my $provider_name = $self->{provider} // '';
+            my $provider_name = $self->_effective_provider();
             if ($provider_name eq 'anthropic' && $provider_supports) {
                 $thinking_opt = {
                     enabled => 1,
@@ -6985,7 +7161,7 @@ sub _send_native_streaming {
     my $native_provider_name;
     {
         ($native_provider_name) = $self->_parse_model_provider($full_model);
-        $native_provider_name //= $self->{provider} // $self->{config}->get('provider');
+        $native_provider_name //= $self->{provider} // $self->_effective_provider();
         require CLIO::Providers;
         my $native_provider_def = CLIO::Providers::get_provider($native_provider_name);
         $ua_timeout = $self->_provider_http_timeout(
@@ -7311,7 +7487,7 @@ sub _send_native_streaming {
                 my $correct_mode = delete $self->{response_handler}{_correct_reasoning_mode};
                 my $full_model = $opts{model} // $self->{model} // $self->get_current_model();
                 my ($provider_name, $api_model) = $self->_parse_model_provider($full_model);
-                $provider_name //= ($self->{config} ? ($self->{config}->get('provider') || '') : '');
+                $provider_name //= $self->_effective_provider();
 
                 # Persist the learning to MCM cache so subsequent
                 # requests don't have to repeat the failed round-trip.

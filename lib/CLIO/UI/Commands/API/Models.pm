@@ -78,6 +78,7 @@ sub new {
     $self->{config}    = $args{config};
     $self->{session}   = $args{session};
     $self->{ai_agent}  = $args{ai_agent};
+    $self->{cfg}       = $args{cfg};
     return $self;
 }
 
@@ -89,8 +90,14 @@ sub handle_model {
 
     # Help and the no-argument form answer from configuration, but must not
     # depend on it: this is the first thing typed when something is wrong.
-    my $current_model = eval { $self->{config} ? $self->{config}->get('model') : undef }
-                     || 'not set';
+    # Prefer the live APIManager so a session-only model override is shown
+    # as the model actually in use.
+    my $current_model = eval {
+        $self->{ai_agent} && $self->{ai_agent}->{api}
+            ? $self->{ai_agent}->{api}->get_current_model()
+            : undef
+    } || eval { $self->{config} ? $self->{config}->get('model') : undef }
+      || 'not set';
 
     unless ($model_name) {
         my $current = $current_model;
@@ -123,50 +130,18 @@ sub handle_model {
         return;
     }
 
-    # Resolve aliases
-    my $resolved = $self->{config}->get_model_alias($model_name);
-    if ($resolved) {
-        $self->display_system_message("Alias '$model_name' -> $resolved");
-        $model_name = $resolved;
+    # Delegate to the same handler as /api set model. The two commands used
+    # to diverge: /model changed only config->{model}, leaving the provider,
+    # api_base, credential, session context window, and billing state on the
+    # previous model. Routing both through _set_model keeps them identical.
+    unless ($self->{cfg}) {
+        $self->display_error_message(
+            "Internal error: model switching is not wired up (missing config handler)"
+        );
+        return;
     }
 
-    require CLIO::Providers;
-    my $current_provider = $self->{config}->get('provider') || '';
-    my $full_model = $model_name;
-
-    # Auto-prepend provider if no provider prefix
-    my $has_provider_prefix = 0;
-    if ($model_name =~ m{^([a-z][a-z0-9_.-]*)/(.+)$}i) {
-        my ($prefix, $rest) = ($1, $2);
-        $has_provider_prefix = 1 if CLIO::Providers::provider_exists($prefix);
-    }
-
-    if (!$has_provider_prefix && $current_provider) {
-        $full_model = "$current_provider/$model_name";
-    }
-
-    $self->{config}->set('model', $full_model);
-    $self->{config}->save();
-
-    # Clear any session-only model override so the global value takes effect
-    if ($self->{session} && $self->{session}->state()) {
-        my $state = $self->{session}->state();
-        if ($state->{api_config} && exists $state->{api_config}{model}) {
-            delete $state->{api_config}{model};
-            $self->{session}->save();
-        }
-    }
-
-    $self->display_system_message("Model set to: $full_model");
-
-    # Reinit API manager
-    require CLIO::UI::Commands::API::Auth;
-    my $auth_cmd = CLIO::UI::Commands::API::Auth->new(
-        chat => $self->{chat}, config => $self->{config},
-        session => $self->{session}, ai_agent => $self->{ai_agent},
-        debug => $self->{debug},
-    );
-    $auth_cmd->reinit_api_manager();
+    $self->{cfg}->handle_set('model', $model_name, 0);
 }
 
 sub handle_models {

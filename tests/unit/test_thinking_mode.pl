@@ -328,14 +328,22 @@ sub build_payload {
         'MCM: fallback heuristic for Mythos Preview');
 }
 
-# Verify the /api help text includes thinking_mode.
+# Verify the /api help surfaces thinking_mode. The SET rows are generated
+# from CLIO::Core::APISettings rather than a hand-written list in API.pm,
+# so assert the setting exists in the table and the help consumes it.
 {
+    require CLIO::Core::APISettings;
+    my $spec = CLIO::Core::APISettings::lookup('thinking_mode');
+    ok($spec, 'APISettings: thinking_mode is a registered setting');
+    is($spec->{group}, 'reasoning', 'APISettings: thinking_mode grouped with reasoning')
+        if $spec;
+
     open my $fh, '<', 'lib/CLIO/UI/Commands/API.pm' or die "Cannot read API.pm: $!";
     my $src = do { local $/; <$fh> };
     close $fh;
 
-    like($src, qr/\/api set thinking_mode/,
-        'API.pm: /api set thinking_mode in help output');
+    like($src, qr/CLIO::Core::APISettings::all\(\)/,
+        'API.pm: /api help rows are generated from the APISettings table');
 }
 
 done_testing();

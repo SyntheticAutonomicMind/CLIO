@@ -56,8 +56,13 @@ sub new {
     );
 
     $self->{auth}   = CLIO::UI::Commands::API::Auth->new(%common);
-    $self->{models} = CLIO::UI::Commands::API::Models->new(%common);
     $self->{cfg}    = CLIO::UI::Commands::API::Config->new(%common);
+    # Models delegates model switching to Config so /model and
+    # /api set model share one code path (provider switch, auth check,
+    # session-limit sync, billing update).
+    $self->{models} = CLIO::UI::Commands::API::Models->new(
+        %common, cfg => $self->{cfg},
+    );
 
     return $self;
 }

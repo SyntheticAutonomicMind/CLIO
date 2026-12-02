@@ -172,6 +172,7 @@ sub new {
     $self->{context_cmd} = CLIO::UI::Commands::Context->new(
         chat => $self->{chat},
         session => $self->{session},
+        ai_agent => $self->{ai_agent},
         api_manager => $self->{ai_agent} ? $self->{ai_agent}{api} : undef,
         debug => $self->{debug},
     );
