@@ -7114,7 +7114,11 @@ sub _send_native_streaming {
         return {
             success    => 0,
             error      => $err,
-            error_type => 'authentication',
+            # Same type ResponseHandler uses for authentication failures.
+            # 'authentication' matched no branch in ErrorHandler, so a
+            # missing native-provider credential fell through to the
+            # generic non-retryable tail and looped.
+            error_type => 'auth_failed',
         };
     }
 

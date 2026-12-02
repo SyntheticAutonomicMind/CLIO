@@ -196,6 +196,11 @@ sub _routing_should_skip {
     return 1 if $error_type eq 'region_unavailable';
     return 1 if $error_type eq 'user_interrupt';
 
+    # Quota exhaustion is account/plan level, like billing. Every candidate
+    # in the route bills the same account, so cycling only burns
+    # route_max_attempts before surfacing the same condition.
+    return 1 if $error_type eq 'quota_exceeded';
+
     # Context-window overflow is a local-to-this-request size problem, not a
     # model/provider health problem. Cycling through the other route models
     # does not help when they share comparable context windows -- every model
@@ -1305,6 +1310,51 @@ sub handle_api_error {
             tool_calls_made => $tool_calls_made,
         };
     }
+
+    # Credential egress block - non-retryable and terminal.
+    # The guard refuses a body that carries a configured key. The offending
+    # value is in the conversation, so every rebuild produces the same body
+    # and the same block. Treating this as an ordinary non-retryable error
+    # would append a "try a different approach" message and loop, burning
+    # the session error budget without ever changing the input. Return
+    # immediately, do not increment _error_count, and carry the structure
+    # the UI needs to offer a real remediation.
+    if (defined($api_response->{error_type}) && $api_response->{error_type} eq 'credential_egress_blocked') {
+        log_debug('ErrorHandler', "Credential egress block - returning error immediately without retry");
+        return {
+            success         => 0,
+            error           => $api_response->{error},
+            error_type      => 'credential_egress_blocked',
+            credential_labels => $api_response->{credential_labels},
+            iterations      => $iteration,
+            tool_calls_made => $tool_calls_made,
+        };
+    }
+
+    # Content filter - non-retryable. The provider flagged the content
+    # itself, so resending the same conversation cannot succeed. The
+    # ResponseHandler already rewrote the error into user-facing guidance.
+    if (defined($api_response->{error_type}) && $api_response->{error_type} eq 'content_filter') {
+        log_debug('ErrorHandler', "Content filter - returning error immediately");
+        return {
+            success         => 0,
+            error           => $api_response->{error},
+            iterations      => $iteration,
+            tool_calls_made => $tool_calls_made,
+        };
+    }
+
+    # Quota exhausted - non-retryable. Account/plan level, so no amount of
+    # retrying or model cycling restores it.
+    if (defined($api_response->{error_type}) && $api_response->{error_type} eq 'quota_exceeded') {
+        log_debug('ErrorHandler', "Quota exceeded - returning error immediately");
+        return {
+            success         => 0,
+            error           => $api_response->{error},
+            iterations      => $iteration,
+            tool_calls_made => $tool_calls_made,
+        };
+    }
     # ── Non-retryable errors ──────────────────────────────────────────
     $$retry_count_ref = 0;
 
@@ -1333,6 +1383,16 @@ sub handle_api_error {
     } else {
         $consecutive_errors = 1;
         $last_error = $error;
+    }
+
+    # Persist the accounting on the orchestrator. These were previously
+    # assigned only to lexicals, so the next call reloaded 0 and '' from $wo
+    # and the max_consecutive_errors limit could never be reached. That let
+    # any deterministic non-retryable error run until the session error
+    # budget was exhausted instead of stopping after three identical tries.
+    if ($wo) {
+        $wo->{last_error}         = $last_error;
+        $wo->{consecutive_errors} = $consecutive_errors;
     }
 
     if ($consecutive_errors >= $max_consecutive) {
