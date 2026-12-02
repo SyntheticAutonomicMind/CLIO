@@ -489,6 +489,7 @@ CLIO provides 35+ slash commands. Type `/help` in any session to see the full li
 | Command | Purpose |
 |---------|---------|
 | `/session list` | List all saved sessions |
+| `/session scrub` | Replace stored API keys in the current session with `[REDACTED:label]` |
 | `/session switch <id>` | Resume a specific session |
 | `/session view [N|all]` | Replay session history into the terminal |
 | `/session export [path]` | Export session as self-contained HTML |

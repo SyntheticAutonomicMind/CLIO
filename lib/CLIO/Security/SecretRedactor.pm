@@ -9,7 +9,7 @@ use utf8;
 use Exporter 'import';
 use CLIO::Core::Logger qw(log_debug);
 
-our @EXPORT_OK = qw(redact redact_any redact_known_secrets find_known_secrets get_redactor DEFAULT_REDACT_LEVEL MIN_SECRET_LENGTH);
+our @EXPORT_OK = qw(redact redact_any redact_known_secrets find_known_secrets redact_structure get_redactor DEFAULT_REDACT_LEVEL MIN_SECRET_LENGTH);
 
 =encoding UTF-8
 
@@ -677,6 +677,123 @@ sub total_pattern_count {
            scalar(@{$self->{crypto_patterns}}) +
            scalar(@{$self->{api_key_patterns}}) +
            scalar(@{$self->{token_patterns}});
+}
+
+=head2 redact_structure
+
+Arguments: $data (any reference), secrets => { label => value, ... },
+optionally C<min_length> (default L</MIN_SECRET_LENGTH>) and
+C<skip_keys> => { key => 1, ... }.
+Returns: number of substitutions performed. The structure is modified in
+place.
+
+    my $hits = redact_structure($state->{history}, secrets => \%configured);
+
+The same substitution as L</redact_known_secrets>, applied to every string
+leaf of a nested structure rather than to one string. Exists so a resolved
+condition can be applied to stored data - a session transcript holding a
+credential in a tool result that has already been written to disk - without
+the caller open-coding a walk over arrays, hashes, and scalar refs.
+
+C<skip_keys> names hash keys whose entire subtree is left alone. Use it for
+containers that hold the credentials themselves: rewriting those destroys
+the configuration the process needs in order to run. Every other string is
+in scope, so a container the caller did not think of is still covered.
+
+Keys are never rewritten, only values. A credential pasted into a hash key
+is not reachable by this function.
+
+=cut
+
+sub redact_structure {
+    my ($data, %opts) = @_;
+
+    my $secrets = $opts{secrets};
+    return 0 unless ref $secrets eq 'HASH' && %$secrets;
+    return 0 unless ref $data;
+
+    my %skip = %{ $opts{skip_keys} || {} };
+    my $min  = $opts{min_length} // MIN_SECRET_LENGTH;
+
+    # Qualifying values, longest first so a value contained in another does
+    # not leave a tail. Mirrors redact_known_secrets.
+    my @pairs;
+    for my $label (keys %$secrets) {
+        my $value = $secrets->{$label};
+        next unless defined $value && length $value;
+        next if $value =~ /\A\s*\z/;
+        next if length($value) < $min;
+        push @pairs, [ $label, $value ];
+    }
+    return 0 unless @pairs;
+    @pairs = sort { length($b->[1]) <=> length($a->[1]) } @pairs;
+
+    my $hits = 0;
+
+    my $walk;
+    $walk = sub {
+        my ($node) = @_;
+
+        my $type = ref $node;
+
+        if ($type eq 'HASH') {
+            for my $key (keys %$node) {
+                next if $skip{$key};
+                my $value = $node->{$key};
+                if (ref $value) {
+                    $walk->($value);
+                } elsif (defined $value) {
+                    my $changed = 0;
+                    for my $pair (@pairs) {
+                        my ($label, $secret) = @$pair;
+                        my $n = ($value =~ s/\Q$secret\E/[REDACTED:$label]/g);
+                        if ($n) {
+                            $hits += $n;
+                            $changed = 1;
+                        }
+                    }
+                    $node->{$key} = $value if $changed;
+                }
+            }
+        } elsif ($type eq 'ARRAY') {
+            for my $i (0 .. $#$node) {
+                my $value = $node->[$i];
+                if (ref $value) {
+                    $walk->($value);
+                } elsif (defined $value) {
+                    my $changed = 0;
+                    for my $pair (@pairs) {
+                        my ($label, $secret) = @$pair;
+                        my $n = ($value =~ s/\Q$secret\E/[REDACTED:$label]/g);
+                        if ($n) {
+                            $hits += $n;
+                            $changed = 1;
+                        }
+                    }
+                    $node->[$i] = $value if $changed;
+                }
+            }
+        } elsif ($type eq 'SCALAR') {
+            my $value = $$node;
+            if (defined $value) {
+                my $changed = 0;
+                for my $pair (@pairs) {
+                    my ($label, $secret) = @$pair;
+                    my $n = ($value =~ s/\Q$secret\E/[REDACTED:$label]/g);
+                    if ($n) {
+                        $hits += $n;
+                        $changed = 1;
+                    }
+                }
+                $$node = $value if $changed;
+            }
+        }
+
+        return;
+    };
+
+    $walk->($data);
+    return $hits;
 }
 
 1;
