@@ -30,7 +30,7 @@ test:
 		failed=0; \
 		for t in tests/unit/test_*.pl; do \
 			echo "  $$t"; \
-			$(PERL) -I./lib "$$t" || failed=1; \
+			$(PERL) -I./lib -I./tests/lib "$$t" || failed=1; \
 		done; \
 		if [ "$$failed" -eq 1 ]; then \
 			echo "Some tests failed."; \
