@@ -1,3 +1,6 @@
+<!-- SPDX-License-Identifier: CC-BY-NC-SA-4.0 -->
+<!-- SPDX-FileCopyrightText: Copyright (c) 2025-2026 Andrew Wyatt (Fewtarius) -->
+
 # CLIO Security Architecture
 
 CLIO provides defense-in-depth security across six layers to protect users from

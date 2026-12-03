@@ -1,3 +1,6 @@
+<!-- SPDX-License-Identifier: CC-BY-NC-SA-4.0 -->
+<!-- SPDX-FileCopyrightText: Copyright (c) 2025-2026 Andrew Wyatt (Fewtarius) -->
+
 # CLIO Memory Architecture
 
 **How CLIO remembers, learns, and maintains continuity across sessions.**

@@ -1,3 +1,6 @@
+<!-- SPDX-License-Identifier: CC-BY-NC-SA-4.0 -->
+<!-- SPDX-FileCopyrightText: Copyright (c) 2025-2026 Andrew Wyatt (Fewtarius) -->
+
 # CLIO Installation and Setup Guide
 
 > **See also:** [docs/INSTALLATION.md](docs/INSTALLATION.md) for a concise quick-start guide.

@@ -1,3 +1,6 @@
+<!-- SPDX-License-Identifier: CC-BY-NC-SA-4.0 -->
+<!-- SPDX-FileCopyrightText: Copyright (c) 2025-2026 Andrew Wyatt (Fewtarius) -->
+
 # CLIO Documentation Style Guide
 
 **For user-facing documentation: USER_GUIDE.md, INSTALLATION.md, README.md, tutorials**
