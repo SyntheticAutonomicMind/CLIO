@@ -1,4 +1,4 @@
-name: [BUG] Bug Report
+name: "[BUG] Bug Report"
 description: Report a bug or unexpected behavior in CLIO
 title: "[Bug]: "
 labels: ["bug", "needs-triage"]
@@ -10,7 +10,7 @@ body:
         
         **Have you checked these resources first?**
         - [DOC] [Documentation](https://github.com/SyntheticAutonomicMind/CLIO/tree/main/docs)
-        -  [GitHub Discussions](https://github.com/SyntheticAutonomicMind/CLIO/discussions) - For questions and support
+        -  [GitHub Discussions](https://github.com/orgs/SyntheticAutonomicMind/discussions) - For questions and support
         - [SEARCH] [Existing Issues](https://github.com/SyntheticAutonomicMind/CLIO/issues) - Your issue may already be reported
         
         **Common issues with quick fixes:**

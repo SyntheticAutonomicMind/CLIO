@@ -2992,7 +2992,7 @@ Provider and API key settings persist across sessions when you run `/config save
 
 **Get Help:**
 - [GitHub Issues](https://github.com/SyntheticAutonomicMind/CLIO/issues)
-- [GitHub Discussions](https://github.com/SyntheticAutonomicMind/CLIO/discussions)
+- [GitHub Discussions](https://github.com/orgs/SyntheticAutonomicMind/discussions)
 
 **Contribute:**
 See [DEVELOPER_GUIDE.md](DEVELOPER_GUIDE.md) for contribution guidelines.

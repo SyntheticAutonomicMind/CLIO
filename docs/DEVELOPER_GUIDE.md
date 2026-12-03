@@ -1037,7 +1037,7 @@ Then open a Pull Request on GitHub.
 
 **Community:**
 - [GitHub Issues](https://github.com/SyntheticAutonomicMind/CLIO/issues)
-- [GitHub Discussions](https://github.com/SyntheticAutonomicMind/CLIO/discussions)
+- [GitHub Discussions](https://github.com/orgs/SyntheticAutonomicMind/discussions)
 
 ---------------------------------------------------
 
