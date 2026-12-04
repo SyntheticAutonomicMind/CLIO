@@ -100,6 +100,15 @@ Based on SAM's AgentOrchestrator but simplified for CLIO.
 
 =cut
 
+# True when a tool allowlist value is the explicit tool-less sentinel. Shared by
+# the constructor and the registration path so the CLI flag and the persisted
+# config value are interpreted identically.
+sub _tool_filter_none {
+    my ($value) = @_;
+    return 0 unless defined $value;
+    return lc($value) eq 'none' ? 1 : 0;
+}
+
 sub new {
     my ($class, %args) = @_;
     
@@ -121,6 +130,9 @@ sub new {
         enable_tools => $args{enable_tools},     # Tool allowlist (comma-separated string or undef)
         disable_tools => $args{disable_tools},   # Tool blocklist (comma-separated string or undef)
         prompt_override => $args{prompt_override}, # System prompt name override
+        # --no-log: suppress the on-disk log writers (ProcessStats, ToolLogger).
+        # Session persistence is a separate axis, handled by Session::State.
+        no_log => $args{no_log} || 0,
         consecutive_errors => 0,  # Track consecutive identical errors
         last_error => '',         # Track last error message
         max_consecutive_errors => 3,  # Break loop after 3 identical errors
@@ -147,6 +159,17 @@ sub new {
     
     # Store config reference for tool registration decisions
     $self->{config} = $args{config};
+
+    # Resolve the tool-less request once, here, so tool registration and the
+    # system prompt act on the same decision. --enable none is the explicit
+    # form; an empty --enable is falsy and would otherwise fall through to
+    # register-everything, and spelling out every name goes stale whenever a
+    # tool is added. No tool is named 'none', so the sentinel cannot shadow one.
+    $self->{no_tools} = _tool_filter_none($args{enable_tools})
+        || _tool_filter_none($args{config} ? $args{config}->get('enabled_tools') : undef);
+    log_debug('WorkflowOrchestrator',
+        'Tool allowlist is "none" - session will run with no callable tools')
+        if $self->{no_tools};
 
     # Resolve the effective iteration limit. This has to happen after the
     # config reference is stored, because the configured value is one of
@@ -178,6 +201,7 @@ sub new {
         broker_client => $args{broker_client},  # Forward broker client for coordination
         api_manager => $args{api_manager},  # Forward api_manager for current model info
         debug => $args{debug},
+        no_log => $args{no_log} || 0,  # --no-log: suppress tool operation logs
         orchestrator => $self,  # Self-reference for cache invalidation (e.g. after skill operations)
     );
     
@@ -299,6 +323,7 @@ sub new {
         session_id => ($args{session} && $args{session}->can('session_id'))
             ? $args{session}->session_id() : 'unknown',
         debug => $args{debug},
+        persist => $args{no_log} ? 0 : 1,  # --no-log / --incognito
     );
     $self->{process_stats}->capture('session_start');
     
@@ -497,7 +522,13 @@ sub _register_default_tools {
         || ($self->{config} ? $self->{config}->get('enabled_tools') : undef);
     my $disable_str = $self->{disable_tools}
         || ($self->{config} ? $self->{config}->get('disabled_tools') : undef);
-    
+
+    # --enable none is the explicit way to ask for a tool-less session. An
+    # empty --enable argument is falsy and would fall through to
+    # register-everything, and spelling out all twelve names is both verbose
+    # and wrong the moment a tool is added. Resolved in new() as no_tools.
+    my $no_tools = $self->{no_tools};
+
     if ($enable_str) {
         %enabled_set = map { $_ => 1 } split(/\s*,\s*/, $enable_str);
         log_debug('WorkflowOrchestrator', "Tool allowlist: " . join(', ', sort keys %enabled_set));
@@ -510,6 +541,7 @@ sub _register_default_tools {
     # Helper: check if a tool should be registered
     my $should_register = sub {
         my ($tool_name) = @_;
+        return 0 if $no_tools;
         if (%enabled_set) {
             return $enabled_set{$tool_name} ? 1 : 0;
         }

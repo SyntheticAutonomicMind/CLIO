@@ -193,7 +193,12 @@ sub new {
     # used by MemoryOperations - prevents shadow LTM files when sessions start in subdirs.
     require CLIO::Util::PathResolver;
     my $ltm_file = CLIO::Util::PathResolver::find_ltm_path($working_dir);
-    my $ltm = CLIO::Memory::LongTerm->load($ltm_file, debug => $self->{debug});
+    # persist_ltm governs the project memory file independently of the session
+    # file: --incognito stops both, --no-session-save stops only the session.
+    # The flag is set on the LTM object itself because the memory tools and
+    # consolidation write that file directly, not through Session::State.
+    my $ltm = CLIO::Memory::LongTerm->load($ltm_file,
+        debug => $self->{debug}, persist => $args{persist_ltm} // 1);
 
     # Run LTM consolidation at session start. This prunes stale entries,
     # promotes high-confidence discoveries, and prevents the indefinite
@@ -215,6 +220,7 @@ sub new {
         stm        => $stm,
         ltm        => $ltm,
         yarn       => $yarn,
+        persist    => $args{persist} // 1,
     );
     if ($ENV{CLIO_DEBUG} || $self->{debug}) {
         log_debug('SessionManager', "[MANAGER] yarn object ref: $self->{yarn}");
@@ -255,7 +261,8 @@ sub load {
         }
     }
     
-    my $state = CLIO::Session::State->load($session_id, debug => $args{debug});
+    my $state = CLIO::Session::State->load($session_id, debug => $args{debug},
+        persist => $args{persist} // 1, persist_ltm => $args{persist_ltm} // 1);
     
     unless ($state) {
         # Failed to load state, release lock

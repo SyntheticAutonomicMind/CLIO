@@ -198,6 +198,47 @@ Chat mode:
 This is useful for:
 - Quick questions without modifying code
 - Web searches and research
+
+### Tool-less Persona Sessions
+
+Chat mode and `--prompt` combine into a plain conversational agent with a
+different identity and no tools at all:
+
+```bash
+clio --chat --enable none --prompt pirate --incognito
+```
+
+Each flag does one thing:
+
+- `--chat` - conversational mode, sandboxed, lighter prompt
+- `--enable none` - register no tools; the model gets no tool-calling
+  instructions at all
+- `--prompt <name>` - swap the system prompt for a persona
+- `--incognito` - read no project context, write no conversation data to disk
+
+`--enable none` is the explicit tool-less sentinel. Passing `--enable ""` does
+not work: an empty string is falsy, so it falls through to registering every
+tool. The alternative, `--disable` with all twelve names spelled out, goes stale
+the moment a tool is added.
+
+When no tool is callable, `PromptBuilder` omits the tools section entirely
+rather than emitting it with a count of zero. A tool-less model is not told it
+has tools, is not given the calling syntax, and is not told to enumerate its
+toolset. The persona prompt is the whole system prompt:
+
+```
+# Captain Prompt
+
+You are Captain, a pirate. Nothing else.
+```
+
+Custom prompts resolve from `~/.clio/system-prompts/custom/<name>.md`, then the
+shipped `prompts/<name>.md`, then an embedded default. List them with
+`/prompt list`.
+
+This is the shape to use when embedding CLIO in another program: the host
+supplies the identity, CLIO supplies the model loop, and nothing is persisted
+between turns.
 - Explaining concepts or debugging help
 
 ### Iteration and Error Recovery

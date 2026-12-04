@@ -227,19 +227,23 @@ sub get_system_prompt {
     log_debug('PromptManager', "Plugin instructions check: $@") if $@;
     
     # Inject puppeteer topology if submodules or .clio/-enabled child projects exist
-    eval {
-        require CLIO::Protocols::Puppeteer;
-        my $pup = CLIO::Protocols::Puppeteer->new(root => '.');
-        my $topology = $pup->detect_topology();
-        if ($topology->{count} > 0) {
-            my $summary = $pup->project_summary();
-            $prompt .= "\n\n<puppeteerTopology>\n";
-            $prompt .= $summary;
-            $prompt .= "\n</puppeteerTopology>\n";
-            log_debug('PromptManager', "Injected puppeteer topology: %d projects", $topology->{count});
-        }
-    };
-    log_debug('PromptManager', "Puppeteer topology check: $@") if $@;
+    if (!$self->{skip_custom}) {
+        eval {
+            require CLIO::Protocols::Puppeteer;
+            my $pup = CLIO::Protocols::Puppeteer->new(root => '.');
+            my $topology = $pup->detect_topology();
+            if ($topology->{count} > 0) {
+                my $summary = $pup->project_summary();
+                $prompt .= "\n\n<puppeteerTopology>\n";
+                $prompt .= $summary;
+                $prompt .= "\n</puppeteerTopology>\n";
+                log_debug('PromptManager', "Injected puppeteer topology: %d projects", $topology->{count});
+            }
+        };
+        log_debug('PromptManager', "Puppeteer topology check: $@") if $@;
+    } elsif ($self->{debug}) {
+        log_debug('PromptManager', "Skipping puppeteer topology (--no-custom-instructions or --incognito)");
+    }
     
     return $prompt;
 }

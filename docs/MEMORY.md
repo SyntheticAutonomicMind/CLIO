@@ -211,8 +211,9 @@ which bypass normal reasoning. After independently confirming an entry,
 call `add_corroboration(...)` to
 increment its corroboration count.
 
-LTM scoring and injection can be disabled with `--no-ltm` or
-`--incognito` flags for sessions where you want a clean slate.
+LTM scoring and injection can be disabled with `--no-ltm`, and the whole memory
+store can be made read-only for a session with `--incognito`. See
+[Incognito Mode](#incognito-mode) for which flag suppresses what.
 
 ### How Agents Learn
 
@@ -673,11 +674,37 @@ The recovery injection tells the agent:
 
 ### Incognito Mode
 
-Running CLIO with `--incognito` disables all memory persistence:
-- No LTM relevance scoring — no entries are injected into the dynamic userContext
-- No session saving
-- No memory writes
+Running CLIO with `--incognito` gives a session that reads nothing from project
+memory and writes no conversation data:
+
+- No LTM relevance scoring - no entries are injected into the dynamic userContext
+- No memory writes - the LTM file is not written, by the session, by the memory
+  tools, or by consolidation
+- No session saving - the session cannot be resumed afterwards
+- No log files - tool operations and process stats are not recorded
 - No user profile injection
+- No project instructions (`.clio/instructions.md`, `AGENTS.md`)
+- No puppeteer topology block
+
+The session still has a working LTM object in memory, so the memory tools
+report success; the writes are dropped rather than failing. This is what makes
+`--incognito` the right flag for embedding CLIO inside another program: the host
+owns persistence and CLIO leaves no conversation data behind.
+
+Two project-identity files are still created on first run in a directory, and
+are not suppressed, because they are how PathResolver maps a checkout to its
+config namespace:
+
+- `<project>/.clio/project_uuid` - a random UUID, no user content
+- `~/.clio/projects/<uuid>/project_root` - the project's absolute path
+
+Neither contains conversation, memory, or credential data. Everything that
+records what you actually said or did is suppressed.
+
+```bash
+clio --incognito --new                                    # clean audit session
+clio --chat --enable none --prompt pirate --incognito     # persona, nothing written
+```
 
 ### No-LTM Mode
 
@@ -685,6 +712,28 @@ Running with `--no-ltm` skips LTM relevance scoring and injection
 while keeping session persistence. No entries are scored or rendered
 into the dynamic userContext. Useful when you want a fresh perspective
 without accumulated assumptions.
+
+`--no-ltm` is an injection switch, not a privacy switch. Memory tool calls still
+write to the LTM file, and the session is still saved. Use `--incognito` when
+the requirement is that nothing is written.
+
+### Granular Persistence Flags
+
+The stores are independent, so they have separate flags:
+
+| Flag | Session file | LTM file | Log files |
+|------|--------------|----------|-----------|
+| (none) | written | written | written |
+| `--no-session-save` | not written | written | written |
+| `--no-log` | written | written | not written |
+| `--incognito` | not written | not written | not written |
+
+`--no-log` suppresses the two log writers only. `/stats` keeps working, because
+process stats are tracked in memory and the flag suppresses the file write, not
+the measurement.
+
+A session started with `--no-session-save` or `--incognito` cannot be resumed,
+since there is nothing to resume from.
 
 ### Data Location
 

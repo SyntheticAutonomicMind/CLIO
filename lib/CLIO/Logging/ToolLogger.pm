@@ -76,12 +76,15 @@ sub new {
             eval { CLIO::Util::PathResolver::get_project_logs_dir() } || File::Spec->catdir('.clio', 'logs');
         },
         max_log_days => $args{max_log_days} || 30,
+        # When 0 nothing is written and the log directory is never created.
+        # Set by --incognito and --no-log so an embedded host owns logging.
+        persist => $args{persist} // 1,
     };
     
     bless $self, $class;
     
     # Ensure log directory exists
-    unless (-d $self->{log_dir}) {
+    if ($self->{persist} && !-d $self->{log_dir}) {
         eval {
             make_path($self->{log_dir}, { mode => 0700 });
         };
@@ -122,6 +125,10 @@ Returns: 1 on success, 0 on failure
 
 sub log {
     my ($self, $entry) = @_;
+    
+    # No-op when persistence is disabled. Guard is here rather than at the
+    # call-site in ToolExecutor so every writer path is covered.
+    return 1 unless $self->{persist};
     
     unless ($entry && ref($entry) eq 'HASH') {
         log_error('ToolLogger', "Invalid log entry (not a hashref)");

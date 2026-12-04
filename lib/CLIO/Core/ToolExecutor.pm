@@ -84,9 +84,11 @@ sub new {
     if ($args{session} && $args{session}->{session_id}) {
         $self->{tool_logger} = CLIO::Logging::ToolLogger->new(
             session_id => $args{session}->{session_id},
-            debug => $args{debug}
+            debug => $args{debug},
+            persist => $args{no_log} ? 0 : 1,  # --no-log / --incognito
         );
-        log_debug('ToolExecutor', "Initialized ToolLogger");
+        log_debug('ToolExecutor', "Initialized ToolLogger")
+            unless $args{no_log};
     }
     
     # Debug: Log if UI is available

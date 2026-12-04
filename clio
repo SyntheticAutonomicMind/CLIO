@@ -86,7 +86,7 @@ OPTIONS:
     --model "m1 m2 m3" Use multiple models with automatic fallback routing
     --route <name>     Use a saved model routing profile
     --prompt <name>    Use specific system prompt (see /prompt list)
-    --enable <tools>   Only enable these tools (comma-separated)
+    --enable <tools>   Only enable these tools (comma-separated, or 'none')
     --disable <tools>  Disable these tools (comma-separated)
     --sandbox          Restrict file access to project directory only
     --chat             Chat mode: conversational AI with web access (sandboxed)
@@ -94,11 +94,13 @@ OPTIONS:
     --no-color         Disable ANSI color output (for CI/workflows)
     --no-banner        Suppress the startup banner
     --no-session-replay  Disable history replay on session switch/resume
+    --no-log           Write no log files (tool operations, process stats)
+    --no-session-save  Do not save the session (cannot be resumed)
     --reduced-motion   Use static indicators instead of animated spinners
     --no-custom-instructions  Skip .clio/instructions.md
     --no-system-skills       Skip system-install skills shipped with CLIO
     --no-ltm           Skip long-term memory pattern injection
-    --incognito        Skip both custom instructions AND LTM (fresh audit mode)
+    --incognito        No custom instructions, no LTM, no conversation data written
     --help, -h         Display this help message
 
 EXAMPLES:
@@ -117,8 +119,10 @@ EXAMPLES:
     clio --prompt minimal --new   # Start with a custom system prompt
     clio --enable file_operations,terminal_operations --input "list files"
     clio --disable web_operations,remote_execution --new
+    clio --enable none --new      # Tool-less session (no callable tools at all)
     clio --incognito --new        # Fresh audit without project knowledge
     clio --chat --new             # Conversational chat mode (sandboxed)
+    clio --chat --enable none --prompt pirate --incognito  # Persona chat, nothing written
     clio --config /tmp/clio-test  # Use isolated config for testing
     clio --no-banner              # Skip startup banner
     clio --no-color --input "hi"  # Non-interactive without color
@@ -282,6 +286,9 @@ my $model_override = undef;  # Temporary model override from --model flag
 my $enable_tools = undef;   # --enable: allowlist of tools (comma-separated)
 my $disable_tools = undef;  # --disable: blocklist of tools (comma-separated)
 my $prompt_override = undef;  # --prompt: system prompt name override
+my $no_log = 0;             # --no-log: suppress on-disk logs (tool ops, process stats)
+my $no_session_save = 0;    # --no-session-save: never write the session file
+my $incognito = 0;          # --incognito: also suppress project LTM writes
 my $route_name;                # --route: named routing profile to activate
 my $route_role;               # --route-role: active role for role-aware routes (sub-agent propagation)
 my $style_override = undef;  # --style: one-shot terminal style override
@@ -317,9 +324,23 @@ for (my $i = 0; $i < @ARGV; $i++) {
         $skip_ltm = 1;
     }
     if ($ARGV[$i] eq '--incognito') {
-        # Incognito mode enables both skip flags
+        # Incognito is the documented "clean slate" mode: no project
+        # instructions, no LTM, and nothing written to disk. The persistence
+        # half was missing until now - the flags only ever suppressed
+        # injection, while the session file and logs still landed on disk.
+        # Tracked separately from skip_ltm because --no-ltm on its own is an
+        # injection-only switch and must keep memory writes working.
+        $incognito = 1;
         $skip_custom = 1;
         $skip_ltm = 1;
+        $no_log = 1;
+        $no_session_save = 1;
+    }
+    if ($ARGV[$i] eq '--no-log') {
+        $no_log = 1;
+    }
+    if ($ARGV[$i] eq '--no-session-save') {
+        $no_session_save = 1;
     }
     if ($ARGV[$i] eq '--sandbox') {
         $sandbox_mode = 1;
@@ -914,7 +935,9 @@ if ($mode eq 'new' || $mode eq 'chat') {
     eval {
         $session = CLIO::Session::Manager->create(
             debug => $debug,
-            working_directory => $working_dir
+            working_directory => $working_dir,
+            persist => $no_session_save ? 0 : 1,
+            persist_ltm => $incognito ? 0 : 1,
         );
     };
     $eval_err = $@;
@@ -968,7 +991,9 @@ if ($mode eq 'new' || $mode eq 'chat') {
         if ($resolved_id) {
             $session_id = $resolved_id;
             eval {
-                $session = CLIO::Session::Manager->load($session_id, debug => $debug);
+                $session = CLIO::Session::Manager->load($session_id, debug => $debug,
+                    persist => $no_session_save ? 0 : 1,
+                    persist_ltm => $incognito ? 0 : 1);
             };
             $eval_err = $@;
             log_debug('Main', "Error during load by id: $eval_err") if $eval_err;
@@ -1008,7 +1033,9 @@ if ($mode eq 'new' || $mode eq 'chat') {
             if (@sessions_with_mtime) {
                 $session_id = $sessions_with_mtime[0]->{id};
                 eval {
-                    $session = CLIO::Session::Manager->load($session_id, debug => $debug);
+                    $session = CLIO::Session::Manager->load($session_id, debug => $debug,
+                        persist => $no_session_save ? 0 : 1,
+                        persist_ltm => $incognito ? 0 : 1);
                 };
                 $eval_err = $@;
                 log_debug('Main', "Error during load most recent: $eval_err") if $eval_err;
@@ -1022,7 +1049,9 @@ if ($mode eq 'new' || $mode eq 'chat') {
     # Always fallback to new session if loading failed
     if (!$session) {
         eval {
-            $session = CLIO::Session::Manager->create(debug => $debug);
+            $session = CLIO::Session::Manager->create(debug => $debug,
+                persist => $no_session_save ? 0 : 1,
+                persist_ltm => $incognito ? 0 : 1);
         };
         $eval_err = $@;
         $session_id = $session->{session_id} // ($session->{state} ? $session->{state}->{session_id} : undef) if $session;
@@ -1270,6 +1299,7 @@ unless ($no_provider) {
         disable_tools => $disable_tools,    # --disable: blocklist of tools
         prompt_override => $prompt_override, # --prompt: system prompt name override
         chat_mode => ($mode eq 'chat' ? 1 : 0),  # Chat mode flag
+        no_log => $no_log,  # --no-log / --incognito: suppress on-disk logs
     );
 }
 

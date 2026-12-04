@@ -96,6 +96,13 @@ sub new {
             debug => $args{debug} // 0,
             _dirty => 0,  # Lazy save: only write to disk when data changed
 
+            # When 0, save() is a no-op. Set by --incognito so a session can
+            # still reason with an in-memory LTM while leaving nothing behind.
+            # The flag lives here rather than at each call site because the LTM
+            # file is written from several places (session save, the memory
+            # tools, consolidation) that all share this object.
+            persist => $args{persist} // 1,
+
             # Core data structure
             patterns => {
                 # Facts discovered about the codebase
@@ -1701,6 +1708,13 @@ sub save {
     my ($self, $file) = @_;
     
     return unless $file;
+    
+    # Persistence is opt-out for incognito runs. Guarded here because the LTM
+    # file has several writers that all share this object.
+    unless ($self->{persist}) {
+        log_debug('LTM', 'Persistence disabled - skipping save');
+        return;
+    }
     
     # Skip save if nothing changed since last save
     unless ($self->{_dirty}) {

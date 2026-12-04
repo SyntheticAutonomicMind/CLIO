@@ -77,12 +77,15 @@ sub new {
         baseline_time => undef,
         capture_count => 0,
         _use_proc     => (-f '/proc/self/status'),  # Linux fast path
+        # When 0 nothing is written and the log directory is never created.
+        # Set by --incognito and --no-log.
+        persist       => $args{persist} // 1,
     };
 
     bless $self, $class;
 
     # Ensure log directory exists
-    if (!-d $self->{log_dir}) {
+    if ($self->{persist} && !-d $self->{log_dir}) {
         eval { make_path($self->{log_dir}); };
         if ($@) {
             log_debug('ProcessStats', "Failed to create log directory: $@");
@@ -255,6 +258,11 @@ sub _read_ps {
 # Write a JSONL entry to the log file
 sub _write_entry {
     my ($self, $entry) = @_;
+
+    # Only the disk write is suppressed. capture() still maintains the
+    # in-memory baselines that /stats reads, so a log-less session reports
+    # its own resource use without leaving files behind.
+    return unless $self->{persist};
 
     my $date = strftime("%Y-%m-%d", localtime(time()));
     my $log_file = File::Spec->catfile($self->{log_dir}, "process_stats_$date.log");

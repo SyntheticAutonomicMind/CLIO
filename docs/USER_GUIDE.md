@@ -2279,10 +2279,12 @@ CLI flags provide one-shot session overrides for security, privacy, and audit sc
 |------|-------------|
 | `--no-custom-instructions` | Skip loading `.clio/instructions.md` and `AGENTS.md` project instructions |
 | `--no-system-skills` | Skip shipped system-install skills (the `*.md` files in `skills/` that override builtins). Builtin fallbacks still load. |
-| `--no-ltm` | Skip long-term memory pattern injection (LTM is not loaded, no new entries recorded) |
-| `--incognito` | Shorthand for `--no-custom-instructions --no-ltm` (fresh audit mode) |
+| `--no-ltm` | Skip long-term memory injection. Existing LTM is not read into context; explicit memory tool calls still write |
+| `--incognito` | Skip custom instructions and LTM, and write no conversation data to disk (fresh audit mode) |
+| `--no-log` | Write no log files (tool operations, process stats). Sessions still save |
+| `--no-session-save` | Do not write the session file. The session cannot be resumed |
 | `--sandbox` | Restrict file access to the project directory |
-| `--enable <tools>` | Allowlist specific tools (comma-separated) |
+| `--enable <tools>` | Allowlist specific tools (comma-separated, or `none` for no tools at all) |
 | `--disable <tools>` | Blocklist specific tools (comma-separated) |
 | `--debug` | Enable debug output to STDERR |
 | `--no-color` | Disable ANSI color output |
@@ -2429,6 +2431,28 @@ clio --chat --new
 - Multi-step refactoring
 - Autonomous task completion
 
+**Tool-less persona chat:**
+
+To talk to a model with a different identity and no tools at all, combine chat
+mode with the `none` tool sentinel, a custom prompt, and `--incognito`:
+
+```bash
+clio --chat --enable none --prompt pirate --incognito
+```
+
+- `--enable none` registers no tools, and the system prompt then contains no
+  tool-calling instructions at all
+- `--prompt <name>` resolves a persona from
+  `~/.clio/system-prompts/custom/<name>.md`; list available prompts with
+  `/prompt list`
+- `--incognito` reads no project context and writes no conversation data, so the
+  session is not saved and cannot be resumed
+
+With all three, the persona file is the entire system prompt. This is the shape
+to use when driving CLIO from another program and supplying your own identity.
+See [Memory: Incognito Mode](MEMORY.md#incognito-mode) for exactly which writes
+each flag suppresses.
+
 ### Container Sandbox (Docker)
 
 For complete isolation, run CLIO in a container:
@@ -2461,20 +2485,35 @@ clio --enable file_operations,version_control --new
 
 # Block specific tools (blocklist)
 clio --disable web_operations,remote_execution --new
+
+# No tools at all
+clio --enable none --new
 ```
 
 For persistent configuration:
 ```text
 /config set disabled_tools web_operations,remote_execution
+/config set enabled_tools none
 ```
 
 `--enable` and `--disable` are mutually exclusive. CLI flags override config values. Disabled tools never register, so the AI agent cannot call them at all.
+
+`none` is the sentinel for a tool-less session, accepted by `--enable` and by
+the `enabled_tools` config value, and case-insensitive. Do not use `--enable ""`
+to mean the same thing: an empty value is falsy, so it is treated as "no
+allowlist given" and every tool registers. `--disable` with every name spelled
+out works but goes stale whenever a tool is added.
+
+When nothing is callable, the system prompt omits the tools section entirely.
+The model is not told it has tools, given calling syntax, or asked to enumerate
+a toolset of zero.
 
 **Use cases:**
 - **Bot deployments**: disable `interact` for non-interactive mode
 - **Read-only analysis**: enable only `file_operations` and `code_intelligence`
 - **Network-restricted environments**: disable `web_operations` and `remote_execution`
 - **Minimal surface area**: enable only the tools you need
+- **Plain conversation**: `--enable none` with `--prompt <persona>`
 
 ### When to Use Each Mode
 

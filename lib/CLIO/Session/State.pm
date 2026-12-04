@@ -102,6 +102,10 @@ sub new {
        max_tokens => $args{max_tokens} // 128000,           # Model context window (updated at runtime)
        # Session goals stored in the session file.
        session_goals => [],  # Arrayref of goal hashes
+       # When 0 the session file is never written. Set by --incognito and
+       # --no-session-save so an embedded caller owns persistence. Project LTM
+       # is a separate store with its own flag on the LongTerm object.
+       persist => $args{persist} // 1,
    };
    bless $self, $class;
     if ($ENV{CLIO_DEBUG} || $self->{debug}) {
@@ -122,10 +126,20 @@ sub save {
         log_debug('SessionState', "Entered save method for $self->{file}");
     }
 
+    # Persistence is opt-out for incognito and --no-session-save runs. The
+    # guard sits here rather than at each call site because save() is reached
+    # from the UI, the orchestrator, and autosave timers.
+    if (!$self->{persist}) {
+        log_debug('SessionState', "Persistence disabled - skipping save for $self->{file}");
+        return;
+    }
+
     # Save project-level LTM to .clio/ltm.json (shared across all sessions)
     # Resolve via PathResolver::find_ltm_path so the write target converges with
     # the read target used at session load time. Walking up the project tree
     # ensures we don't create shadow LTM files at intermediate paths.
+    # The LTM object enforces its own persistence flag, so an incognito session
+    # writes nothing here regardless of the session-file setting.
     if ($self->{ltm}) {
         require CLIO::Util::PathResolver;
         my $current_dir = getcwd();
@@ -222,7 +236,8 @@ sub load {
     # are loaded from a subdirectory of a repo.
     require CLIO::Util::PathResolver;
     my $ltm_file = CLIO::Util::PathResolver::find_ltm_path($working_dir);
-    my $ltm = CLIO::Memory::LongTerm->load($ltm_file, debug => $args{debug});
+    my $ltm = CLIO::Memory::LongTerm->load($ltm_file,
+        debug => $args{debug}, persist => $args{persist_ltm} // 1);
     
     # Run LTM consolidation on session load (same as Manager::new).
     # The gates in maybe_consolidate (age, entry count) ensure this
@@ -395,6 +410,11 @@ sub load {
         # grant store is the caller's decision (Manager::load) so loading a
         # session for inspection does not change what this process approves.
         security => $data->{security} || {},
+        # A loaded session is writable unless the caller says otherwise.
+        # --no-session-save on a resumed session relies on this being here:
+        # without it the key would be undefined and save() would no-op for
+        # every normal resume.
+        persist => $args{persist} // 1,
     };
     bless $self, $class;
     

@@ -184,9 +184,9 @@ sub build_system_prompt {
     }
 
     # Insert tools section after "## Core Instructions" or append if not found
-    if ($base_prompt =~ /## Core Instructions/) {
+    if ($tools_section ne '' && $base_prompt =~ /## Core Instructions/) {
         $base_prompt =~ s/(## Core Instructions.*?\n)/$1\n$tools_section\n/s;
-    } else {
+    } elsif ($tools_section ne '') {
         $base_prompt .= "\n\n$tools_section";
     }
 
@@ -275,7 +275,7 @@ sub generate_tools_section {
 
     # Cache the tools section since tool registrations don't change during a session
     # Only use cache if there's no enable_tools filter (which varies per session)
-    if (!$self->{enable_tools} && $self->{_tools_section_cache}) {
+    if (!$self->{enable_tools} && defined $self->{_tools_section_cache}) {
         return $self->{_tools_section_cache};
     }
 
@@ -325,6 +325,26 @@ sub generate_tools_section {
     my $tool_count = scalar(@tool_entries);
 
     log_debug('PromptBuilder', "Generating tools section for $tool_count tools");
+
+    # MCP servers contribute callables of their own, so a tool-less registry is
+    # not by itself proof that the model has nothing to call.
+    my $mcp_tools;
+    if ($self->{mcp_manager}) {
+        $mcp_tools = eval { $self->{mcp_manager}->all_tools() };
+        $mcp_tools = undef if $@;
+    }
+
+    # With nothing callable, every word below this point is a lie: the section
+    # opens by telling the model it has tools and closes with "If a tool is
+    # listed here, you can use it". A tool-less session (a persona prompt, a
+    # --enable none run) must not receive tool-calling instructions at all -
+    # they contradict the persona and invite calls the API will reject.
+    my $mcp_count = ($mcp_tools && ref($mcp_tools) eq 'ARRAY') ? scalar(@$mcp_tools) : 0;
+    if (!$tool_count && !$mcp_count) {
+        log_debug('PromptBuilder', 'No callable tools - omitting tools section entirely');
+        $self->{_tools_section_cache} = '';
+        return '';
+    }
 
     my $section = $self->generate_tool_first_section();
     $section .= "Always use the correct tool name and parameters as specified in the tool definitions.\n\n## Available Tools - READ THIS CAREFULLY\n\n";
@@ -421,25 +441,22 @@ sub generate_tools_section {
     }
 
     # Add MCP tools section if any are connected
-    if ($self->{mcp_manager}) {
-        my $mcp_tools = $self->{mcp_manager}->all_tools();
-        if ($mcp_tools && @$mcp_tools) {
-            $section .= "\n\n## MCP (Model Context Protocol) Tools\n\n";
-            $section .= "The following tools are provided by connected MCP servers. ";
-            $section .= "Call them like any other tool using their full name.\n\n";
+    if ($mcp_count) {
+        $section .= "\n\n## MCP (Model Context Protocol) Tools\n\n";
+        $section .= "The following tools are provided by connected MCP servers. ";
+        $section .= "Call them like any other tool using their full name.\n\n";
 
-            my $current_server = '';
-            for my $entry (@$mcp_tools) {
-                if ($entry->{server} ne $current_server) {
-                    $current_server = $entry->{server};
-                    $section .= "### MCP Server: $current_server\n\n";
-                }
-                my $name = "mcp_$entry->{name}";
-                my $desc = $entry->{tool}{description} || 'No description';
-                $section .= "- **$name** - $desc\n";
+        my $current_server = '';
+        for my $entry (@$mcp_tools) {
+            if ($entry->{server} ne $current_server) {
+                $current_server = $entry->{server};
+                $section .= "### MCP Server: $current_server\n\n";
             }
-            $section .= "\n";
+            my $name = "mcp_$entry->{name}";
+            my $desc = $entry->{tool}{description} || 'No description';
+            $section .= "- **$name** - $desc\n";
         }
+        $section .= "\n";
     }
 
     # Cache the generated section

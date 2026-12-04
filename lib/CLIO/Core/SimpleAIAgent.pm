@@ -46,6 +46,7 @@ sub new {
         disable_tools => $opts{disable_tools},   # --disable: blocklist of tools
         prompt_override => $opts{prompt_override}, # --prompt: system prompt name override
         chat_mode => $opts{chat_mode} || 0,      # Chat mode flag
+        no_log => $opts{no_log} || 0,            # --no-log: suppress on-disk logs
     };
     
     bless $self, $class;
@@ -81,6 +82,7 @@ sub new {
             enable_tools => $effective_enable_tools,      # Tool allowlist
             disable_tools => $self->{disable_tools},    # Tool blocklist
             prompt_override => $effective_prompt_override, # System prompt override
+            no_log => $self->{no_log},  # --no-log / --incognito
         );
         log_debug('SimpleAIAgent', "Orchestrator initialized in constructor (chat_mode=$self->{chat_mode})");
     };
@@ -220,6 +222,7 @@ sub process_user_request {
                 enable_tools => $self->{enable_tools},
                 disable_tools => $self->{disable_tools},
                 prompt_override => $self->{prompt_override},
+                no_log => $self->{no_log},  # --no-log / --incognito
             );
         }
         
