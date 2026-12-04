@@ -6,7 +6,7 @@ package CLIO::Core::SkillManager;
 use strict;
 use warnings;
 use utf8;
-use CLIO::Core::Logger qw(log_debug log_warning);
+use CLIO::Core::Logger qw(log_debug);
 use CLIO::Util::ConfigPath qw(get_config_file);
 use CLIO::Util::JSON qw(encode_json decode_json safe_decode_json);
 use File::Spec;
@@ -464,11 +464,32 @@ files at user/project scope. Load priority (lowest to highest):
 
 =back
 
-Freeform .md skills at user (C<~/.clio/skills/*.md>) and project
-(C<.clio/skills/*.md>) scope are loaded after system-install skills, so they
-shadow shipped and builtin skills. A user can override any system-install
-skill by dropping a C<< <name>.md >> file in their C<~/.clio/skills/> or
-C<.clio/skills/> directory.
+Freeform markdown skills live at user (C<~/.clio/skills/>), project
+(C<.clio/skills/>), and agent-neutral project (C<.agents/skills/>) scope,
+and are loaded after system-install skills, so they shadow shipped and
+builtin skills. A user can override any system-install skill by dropping a
+C<< <name>.md >> file in their C<~/.clio/skills/> or C<.clio/skills/>
+directory.
+
+=head2 Skill directory layouts
+
+Every scanned root supports both layouts:
+
+    <root>/<name>.md                 flat, one file per skill
+    <root>/<name>/SKILL.md           directory, with resources next to it
+    <root>/<group>/<name>/SKILL.md   directory, grouped (up to three levels)
+
+Discovery does not descend into a directory that contains C<SKILL.md>, so
+the files next to it are resources, not skills.
+
+C<.agents/skills/> follows the agent-neutral convention shared with other
+CLI agents, so a repository that ships skills for any agent works in CLIO
+without copying files. Explicit CLIO locations (C<.clio/skills/>) load
+after it and shadow same-name skills.
+
+C<.claude/skills/> is deliberately not scanned. C<.agents/skills/> is the
+shared convention; adding a second tool-specific path would make skill
+discovery depend on which agent wrote the tree.
 
 Paths can be overridden with environment variables for testing and isolation:
 C<CLIO_USER_SKILLS>, C<CLIO_PROJECT_DIR> (skills.json lives at C<CLIO_PROJECT_DIR/.clio/skills.json>).
@@ -481,6 +502,7 @@ Arguments:
 - skip_system_skills: Skip loading system-install skills (optional; set by --no-system-skills CLI flag)
 - freeform_user_dir: Override user freeform .md directory (optional, for testing)
 - freeform_project_dir: Override project freeform .md directory (optional, for testing)
+- agents_skills_dir: Override the C<.agents/skills/> directory (optional, for testing)
 
 Returns: SkillManager instance
 
@@ -517,15 +539,34 @@ sub new {
         $project_dir_resolved = File::Spec->catdir($p_dir, 'skills');
     }
 
+    # `.agents/skills/` is the agent-neutral layout (a directory per
+    # skill, each containing SKILL.md). CLIO reads it at project scope so
+    # a repository that publishes skills for any agent works here without
+    # copying files into .clio/. Explicit CLIO locations still win: they
+    # are loaded after this directory, so they shadow a same-name skill.
+    my $project_root;
+    if ($project_file =~ m{^(.*)[/\\]\.clio[/\\]skills\.json\z}) {
+        $project_root = $1;
+    }
+    else {
+        $project_root = $ENV{CLIO_PROJECT_DIR} || File::Spec->curdir();
+    }
+    my $agents_dir_resolved = $opts{agents_skills_dir}
+        || File::Spec->catdir($project_root, '.agents', 'skills');
+
     my $self = {
         debug => $opts{debug} || 0,
         user_skills_file => $user_file,
         project_skills_file => $project_file,
         freeform_user_dir => $user_dir_resolved,
         freeform_project_dir => $project_dir_resolved,
+        agents_skills_dir => $agents_dir_resolved,
         session_skills_file => $opts{session_skills_file},
         skip_system_skills => $opts{skip_system_skills} || 0,
         skills => {},
+        # Lowercase path-style names (`evals/benchmark-model`) that resolve
+        # to a canonical skill name. Populated during discovery.
+        aliases => {},
         active_prompt => undef,
         repo_mgr => undef,
         repo_loader => undef,
@@ -549,6 +590,7 @@ sub _load_skills {
     # Built-in skills are the floor. They have scope 'builtin' and are
     # read-only - they cannot be deleted or overwritten.
     $self->{skills} = {};
+    $self->{aliases} = {};
     for my $name (keys %BUILTIN_PROMPTS) {
         my $skill = { %{$BUILTIN_PROMPTS{$name}} };
         $skill->{scope} = 'builtin';
@@ -562,17 +604,18 @@ sub _load_skills {
     $self->_load_repository_skills();
 
     # Load system-install skills (ships with CLIO; overrides builtins and
-    # repository skills, but is overridden by user/project/session freeform
-    # skills and JSON-backed custom skills). Load BEFORE freeform so that
-    # users can shadow shipped skills by dropping a .md file in their
-    # ~/.clio/skills/ or .clio/skills/ directory.
+    # repository skills, but is overridden by every user, project, and
+    # session skill). Load BEFORE the markdown roots so users can shadow a
+    # shipped skill by dropping a .md file in ~/.clio/skills/ or
+    # .clio/skills/.
     $self->_load_system_skills();
 
-    # Load freeform .md skills (user then project, both editable in-place).
-    # Always scan both directories — the old _has_project_scope() gate was
-    # broken for relative paths and is no longer needed: _load_freeform_skills
-    # already no-ops when the directory does not exist.
+    # Load freeform markdown skills. Every location is scanned; load order
+    # is lowest priority first. A later entry replaces a same-name skill
+    # from an equal-or-lower tier, so .clio/skills wins over .agents/skills
+    # and both win over user-scope files.
     $self->_load_freeform_skills($self->{freeform_user_dir}, 'user');
+    $self->_load_freeform_skills($self->{agents_skills_dir}, 'project');
     $self->_load_freeform_skills($self->{freeform_project_dir}, 'project');
 
     # Load user skills (medium priority)
@@ -651,19 +694,34 @@ sub _absorb_scoped_file {
         # Mark all .json-backed custom skills as editable in their scope.
         $skill->{readonly} = 0;
         $skill->{type} = 'custom' unless $skill->{type};
-        $self->{skills}{$name} = $skill;
+        $self->_register_skill($skill);
     }
 }
 
-=head2 _load_freeform_skills
+=head2 _load_freeform_skills($dir, $scope)
 
-Scan a directory for freeform SKILL.md and <name>.md files. Each file
-becomes a skill with type 'freeform' and scope 'user' or 'project'. The
-file path is recorded as the source so the AI can refer back to it.
+Scan a skill directory for markdown skills and register each one.
 
-The user owns the .md file directly. CLIO reads it for the catalog and
-exposes it via /skills show, but does not write back. To remove a
-freeform skill, delete the file from disk.
+Two layouts are supported at every scanned root:
+
+=over 4
+
+=item B<flat> - C<< <root>/<name>.md >> (a single-file skill)
+
+=item B<directory> - C<< <root>/<name>/SKILL.md >>, optionally nested one
+level deeper for grouping, e.g. C<< <root>/evals/<name>/SKILL.md >>
+
+=back
+
+A directory that contains a C<SKILL.md> is the skill directory; discovery
+does not descend into it. That is what makes nested layouts work: the
+parent is a group, the leaf is the skill. Auxiliary files next to
+C<SKILL.md> (reference docs, scripts, assets) are listed as resources
+and are not treated as skills of their own.
+
+The user owns the file on disk. CLIO reads it for the catalog and exposes
+it via /skills show, but does not write back. To remove a skill, delete
+its file (or its directory, for the nested layout).
 
 =cut
 
@@ -672,45 +730,266 @@ sub _load_freeform_skills {
 
     return unless $dir && -d $dir;
 
+    my $entries = $self->_discover_skill_entries($dir);
+    for my $entry (@$entries) {
+        $self->_ingest_markdown_skill($entry, $scope, 'freeform');
+    }
+}
+
+=head2 _discover_skill_entries($root)
+
+Walk a skill root and return one entry per skill found.
+
+Each entry is a hashref:
+
+    { path => '<abs>/<...>/SKILL.md',  # file to read
+      dir  => '<abs>/<...>',           # skill directory (resources live here)
+      group => 'evals',                # parent group, '' when top-level
+      rel   => 'evals/benchmark-model',# path below the root, used as an alias
+      nested => 1 }                    # 0 for flat <name>.md files
+
+Hidden directories and well-known non-skill directories are skipped, and
+the walk is bounded at three levels below the root.
+
+=cut
+
+my %SKILL_WALK_SKIP = map { $_ => 1 } qw(
+    .git .hg .svn .bzr node_modules __pycache__ .venv venv
+    .github .gitlab .idea .vscode dist build target
+);
+
+my $SKILL_WALK_MAX_DEPTH = 3;
+my $SKILL_WALK_MAX_ENTRIES = 500;
+
+sub _discover_skill_entries {
+    my ($self, $root) = @_;
+
+    my @out;
+    return \@out unless defined $root && length $root && -d $root;
+
+    opendir my $dh, $root or return \@out;
+    my @entries = sort grep { $_ ne '.' && $_ ne '..' } readdir($dh);
+    closedir $dh;
+
+    for my $entry (@entries) {
+        last if @out >= $SKILL_WALK_MAX_ENTRIES;
+        my $path = File::Spec->catfile($root, $entry);
+
+        if (-f $path) {
+            next unless $entry =~ /\.(md|skill)\z/i;
+            push @out, {
+                path => $path,
+                dir => $root,
+                group => '',
+                rel => $entry,
+                nested => 0,
+            };
+            next;
+        }
+
+        next unless -d $path;
+        next if $entry =~ /^\./;
+        next if $SKILL_WALK_SKIP{$entry};
+
+        $self->_walk_skill_dir($path, $entry, 1, \@out);
+    }
+
+    return \@out;
+}
+
+=head2 _walk_skill_dir($dir, $prefix, $depth, $out) (Internal)
+
+Recursive half of C<_discover_skill_entries>. C<$prefix> is the path of
+C<$dir> below the skills root. Stops at the first directory that holds a
+C<SKILL.md> and reports it as a skill; the parent of that path is the
+skill's group.
+
+=cut
+
+sub _walk_skill_dir {
+    my ($self, $dir, $prefix, $depth, $out) = @_;
+
+    return if $depth > $SKILL_WALK_MAX_DEPTH;
+    return if @$out >= $SKILL_WALK_MAX_ENTRIES;
+
+    my $skill_md = File::Spec->catfile($dir, 'SKILL.md');
+    if (-f $skill_md) {
+        # The group is the path above the skill's own directory:
+        # 'evals/benchmark-model' groups under 'evals', and a skill
+        # sitting directly under the root has no group.
+        my @parts = split m{/}, $prefix;
+        pop @parts;
+        my $group = join '/', @parts;
+        push @$out, {
+            path => $skill_md,
+            dir => $dir,
+            group => $group,
+            rel => $prefix,
+            nested => 1,
+        };
+        return;
+    }
+
     opendir my $dh, $dir or return;
     my @entries = sort grep { $_ ne '.' && $_ ne '..' } readdir($dh);
     closedir $dh;
 
     for my $entry (@entries) {
-        next unless $entry =~ /\.(md|skill)\z/i;
-
-        my $path = File::Spec->catfile($dir, $entry);
-        next unless -f $path;
-
-        my $content = $self->_slurp($path);
-        next unless defined $content && length $content;
-
-        my ($name, $description) = $self->_parse_freeform_meta($content, $entry);
-        my $body = _strip_frontmatter($content);
-        my $skill = {
-            name => $name,
-            description => $description,
-            prompt => $content,
-            variables => [$self->_extract_variables($body)],
-            type => 'freeform',
-            scope => $scope,           # 'user' or 'project' — matches location for routing
-            source => $path,
-            _source_file => $path,
-            readonly => 1,  # user edits the file directly
-        };
-
-        # Freeform skills shadow system-install, repository, and builtin
-        # skills (loaded earlier) but do NOT override another freeform
-        # skill in a higher-priority scope (user shadows project, but not
-        # vice-versa). They also don't override JSON-backed custom skills
-        # in the same scope (those are loaded later with explicit priority).
-        # The 'unless' check preserves an existing entry only if it is
-        # already a more-specific freeform or higher-tier type.
-        my $existing = $self->{skills}{$name};
-        if (!$existing || $existing->{type} eq 'system' || $existing->{type} eq 'builtin' || $existing->{type} eq 'repository') {
-            $self->{skills}{$name} = $skill;
-        }
+        last if @$out >= $SKILL_WALK_MAX_ENTRIES;
+        next if $entry =~ /^\./;
+        next if $SKILL_WALK_SKIP{$entry};
+        my $child = File::Spec->catdir($dir, $entry);
+        next unless -d $child;
+        my $next_prefix = length $prefix ? "$prefix/$entry" : $entry;
+        $self->_walk_skill_dir($child, $next_prefix, $depth + 1, $out);
     }
+}
+
+=head2 _ingest_markdown_skill($entry, $scope, $type) (Internal)
+
+Read one discovered markdown skill, build its in-memory record, and
+register it. Accepts C<SKILL.md> directories and flat C<< <name>.md >>
+files; the declared frontmatter name wins over the directory or file
+name.
+
+Returns: The registered skill hashref, or undef when the file could not
+be read or the record lost to an existing skill of equal-or-higher tier.
+Callers that need to adjust the stored record must use the return value:
+the record is already in the catalog, so mutating a copy has no effect.
+
+=cut
+
+sub _ingest_markdown_skill {
+    my ($self, $entry, $scope, $type) = @_;
+
+    my $path = $entry->{path};
+    return undef unless $path && -f $path;
+
+    my $content = $self->_slurp($path);
+    return undef unless defined $content && length $content;
+
+    my $fallback = $entry->{nested}
+        ? (File::Spec->splitpath($entry->{dir}))[2]
+        : (File::Spec->splitpath($path))[2];
+
+    my ($name, $description) = $self->_parse_freeform_meta($content, $fallback);
+    my $body = _strip_frontmatter($content);
+
+    my $skill = {
+        name => $name,
+        description => $description,
+        prompt => $content,
+        variables => [$self->_extract_variables($body)],
+        type => $type,
+        scope => $scope,
+        source => $path,
+        _source_file => $path,
+        readonly => 1,      # The file on disk is the source of truth.
+        group => $entry->{group} // '',
+    };
+
+    if ($entry->{nested}) {
+        # Directory layout: expose the path below the root as an alias so
+        # `skill_load('evals/benchmark-model')` works even when the
+        # frontmatter renames the skill, and list the sibling files the
+        # skill may reference.
+        $skill->{dir} = $entry->{dir};
+        my $rel = $entry->{rel} // '';
+        $skill->{alias} = $rel if length $rel && $rel ne $name;
+        my $resources = $self->_list_skill_resources($entry->{dir});
+        $skill->{resources} = $resources if @$resources;
+    }
+
+    return undef unless $self->_register_skill($skill);
+    return $self->{skills}{ $skill->{name} };
+}
+
+=head2 _list_skill_resources($dir) (Internal)
+
+List the files that sit next to a skill's C<SKILL.md> - reference docs,
+scripts, templates. These are what the agent needs to know about when a
+skill says "see references/foo.md". Returns relative paths, capped at 25.
+
+=cut
+
+sub _list_skill_resources {
+    my ($self, $dir) = @_;
+
+    my @out;
+    return \@out unless $dir && -d $dir;
+
+    opendir my $dh, $dir or return \@out;
+    my @entries = sort grep { $_ ne '.' && $_ ne '..' } readdir($dh);
+    closedir $dh;
+
+    for my $entry (@entries) {
+        my $path = File::Spec->catfile($dir, $entry);
+        if (-f $path) {
+            push @out, $entry unless $entry eq 'SKILL.md';
+            next;
+        }
+        next unless -d $path;
+        next if $entry =~ /^\./;
+        next if $SKILL_WALK_SKIP{$entry};
+
+        opendir my $sub, $path or next;
+        my @files = sort grep {
+            $_ ne '.' && $_ ne '..' && -f File::Spec->catfile($path, $_)
+        } readdir($sub);
+        closedir $sub;
+        push @out, map { "$entry/$_" } @files[0 .. ($#files > 14 ? 14 : $#files)] if @files;
+    }
+
+    @out = @out[0 .. 24] if @out > 25;
+    return \@out;
+}
+
+=head2 _register_skill($skill) (Internal)
+
+Insert a skill into the in-memory table, honouring tier precedence.
+
+Tiers, lowest to highest: builtin, repository, system, user, project,
+session. A skill from an equal-or-higher tier replaces what is already
+there; a skill from a lower tier is dropped. This is what fixes the
+documented priority order, which previously let a repository skill
+outrank a shipped system skill.
+
+Registering a skill also registers its path alias, if any.
+
+Returns: true when the skill is the copy now in the table.
+
+=cut
+
+my %SCOPE_TIER = (
+    builtin    => 0,
+    repository => 1,
+    system     => 2,
+    user       => 3,
+    project    => 4,
+    session    => 5,
+);
+
+sub _register_skill {
+    my ($self, $skill) = @_;
+
+    my $name = $skill->{name} // '';
+    return 0 unless length $name;
+
+    my $tier = $SCOPE_TIER{ $skill->{scope} // 'user' } // 3;
+    my $existing = $self->{skills}{$name};
+    if ($existing) {
+        my $existing_tier = $SCOPE_TIER{ $existing->{scope} // 'user' } // 3;
+        return 0 if $tier < $existing_tier;
+    }
+
+    $self->{skills}{$name} = $skill;
+
+    my $alias = $skill->{alias};
+    if (defined $alias && length $alias && $alias ne $name) {
+        $self->{aliases}{$alias} = $name;
+    }
+
+    return 1;
 }
 
 sub _slurp {
@@ -721,16 +1000,60 @@ sub _slurp {
     return $content;
 }
 
+=head2 _first_paragraph($content) (Internal)
+
+Return the first prose paragraph of a skill body, collapsed to a single
+line and capped at 200 characters. Headings, list markers, and fenced
+code are skipped. Used as the description when a skill has no
+frontmatter C<description:>.
+
+Returns: a string, or the empty string when the body has no prose.
+
+=cut
+
+sub _first_paragraph {
+    my ($content) = @_;
+    return '' unless defined $content && length $content;
+
+    my $body = $content;
+    $body =~ s/\A---\s*\n.*?\n---\s*\n//s;
+
+    my @paragraph;
+    my $in_fence = 0;
+    for my $line (split /\n/, $body) {
+        my $trimmed = $line;
+        $trimmed =~ s/^\s+|\s+$//g;
+        if ($trimmed =~ /^```/) {
+            $in_fence = !$in_fence;
+            next;
+        }
+        next if $in_fence;
+        if (!length $trimmed) {
+            last if @paragraph;
+            next;
+        }
+        next if $trimmed =~ /^#/;
+        next if !@paragraph && $trimmed =~ /^([-*+]|\d+\.)\s/;
+        last if @paragraph && $trimmed =~ /^([-*+]|\d+\.)\s/;
+        last if @paragraph && $trimmed =~ /^#/;
+        push @paragraph, $trimmed;
+    }
+
+    my $text = join(' ', @paragraph);
+    $text =~ s/\s+/ /g;
+    $text =~ s/^\s+|\s+$//g;
+    return '' unless length $text;
+
+    $text = substr($text, 0, 197) . '...' if length $text > 200;
+    return $text;
+}
+
 sub _parse_freeform_meta {
     my ($self, $content, $filename) = @_;
 
-    my $name = $filename;
+    my $name = $filename // '';
     $name =~ s/\.(md|skill)\z//i;
-    $name = lc($name);
-    $name =~ s/[^a-z0-9_-]+/-/g;
-    $name =~ s/-+/-/g;
-    $name =~ s/^-+//;
-    $name =~ s/-+\z//;
+    $name = _normalize_skill_name($name);
 
     my $description = '';
     if ($content =~ /\A---\s*\n(.*?)\n---/s) {
@@ -739,6 +1062,7 @@ sub _parse_freeform_meta {
             my $declared = $1;
             $declared =~ s/^["']//;
             $declared =~ s/["']$//;
+            $declared = _normalize_skill_name($declared);
             $name = $declared if length $declared;
         }
         if ($yaml =~ /^description:\s*(.+?)\s*$/m) {
@@ -748,10 +1072,34 @@ sub _parse_freeform_meta {
         }
     }
 
-    $description = '(freeform skill, edit the .md file directly)'
-        unless length $description;
+    # No frontmatter description: use the first paragraph of the body. A
+    # listing that says "(no description)" tells the reader nothing, and
+    # most hand-written skills open with a sentence that says exactly
+    # what the skill is for.
+    $description = _first_paragraph($content) unless length $description;
+    $description = '(no description)' unless length $description;
 
     return ($name, $description);
+}
+
+=head2 _normalize_skill_name($name) (Internal)
+
+Reduce a file name, directory name, or declared frontmatter name to the
+kebab-case form CLIO uses as a skill key. Frontmatter that says
+C<Benchmark Model> becomes C<benchmark-model> so the name is always
+loadable without quoting.
+
+=cut
+
+sub _normalize_skill_name {
+    my ($name) = @_;
+    $name //= '';
+    $name = lc($name);
+    $name =~ s/[^a-z0-9_-]+/-/g;
+    $name =~ s/-+/-/g;
+    $name =~ s/^-+//;
+    $name =~ s/-+\z//;
+    return $name;
 }
 
 =head2 _load_repository_skills
@@ -777,8 +1125,12 @@ sub _load_repository_skills {
     
     my $repo_skills = $self->{repo_loader}->load_all_skills($self->{repo_mgr});
     
-    # Repository skills override built-in but are overridden by custom
-    %{$self->{skills}} = (%{$self->{skills}}, %$repo_skills);
+    # Repository skills override built-in but are overridden by system,
+    # user, project, and session skills. Register through the tier table so
+    # a same-name skill from a higher tier keeps its place.
+    for my $name (keys %$repo_skills) {
+        $self->_register_skill($repo_skills->{$name});
+    }
     
     my $count = scalar(keys %$repo_skills);
     log_debug('SkillManager', "Loaded $count repository skills") if $count;
@@ -878,50 +1230,16 @@ sub _load_system_skills {
     my $skills_dir = _resolve_system_skills_dir();
     return unless $skills_dir && -d $skills_dir;
 
-    opendir my $dh, $skills_dir or do {
-        log_warning('SkillManager', "Cannot read system skills dir $skills_dir: $!");
-        return;
-    };
-
-    my @entries = sort grep { $_ ne '.' && $_ ne '..' } readdir($dh);
-    closedir $dh;
+    my $entries = $self->_discover_skill_entries($skills_dir);
 
     my $count = 0;
-    for my $entry (@entries) {
-        next unless $entry =~ /\.(md|skill)\z/i;
-
-        my $path = File::Spec->catfile($skills_dir, $entry);
-        next unless -f $path;
-
-        my $content = $self->_slurp($path);
-        next unless defined $content && length $content;
-
-        my ($name, $description) = $self->_parse_freeform_meta($content, $entry);
-        my $body = _strip_frontmatter($content);
-        # _parse_freeform_meta returns a freeform-specific default description;
-        # override it with a system-specific default so the catalog is clear
-        # that this skill ships with CLIO.
-        $description = "(system skill, shipped with CLIO)"
-            if !$description || $description eq '(freeform skill, edit the .md file directly)';
-        my $skill = {
-            name => $name,
-            description => $description,
-            prompt => $content,
-            variables => [$self->_extract_variables($body)],
-            type => 'system',
-            scope => 'system',
-            source => $path,
-            _source_file => $path,
-            readonly => 1,  # Shipped with the install - edits require a user/project override
-        };
-
-        # System-install skills override builtins (they are the markdown
-        # upgrade of the Perl heredocs) but are overridden by repository,
-        # user, project, and session skills (loaded after this method).
-        # We use 'unless' so a more-specific entry (repo/user/etc.) already
-        # in the hash is preserved, and we explicitly replace builtins.
-        if (!$self->{skills}{$name} || $self->{skills}{$name}{type} eq 'builtin') {
-            $self->{skills}{$name} = $skill;
+    for my $entry (@$entries) {
+        my $skill = $self->_ingest_markdown_skill($entry, 'system', 'system');
+        next unless $skill;
+        # _parse_freeform_meta uses a generic default; make it clear in the
+        # catalog that this skill ships with CLIO.
+        if (($skill->{description} // '') eq '(no description)') {
+            $skill->{description} = '(system skill, shipped with CLIO)';
         }
         $count++;
     }
@@ -1026,8 +1344,26 @@ sub add_skill {
         if (($existing->{scope} // '') eq 'repository') {
             return { success => 0, error => "Cannot shadow repository skill '$name' (disable the repository first)" };
         }
-        if (($existing->{scope} // '') eq 'freeform') {
-            return { success => 0, error => "Cannot shadow freeform skill '$name' (edit the .md file directly)" };
+        # Markdown-backed skills are files on disk. Adding a skill whose
+        # file is a different path would leave two skills with one name
+        # and shadow the file the user owns, so point at the file
+        # instead. Rewriting the same file is a normal edit and falls
+        # through to add_freeform_skill below.
+        if (($existing->{type} // '') eq 'freeform'
+                && ($scope eq 'user' || $scope eq 'project')) {
+            my $dir = $scope eq 'user'
+                ? $self->{freeform_user_dir}
+                : $self->{freeform_project_dir};
+            my $target = $dir ? File::Spec->catfile($dir, "$name.md") : undef;
+            my $source = $existing->{source} || $existing->{_source_file};
+            unless (defined $target && defined $source && $target eq $source) {
+                return {
+                    success => 0,
+                    error => "Skill '$name' is a markdown skill at "
+                        . ($source // 'an unknown path')
+                        . " (edit that file directly)",
+                };
+            }
         }
     }
 
@@ -1154,7 +1490,7 @@ sub add_freeform_skill {
     unless ($scope eq 'project' || $scope eq 'user') {
         return {
             success => 0,
-            error => "Invalid scope '$scope' for freeform skill (use 'project' or 'user')"
+            error => "Invalid scope '$scope' for a markdown skill (use 'project' or 'user')"
         };
     }
 
@@ -1214,9 +1550,14 @@ sub add_freeform_skill {
         readonly => 1,  # The file is on disk; edits happen on disk.
     };
 
-    $self->{skills}{$name} = $skill;
-
-    log_debug('SkillManager', "Added freeform skill '$name' ($scope) at $path (" . length($content) . " bytes)");
+    # Register through the tier table so the in-memory catalog matches
+    # what a reload would produce: a session-scoped skill of the same name
+    # still outranks the file that was just written.
+    my $registered = $self->_register_skill($skill);
+    log_debug('SkillManager', "Added freeform skill '$name' ($scope) at $path (" . length($content) . " bytes)")
+        if $registered;
+    log_debug('SkillManager', "Wrote markdown skill '$name' at $path; a higher-tier skill keeps the name")
+        unless $registered;
 
     return {
         success => 1,
@@ -1242,13 +1583,15 @@ Returns: { success => 1 } or { success => 0, error => $msg }
 sub delete_skill {
     my ($self, $name) = @_;
     
-    my $skill = $self->{skills}{$name};
+    my $key = $self->_resolve_skill_name($name);
+    my $skill = defined $key ? $self->{skills}{$key} : undef;
     unless ($skill) {
         return { 
             success => 0, 
             error => "Skill '$name' not found" 
         };
     }
+    $name = $key;
     
     my $scope = $skill->{scope} // 'user';
     if ($scope eq 'builtin') {
@@ -1268,7 +1611,7 @@ sub delete_skill {
     if ($scope eq 'system') {
         return { 
             success => 0, 
-            error => "Cannot delete system-install skill. Remove or upgrade the CLIO installation to change it, or create a freeform override in ~/.clio/skills/ to shadow it." 
+            error => "Cannot delete system-install skill. Remove or upgrade the CLIO installation to change it, or add a markdown skill of the same name in ~/.clio/skills/ to shadow it." 
         };
     }
     
@@ -1276,9 +1619,22 @@ sub delete_skill {
     # This covers skills created via add_skill (now .md), add_freeform_skill,
     # or skill_operations(create).
     if ($skill->{type} eq 'freeform' && $skill->{_source_file} && -f $skill->{_source_file}) {
-        unlink($skill->{_source_file});
-        log_debug('SkillManager', "Deleted freeform skill file: $skill->{_source_file}");
+        my $path = $skill->{_source_file};
+        unlink($path);
+        log_debug('SkillManager', "Deleted freeform skill file: $path");
+
+        # Directory layout: remove the skill directory once it is empty,
+        # then prune an empty group directory so `evals/` does not linger
+        # after its last skill is deleted.
+        if ((File::Spec->splitpath($path))[2] eq 'SKILL.md' && $skill->{dir}) {
+            $self->_remove_empty_dir($skill->{dir});
+            my ($vol, $parent) = File::Spec->splitpath($skill->{dir});
+            $self->_remove_empty_dir($parent) if length $parent;
+        }
+
         delete $self->{skills}{$name};
+        my $alias = $skill->{alias};
+        delete $self->{aliases}{$alias} if defined $alias;
         return { success => 1 };
     }
 
@@ -1296,12 +1652,46 @@ sub delete_skill {
     return { success => 1 };
 }
 
+=head2 _remove_empty_dir($dir) (Internal)
+
+Remove a directory if, and only if, it holds no entries. Used to clean up
+the directory layout when the last skill in a group is deleted.
+
+=cut
+
+sub _remove_empty_dir {
+    my ($self, $dir) = @_;
+    return 0 unless $dir && -d $dir;
+    opendir my $dh, $dir or return 0;
+    my @entries = grep { $_ ne '.' && $_ ne '..' } readdir($dh);
+    closedir $dh;
+    return 0 if @entries;
+    return rmdir($dir) ? 1 : 0;
+}
+
 =head2 get_skill
 
-Retrieve a prompt by name.
+Retrieve a skill by name.
+
+Accepted forms, in order:
+
+=over 4
+
+=item * canonical name, e.g. C<benchmark-model>
+
+=item * path-style alias, e.g. C<evals/benchmark-model>
+
+=item * slash command form with an operation prefix, e.g.
+C<load:benchmark-model> (stripped, so a mangled name still resolves)
+
+=item * absolute or relative path to a C<SKILL.md> directory, e.g.
+C</repo/.agents/skills/evals/benchmark-model>. Trailing path segments are
+matched against known aliases and names.
+
+=back
 
 Arguments:
-- $name: Skill name
+- $name: Skill name, alias, or path
 
 Returns: Skill hashref or undef if not found
 
@@ -1309,8 +1699,170 @@ Returns: Skill hashref or undef if not found
 
 sub get_skill {
     my ($self, $name) = @_;
-    
-    return $self->{skills}{$name};
+
+    my $resolved = $self->_resolve_skill_name($name);
+    return defined $resolved ? $self->{skills}{$resolved} : undef;
+}
+
+=head2 _resolve_skill_name($name) (Internal)
+
+Map any accepted skill reference onto a canonical skill key.
+
+Returns: canonical name or undef.
+
+=cut
+
+sub _resolve_skill_name {
+    my ($self, $name) = @_;
+
+    return undef unless defined $name;
+    $name =~ s/^\s+|\s+$//g;
+    return undef unless length $name;
+
+    # Tolerate the shape a model sometimes passes through from a slash
+    # command: 'load:benchmark-model', 'load benchmark-model'.
+    $name =~ s/^[a-z_]+[:\s]+//i;
+
+    my @candidates = ($name);
+    my $trimmed = $name;
+    $trimmed =~ s{[/\\]+$}{};
+    $trimmed =~ s{[/\\]SKILL\.md$}{}i;
+    push @candidates, $trimmed if $trimmed ne $name;
+    # Names are normalized to lowercase, but a reference can arrive with
+    # mixed case; try both forms without mutating the list mid-iteration.
+    my @lowered = map { lc } @candidates;
+    push @candidates, @lowered;
+
+    my %seen;
+    @candidates = grep { !$seen{$_}++ } @candidates;
+
+    for my $candidate (@candidates) {
+        return $candidate if $self->{skills}{$candidate};
+        my $alias = $self->{aliases}{$candidate};
+        return $alias if $alias && $self->{skills}{$alias};
+    }
+
+    # Path-shaped input: match the longest trailing segments.
+    for my $candidate (@candidates) {
+        next unless $candidate =~ m{[/\\]};
+        my @parts = grep { length && $_ ne '.' } split m{[/\\]+}, $candidate;
+        for my $take (1 .. 4) {
+            last if $take > @parts;
+            my $tail = join('/', @parts[-$take .. -1]);
+            return $tail if $self->{skills}{$tail};
+            my $alias = $self->{aliases}{$tail};
+            return $alias if $alias && $self->{skills}{$alias};
+        }
+    }
+
+    return undef;
+}
+
+=head2 suggest_skill_names($name, $limit)
+
+Return the closest installed skill names for a name that did not resolve,
+so a failed load can tell the agent what it probably meant.
+
+Arguments:
+- $name: The name that failed to resolve
+- $limit: Maximum suggestions (default: 5)
+
+Returns: Arrayref of canonical skill names, closest first.
+
+=cut
+
+sub suggest_skill_names {
+    my ($self, $name, $limit) = @_;
+
+    $limit ||= 5;
+    return [] unless defined $name && length $name;
+
+    my $needle = lc $name;
+    $needle =~ s{^[a-z_]+[:\s]+}{}i;
+    $needle =~ s{[/\\]+$}{};
+    $needle =~ s{[/\\]SKILL\.md$}{}i;
+    $needle =~ s{.*[/\\]}{};
+    return [] unless length $needle;
+
+    # One pass over the aliases: canonical name => the aliases that reach
+    # it, so the comparison below stays linear in the catalog size.
+    my %aliases_of;
+    for my $alias (keys %{$self->{aliases}}) {
+        push @{$aliases_of{$self->{aliases}{$alias}}}, $alias;
+    }
+
+    # Compare against each skill's leaf name, its full alias, and its
+    # alias leaf, so 'benchmark-model' finds 'evals/benchmark-model'.
+    my %score_of;
+    for my $candidate (keys %{$self->{skills}}) {
+        my @keys = ($candidate, @{$aliases_of{$candidate} || []});
+        for my $key (@keys) {
+            my $leaf = $key;
+            $leaf =~ s{.*/}{};
+            for my $probe ($key, $leaf) {
+                my $score = _name_distance($probe, $needle);
+                $score_of{$candidate} = $score
+                    if !defined $score_of{$candidate} || $score < $score_of{$candidate};
+            }
+        }
+    }
+
+    my @scored = map { [$score_of{$_}, $_] } keys %score_of;
+    return [] unless @scored;
+    @scored = sort { $a->[0] <=> $b->[0] || $a->[1] cmp $b->[1] } @scored;
+
+    my $best = $scored[0][0];
+    my $tolerance = (length($needle) / 3) > 2 ? length($needle) / 3 : 2;
+    return [] if $best > $tolerance;
+
+    my @names = map { $_->[1] } grep { $_->[0] <= $tolerance } @scored;
+    @names = @names[0 .. $limit - 1] if @names > $limit;
+    return \@names;
+}
+
+=head2 _name_distance($a, $b) (Internal)
+
+Cheap similarity metric for suggestion ranking: 0 for an exact match,
+1 when one name contains the other, otherwise the Levenshtein distance.
+
+=cut
+
+sub _name_distance {
+    my ($a, $b) = @_;
+    return 0 if $a eq $b;
+    return 1 if index($a, $b) >= 0 || index($b, $a) >= 0;
+    return _edit_distance($a, $b);
+}
+
+=head2 _edit_distance($a, $b) (Internal)
+
+Levenshtein distance with two rolling rows, so memory stays O(n).
+
+=cut
+
+sub _edit_distance {
+    my ($a, $b) = @_;
+    my @a = split //, $a;
+    my @b = split //, $b;
+    return scalar @b unless @a;
+    return scalar @a unless @b;
+
+    my @prev = (0 .. scalar @b);
+    my @cur;
+    for my $i (1 .. scalar @a) {
+        @cur = ($i);
+        for my $j (1 .. scalar @b) {
+            my $cost = $a[$i - 1] eq $b[$j - 1] ? 0 : 1;
+            my $del = $prev[$j] + 1;
+            my $ins = $cur[$j - 1] + 1;
+            my $sub = $prev[$j - 1] + $cost;
+            my $min = $del < $ins ? $del : $ins;
+            $min = $sub if $sub < $min;
+            push @cur, $min;
+        }
+        @prev = @cur;
+    }
+    return $prev[-1];
 }
 
 =head2 list_skills
@@ -1320,7 +1872,7 @@ List all available skills, grouped by type and scope.
 The 'by_scope' bucket is the modern grouping the UI and tool prefer:
 
     { builtin => [...], user => [...], project => [...], session => [...],
-      repository => [...], freeform => [...] }
+      system => [...], repository => [...] }
 
 The legacy 'custom' / 'builtin' / 'repository' buckets are kept for
 backwards compatibility and aggregate all .json-backed custom skills
@@ -1334,13 +1886,16 @@ Returns: { custom => [...], builtin => [...], repository => [...],
 sub list_skills {
     my ($self) = @_;
 
-    my @custom = grep { ($self->{skills}{$_}{type} // '') eq 'custom' } keys %{$self->{skills}};
+    my @custom = grep {
+        my $type = $self->{skills}{$_}{type} // '';
+        $type eq 'custom' || $type eq 'freeform'
+    } keys %{$self->{skills}};
     my @builtin = grep { ($self->{skills}{$_}{type} // '') eq 'builtin' } keys %{$self->{skills}};
     my @repository = grep { ($self->{skills}{$_}{type} // '') eq 'repository' } keys %{$self->{skills}};
 
     my %by_scope = (
         builtin => [], user => [], project => [], session => [],
-        repository => [], freeform => [], system => [],
+        repository => [], system => [],
     );
     for my $name (keys %{$self->{skills}}) {
         my $scope = $self->{skills}{$name}{scope} // 'user';
@@ -1371,7 +1926,8 @@ Arguments:
 - $scope_filter: Optional arrayref of scopes to include (e.g. ['user','project'])
     Returns all scopes when omitted.
 
-Returns: Arrayref of { name, description, type, scope, source, variables }
+Returns: Arrayref of { name, description, type, scope, source, variables,
+                      group, alias, dir, resources }
 
 =cut
 
@@ -1398,6 +1954,10 @@ sub list_skill_catalog {
             source => $skill->{source} || $skill->{_source_file},
             readonly => $skill->{readonly} ? 1 : 0,
             variables => $skill->{variables} || [],
+            group => $skill->{group} // '',
+            alias => $skill->{alias},
+            dir => $skill->{dir},
+            resources => $skill->{resources} || [],
         };
     }
 
@@ -1440,6 +2000,11 @@ Arguments:
 
 Returns: Skill hashref with prompt, metadata, scope, source, readonly, or undef if not found
 
+The result also carries C<dir> (the skill directory, for directory-layout
+skills), C<group> (its parent group below the scan root), C<alias> (the
+path-style name it can be loaded by) and C<resources> (files next to
+C<SKILL.md> that the skill may instruct the agent to open).
+
 =cut
 
 sub get_skill_full {
@@ -1457,6 +2022,10 @@ sub get_skill_full {
         scope => $skill->{scope} // 'user',
         source => $skill->{source} || $skill->{_source_file},
         readonly => $skill->{readonly} ? 1 : 0,
+        group => $skill->{group} // '',
+        dir => $skill->{dir},
+        alias => $skill->{alias},
+        resources => $skill->{resources} || [],
     };
 }
 
@@ -1529,6 +2098,9 @@ sub load_skill {
     unless ($skill) {
         return { success => 0, error => "Skill '$name' not found" };
     }
+    # Record the canonical name so duplicate detection and unload work
+    # regardless of whether the caller used an alias or a path.
+    $name = $skill->{name};
     
     # Check if already loaded
     my $loaded = $session_state->{loaded_skills} || [];
@@ -1573,6 +2145,10 @@ sub unload_skill {
     unless ($session_state) {
         return { success => 0, error => "No session state available" };
     }
+
+    # Accept an alias or path, same as load_skill.
+    my $resolved = $self->_resolve_skill_name($name);
+    $name = $resolved if defined $resolved;
     
     my $loaded = $session_state->{loaded_skills} || [];
     my $initial_count = scalar @$loaded;

@@ -673,8 +673,9 @@ sub _get_category_guidance {
 
         skill_not_found => sub {
             return "WHAT WENT WRONG: The skill name you provided is not in the catalog.\n" .
-                   "HOW TO FIX: Call skill_list (no 'name' parameter) to see all available skills, then retry with the exact name from the catalog. " .
-                   "Skill names are case-sensitive and must match exactly.";
+                   "HOW TO FIX: Call skill_list (no 'name' parameter) to see all available skills, then retry with a name from that catalog. " .
+                   "Directory-layout skills also load by their path below the skills root (e.g. 'evals/benchmark-model'). " .
+                   "Do NOT go looking for the file with terminal_operations or read_file - if it is installed, it is in the catalog.";
         },
 
         sandbox_blocked => sub {

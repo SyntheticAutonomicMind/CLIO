@@ -122,7 +122,7 @@ my $real_skills_dir = File::Spec->catfile($repo_root, 'skills');
         ($sm->get_skill('init')->{prompt} // '') =~ /This overrides the shipped init/);
 }
 
-# ── Test 4: System skill with no frontmatter gets a default description ──
+# ── Test 4: System skill with no frontmatter gets a usable description ──
 {
     my $tmpdir = tempdir(CLEANUP => 1);
     my $sys_dir = File::Spec->catdir($tmpdir, 'sys-skills');
@@ -133,15 +133,27 @@ my $real_skills_dir = File::Spec->catfile($repo_root, 'skills');
     print $fh "This skill has no frontmatter.\nIt should still load.\n";
     close $fh;
 
+    my $empty_path = File::Spec->catfile($sys_dir, 'empty-body.md');
+    open my $efh, '>:encoding(UTF-8)', $empty_path;
+    print $efh "---\nname: empty-body\n---\n";
+    close $efh;
+
     local $ENV{CLIO_SYSTEM_SKILLS_DIR} = $sys_dir;
     local $ENV{CLIO_USER_SKILLS} = File::Spec->catfile($tmpdir, 'user.json');
 
     my $sm = CLIO::Core::SkillManager->new(debug => 0);
     my $skill = $sm->get_skill('no-frontmatter');
+    my $empty = $sm->get_skill('empty-body');
 
     ok_test('system skill without frontmatter loads', $skill ? 1 : 0);
-    ok_test('system skill without frontmatter has default description',
-        ($skill->{description} // '') eq '(system skill, shipped with CLIO)') if $skill;
+    # The first paragraph of the body is a better description than a
+    # placeholder, so it wins. The CLIO-labelled placeholder is only for
+    # a file with nothing to quote.
+    ok_test('system skill without frontmatter describes itself from its body',
+        ($skill->{description} // '') eq
+        'This skill has no frontmatter. It should still load.') if $skill;
+    ok_test('system skill with empty body gets the shipped-with-CLIO description',
+        ($empty->{description} // '') eq '(system skill, shipped with CLIO)') if $empty;
 }
 
 # ── Test 5: System skills directory with no .md files ─────────────────────

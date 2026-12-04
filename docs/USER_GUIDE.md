@@ -648,7 +648,7 @@ MCP servers extend CLIO's capabilities with external tools. Tools from MCP serve
 |---------|---------|
 | `/skill` | Show skill system help |
 | `/skills list` | List all available skills grouped by scope |
-| `/skills list --scope=<scope>` | Show skills for a single scope (user, project, system, session, freeform, repository, builtin) |
+| `/skills list --scope=<scope>` | Show skills for a single scope (user, project, system, session, repository, builtin, custom) |
 | `/skills add <name> "<text>" [--global\|--project\|--session]` | Create a new skill in the named scope |
 | `/skills delete <name>` | Delete a skill |
 | `/skills show <name>` | Display skill contents |
@@ -2107,7 +2107,21 @@ Skills are specialized prompt templates that give CLIO expertise in specific tas
 : /skills show <name>                    # Display skill details (includes scope and source file)
 ```
 
-`/skills` groups the output by scope and shows a short description of each scope so you know where a skill is stored. The `--scope=` filter narrows the list to one scope. Use it with any of: `user`, `project`, `system`, `session`, `freeform`, `repository`, `builtin`.
+`/skills` groups the output by scope and shows a short description of each scope so you know where a skill is stored. The `--scope=` filter narrows the list to one scope. Use it with any of: `user`, `project`, `system`, `session`, `repository`, `builtin`.
+
+Long lists paginate by screen. Each row shows the skill name, a one-line description, and where it came from - the path below its skills root for grouped skills, or the source repository for repository skills. Loaded skills are tagged `loaded`.
+
+### Skill Files
+
+Skills can be markdown files instead of JSON entries. Drop them in `~/.clio/skills/` for user scope, or in `<project>/.clio/skills/` or `<project>/.agents/skills/` for project scope. `.claude/skills/` is not scanned.
+
+| Layout | Structure | Notes |
+|--------|-----------|-------|
+| Single file | `<root>/<name>.md` | Name is the filename |
+| Directory | `<root>/<name>/SKILL.md` | Reference files and scripts sit next to `SKILL.md` |
+| Grouped | `<root>/<group>/<name>/SKILL.md` | Keeps a large catalog organized |
+
+A grouped skill loads as `<name>` or as `<group>/<name>`. Loading by a full path to the `SKILL.md` or its directory works too. If a name is misspelled, `skill_load` suggests the closest installed names.
 
 **Built-in Skills:**
 | Skill | Description |
@@ -2168,8 +2182,11 @@ CLIO clones the repository to a local cache (`~/.clio/skill-cache/`) and scans f
 | Layout | Structure | Example |
 |--------|-----------|---------|
 | Root-level | `repo/skill-name/SKILL.md` | ComposioHQ/awesome-claude-skills |
-| Subdirectory | `repo/.github/skills/name/SKILL.md` | Claude Code default |
+| Subdirectory | `repo/.github/skills/name/SKILL.md`, `repo/.agents/skills/name/SKILL.md` | Claude Code and AGENTS.md conventions |
+| Grouped | `repo/skills/group/name/SKILL.md` | Collections grouped by topic |
 | Single skill | `repo/SKILL.md` | Individual skill repos |
+
+Repository skills load by name, by their path below the repository's skills root (`group/name`), or by full path.
 
 Optional flags when adding a repository:
 
@@ -2198,22 +2215,21 @@ The scope flag controls which file the skill is written to. When you omit the fl
 | `--global` | `--user`, `--scope=user` | `~/.clio/skills.json` | Every project on this machine |
 | `--project` (default) | `--scope=project` | `<project>/.clio/skills.json` | This project only |
 | `--session` | `--scope=session` | `.clio/sessions/<id>/skills.json` | This session only, gone when the session ends |
-| (no flag, freeform) | edit the file directly | `<dir>/.clio/skills/<name>.md` | Wherever the file lives |
+| (no flag, markdown file) | edit the file directly | `<dir>/.clio/skills/<name>.md` | Wherever the file lives |
 
-The `freeform` scope is special: a `.clio/skills/<name>.md` file is automatically picked up, and editing the file in place is how you modify that skill. `/skills show <name>` on a freeform skill points at the .md path so you can open it in your editor.
+Markdown files are the long-form form of a custom skill: a `.clio/skills/<name>.md` file is picked up automatically, it takes the scope of the directory it lives in, and editing it in place is how you modify it. `/skills show <name>` points at the file so you can open it in your editor.
 
 ### Scope
 
-Skills live in one of seven scopes. The list and show commands surface the scope and the backing file so it is always clear where a skill is stored and what to edit.
+Skills live in one of six scopes. The list and show commands surface the scope and the backing file so it is always clear where a skill is stored and what to edit.
 
 | Scope | Source | Editable | Use for |
 |-------|--------|----------|---------|
-| `user` | `~/.clio/skills.json` | yes | Personal skills you want in every project |
-| `project` | `<cwd>/.clio/skills.json` | yes | Skills tied to a single codebase, commit to the repo |
+| `user` | `~/.clio/skills.json`, `~/.clio/skills/` | yes | Personal skills you want in every project |
+| `project` | `<cwd>/.clio/skills.json`, `<cwd>/.clio/skills/`, `<cwd>/.agents/skills/` | yes | Skills tied to a single codebase, commit to the repo |
 | `session` | `.clio/sessions/<id>/skills.json` | yes | Throwaway skills for the current session, cleared on exit |
-| `freeform` | `<dir>/.clio/skills/<name>.md` | yes (edit the .md) | Markdown-form skills for long-form content, version controlled alongside code |
 | `repository` | `~/.clio/skill-cache/<repo>/` | no (re-sync instead) | Skills pulled from a configured Git repository |
-| `system` | `<clio-install>/skills/*.md` | no (upgrade CLIO instead) | Shipped markdown skills bundled with the CLIO installation; override by creating a freeform `.md` with the same name |
+| `system` | `<clio-install>/skills/*.md` | no (upgrade CLIO instead) | Shipped markdown skills bundled with the CLIO installation; override with a project or user skill of the same name |
 | `builtin` | bundled with CLIO | no | Read-only skills shipped with CLIO (`explain`, `review`, `test`, `fix`, `doc`, `design`, `init`, `init-with-prd`, `design-review`) |
 
 ### Skill Priority
@@ -2221,16 +2237,15 @@ Skills live in one of seven scopes. The list and show commands surface the scope
 When skills have the same name across sources, the priority order is:
 
 1. **Session** skills (highest - current session only)
-2. **Project** skills (`.clio/skills.json`)
-3. **User** skills (`~/.clio/skills.json`)
-4. **Freeform** skills (`.clio/skills/<name>.md`)
-5. **System** skills (`<clio-install>/skills/*.md`)
-6. **Repository** skills (from configured Git repos)
-7. **Built-in** skills (lowest - bundled in CLIO Perl source)
+2. **Project** skills (`.clio/skills.json`, `.clio/skills/`, `.agents/skills/`)
+3. **User** skills (`~/.clio/skills.json`, `~/.clio/skills/`)
+4. **System** skills (`<clio-install>/skills/*.md`)
+5. **Repository** skills (from configured Git repos)
+6. **Built-in** skills (lowest - bundled in CLIO Perl source)
 
 ### Automatic Skill Creation
 
-By default, the agent creates a freeform skill whenever it finishes substantial, reusable work - a multi-step procedure that produced a working result, not a one-off answer. The new file lands in `<project>/.clio/skills/<name>.md` next to the code it documents, so it is reviewable like any other source file.
+By default, the agent creates a skill whenever it finishes substantial, reusable work - a multi-step procedure that produced a working result, not a one-off answer. The new file lands in `<project>/.clio/skills/<name>.md` next to the code it documents, so it is reviewable like any other source file.
 
 Tune the behavior with:
 

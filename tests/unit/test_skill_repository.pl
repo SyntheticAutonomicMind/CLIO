@@ -245,6 +245,81 @@ ok($loader, 'RepositoryLoader created');
     my %found = map { $_ => 1 } @$resources;
     ok($found{'README.md'}, 'README.md found as resource');
     ok($found{'scripts/helper.sh'}, 'scripts/helper.sh found as resource');
+
+    my $skills = $loader->load_repo_skills('mock-skills');
+    my $res_skill = $skills->{'res-skill'};
+    ok($res_skill->{dir}, 'parsed skill carries its directory');
+    is($res_skill->{dir}, $res_dir, 'dir is the skill directory');
+    my %parsed = map { $_ => 1 } @{$res_skill->{resources} || []};
+    ok($parsed{'README.md'}, 'parsed skill carries its resources');
+    is($res_skill->{group}, '', 'root-level skill has no group');
+    is($res_skill->{alias}, 'skill-with-resources',
+        'alias is the directory name when frontmatter renames the skill');
+}
+
+# Grouped layout: repo/.agents/skills/<group>/<name>/SKILL.md
+{
+    my $grouped_repo = File::Spec->catdir($cache_dir, 'grouped-skills');
+    my $group_dir = File::Spec->catdir($grouped_repo, '.agents', 'skills', 'evals');
+    my $grouped_skill_dir = File::Spec->catdir($group_dir, 'benchmark-model');
+    make_path($grouped_skill_dir);
+    write_file(File::Spec->catfile($grouped_skill_dir, 'SKILL.md'), <<'GROUPED');
+---
+name: benchmark-model
+description: 'Benchmark a model against a task suite'
+---
+
+# Benchmark Model
+
+Run the suite in assets/suite.json.
+GROUPED
+    make_path(File::Spec->catdir($grouped_skill_dir, 'assets'));
+    write_file(File::Spec->catfile($grouped_skill_dir, 'assets', 'suite.json'), "{}\n");
+
+    my $skills = $loader->load_repo_skills('grouped-skills');
+    my $skill = $skills->{'benchmark-model'};
+    ok($skill, 'grouped skill discovered by name');
+    is($skill->{group}, 'evals', 'group is the directory above the skill');
+    is($skill->{alias}, 'evals/benchmark-model', 'alias excludes the skills root');
+    is($skill->{scope}, 'repository', 'repository scope is explicit');
+    my %res = map { $_ => 1 } @{$skill->{resources} || []};
+    ok($res{'assets/suite.json'}, 'nested resource file listed');
+}
+
+# A repo carrying .claude/skills must not contribute those skills:
+# .agents/skills is the shared convention CLIO follows.
+{
+    my $repo = File::Spec->catdir($cache_dir, 'claude-only-skills');
+    my $claude_dir = File::Spec->catdir($repo, '.claude', 'skills', 'legacy-skill');
+    make_path($claude_dir);
+    write_file(File::Spec->catfile($claude_dir, 'SKILL.md'), <<'CLAUDE');
+---
+name: legacy-skill
+description: 'Lives under .claude/skills'
+---
+
+# Legacy
+CLAUDE
+
+    my $skills = $loader->load_repo_skills('claude-only-skills');
+    ok(!$skills->{'legacy-skill'}, '.claude/skills is not scanned');
+    is(scalar(keys %$skills), 0, 'repository yields no skills from .claude only');
+
+    # The same skill under .agents/skills does load.
+    my $agents_dir = File::Spec->catdir($repo, '.agents', 'skills', 'current-skill');
+    make_path($agents_dir);
+    write_file(File::Spec->catfile($agents_dir, 'SKILL.md'), <<'AGENTS');
+---
+name: current-skill
+description: 'Lives under .agents/skills'
+---
+
+# Current
+AGENTS
+
+    $skills = $loader->load_repo_skills('claude-only-skills');
+    ok($skills->{'current-skill'}, '.agents/skills is scanned');
+    ok(!$skills->{'legacy-skill'}, '.claude/skills still ignored');
 }
 
 # ============================================================
@@ -281,6 +356,49 @@ ok($sm, 'SkillManager created');
 {
     my $result = $sm->reload_repository_skills();
     ok(1, 'reload_repository_skills completed without error');
+}
+
+# Test the agent-neutral layout: .agents/skills with a group directory.
+# .claude/skills is the tool-specific path CLIO does not follow, so a
+# repository that ships both must contribute each skill exactly once.
+{
+    my $repo = File::Spec->catdir($cache_dir, 'agents-layout');
+    my $agents = File::Spec->catdir($repo, '.agents', 'skills');
+
+    my $grouped = File::Spec->catdir($agents, 'evals', 'benchmark-model');
+    make_path(File::Spec->catdir($grouped, 'references'));
+    write_file(File::Spec->catfile($grouped, 'SKILL.md'),
+        "---\nname: benchmark-model\ndescription: 'Benchmark a model'\n---\n\nRun the suite.\n");
+    write_file(File::Spec->catfile($grouped, 'references', 'harness.md'), "# Harness\n");
+
+    my $flat = File::Spec->catdir($agents, 'lint-docs');
+    make_path($flat);
+    write_file(File::Spec->catfile($flat, 'SKILL.md'),
+        "---\nname: lint-docs\ndescription: 'Lint the docs'\n---\n\nLint.\n");
+
+    my $claude_only = File::Spec->catdir($repo, '.claude', 'skills', 'claude-only');
+    make_path($claude_only);
+    write_file(File::Spec->catfile($claude_only, 'SKILL.md'),
+        "---\nname: claude-only\ndescription: 'Claude-specific skill'\n---\n\nNope.\n");
+
+    my $skills = $loader->load_repo_skills('agents-layout');
+    ok($skills, 'agents-layout repo loaded');
+    is(scalar(keys %$skills), 2, 'found 2 skills in .agents/skills');
+
+    my $nested = $skills->{'benchmark-model'};
+    ok($nested, 'grouped skill found by leaf name');
+    is($nested->{scope}, 'repository', 'repository skills carry repository scope');
+    is($nested->{group}, 'evals', 'grouped skill reports its parent group');
+    is($nested->{alias}, 'evals/benchmark-model', 'grouped skill carries its path alias');
+    ok(scalar(grep { m{references/harness\.md\z} } @{$nested->{resources} || []}),
+        'grouped skill lists sibling resources');
+
+    my $plain = $skills->{'lint-docs'};
+    ok($plain, 'top-level skill found');
+    is($plain->{group}, '', 'top-level skill reports no group');
+    ok(!defined $plain->{alias}, 'top-level skill needs no alias');
+
+    ok(!$skills->{'claude-only'}, '.claude/skills is not scanned');
 }
 
 done_testing();

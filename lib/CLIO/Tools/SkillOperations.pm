@@ -66,7 +66,13 @@ OPERATIONS:
   Use this when you need to re-check what is available.
 - load: Return the full prompt template for a single skill. The result
   includes the variables the skill expects so you know what context to substitute.
-- create: Write a new freeform skill to .clio/skills/<name>.md. Use this
+  Skills may live flat (<root>/<name>.md) or in a directory with resources
+  (<root>/<name>/SKILL.md, optionally <root>/<group>/<name>/SKILL.md). A
+  directory-layout result carries `dir` and `resources` - open those files
+  with read_file when the skill tells you to. Load by name, by path below
+  the root ('evals/benchmark-model'), or by full path; do not go looking
+  for the file with terminal commands.
+- create: Write a new markdown skill to .clio/skills/<name>.md. Use this
   to capture a reusable workflow as a skill that future sessions can load.
   The content must include YAML frontmatter (name, description) followed
   by a markdown body with action steps and constraints.
@@ -144,7 +150,7 @@ sub operation_summaries {
     return {
         list   => 'Return the catalog of installed skills',
         load   => 'Return the full prompt template for one skill',
-        create => 'Write a new freeform skill to .clio/skills or ~/.clio/skills',
+        create => 'Write a new markdown skill to .clio/skills or ~/.clio/skills',
     };
 }
 
@@ -153,7 +159,7 @@ sub get_additional_parameters {
     return {
         name => {
             type => 'string',
-            description => '[REQUIRED for load and create] Skill name. For load: exact name from the catalog. For create: kebab-case slug for the new skill file (call operation=list first to see available names and avoid collisions).',
+            description => '[REQUIRED for load and create] Skill name. For load: exact name from the catalog, its path below the skills root (e.g. "evals/benchmark-model"), or a full path to the skill directory. For create: kebab-case slug for the new skill file (call operation=list first to see available names and avoid collisions).',
         },
         description => {
             type => 'string',
@@ -205,12 +211,16 @@ sub op_load {
     my ($self, $params, $context) = @_;
 
     my $name = $params->{name} || '';
-    unless ($name) {
+    $name =~ s/^\s+|\s+$//g;
+    unless (length $name) {
         return $self->operation_error("'name' parameter is required for load operation");
     }
 
-    if ($name !~ /^[a-zA-Z0-9_.\/-]+$/) {
-        return $self->error_result("Invalid skill name: $name");
+    # Reject only input that cannot be a skill reference. Resolution is
+    # the SkillManager's job: names, path-style aliases ('evals/foo'),
+    # and full paths to a skill directory all resolve there.
+    if ($name =~ /[\x00-\x1f\x7f]/) {
+        return $self->error_result("Invalid skill name: control characters are not allowed");
     }
 
     my $sm = $self->_get_skill_manager();
@@ -220,14 +230,25 @@ sub op_load {
 
     my $skill = $sm->get_skill_full($name);
     unless ($skill) {
-        return $self->error_result("Skill '$name' not found. Use operation: list to see available skills.");
+        # A dead-end error sends the agent digging through the filesystem.
+        # Report the closest installed names instead, and say how nested
+        # skills are named so the next attempt succeeds.
+        my $suggestions = $sm->suggest_skill_names($name);
+        my $hint = @$suggestions
+            ? "Did you mean: " . join(', ', @$suggestions) . "?"
+            : "Use operation: list to see available skills.";
+        return $self->error_result(
+            "Skill '$name' not found. $hint "
+            . "Directory-layout skills load by name, by their path below the "
+            . "skills root (e.g. 'evals/benchmark-model'), or by full path."
+        );
     }
 
-    log_debug('SkillOperations', "Loaded skill '$name' (" . length($skill->{prompt}) . " bytes)");
+    log_debug('SkillOperations', "Loaded skill '$skill->{name}' (" . length($skill->{prompt}) . " bytes)");
 
     return $self->success_result(
         $skill,
-        action_description => "loading skill '$name'",
+        action_description => "loading skill '$skill->{name}'",
     );
 }
 

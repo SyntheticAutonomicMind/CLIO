@@ -585,31 +585,47 @@ sub generate_skills_section {
         $section .= "The following $count skill" . ($count == 1 ? '' : 's') . " are installed in the user's environment. ";
         $section .= "When you identify a skill that matches the user's request, use `skill_load` with the skill's name to retrieve its full content. ";
         $section .= "After loading, treat the skill's prompt as instructions for your next response.\n\n";
-        $section .= "Skills are read-only - you cannot create, modify, or delete them through tools. ";
-        $section .= "The user controls which skills are installed.\n\n";
+        $section .= "Installed skills are read-only - do not edit or delete them, and do not rewrite a "
+                  . "skill's content in place. The user controls what is installed. Creating a new skill "
+                  . "with `skill_create` is allowed and encouraged when the work warrants it.\n\n";
+        $section .= "A skill listed with a `path` can be loaded by either its name or that path. ";
+        $section .= "Never search the filesystem for a skill - both forms are already resolved for you.\n\n";
 
         my %by_scope;
         for my $entry (@$catalog) {
             my $bucket = $entry->{type} eq 'builtin'     ? 'builtin'
                        : $entry->{type} eq 'repository'  ? 'repository'
+                       : $entry->{type} eq 'system'      ? 'system'
                        : $entry->{scope}                 // 'user';
             push @{$by_scope{$bucket}}, $entry;
         }
 
+        # Highest authority first - the reader's own skills come before
+        # anything shipped or pulled from a repository.
+        my @scope_order = qw(project session user system repository builtin);
         my %scope_label = (
-            builtin    => 'Built-in',
-            repository => 'Repository',
             project    => 'Project',
             session    => 'Session',
             user       => 'User',
+            system     => 'System',
+            repository => 'Repository',
+            builtin    => 'Built-in',
         );
+        push @scope_order, sort grep { !$scope_label{$_} } keys %by_scope;
 
-        for my $scope (sort keys %by_scope) {
+        for my $scope (@scope_order) {
+            next unless $by_scope{$scope} && @{$by_scope{$scope}};
             my $label = $scope_label{$scope} // 'Custom';
             $section .= "### $label\n\n";
-            for my $entry (@{$by_scope{$scope}}) {
+            for my $entry (sort { $a->{name} cmp $b->{name} } @{$by_scope{$scope}}) {
                 $section .= "- **$entry->{name}**";
                 $section .= " - $entry->{description}" if $entry->{description};
+                if ($entry->{alias}) {
+                    $section .= " _(path: $entry->{alias})_";
+                }
+                elsif ($entry->{group}) {
+                    $section .= " _(in $entry->{group}/)_";
+                }
                 if ($entry->{variables} && @{$entry->{variables}}) {
                     $section .= " _(variables: " . join(', ', @{$entry->{variables}}) . ")_";
                 }
@@ -618,6 +634,8 @@ sub generate_skills_section {
             $section .= "\n";
         }
 
+        $section .= "Skills that live in a directory may ship reference files next to their SKILL.md. "
+                  . "A loaded skill reports its `dir` and `resources`; read those files with read_file when the skill tells you to.\n\n";
         $section .= "Use `skill_list` to refresh, or `skill_load` with name: <skill> to load a specific skill.\n";
     }
 

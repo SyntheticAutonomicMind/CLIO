@@ -29,7 +29,9 @@ Supports three repository layouts:
 
 =item Root-level skills: C<repo/skill-name/SKILL.md>
 
-=item Subdirectory skills: C<repo/.github/skills/skill-name/SKILL.md>
+=item Skills directory: C<repo/.agents/skills/skill-name/SKILL.md>
+
+=item Legacy skills directory: C<repo/.github/skills/skill-name/SKILL.md>
 
 =item Single-skill repo: C<repo/SKILL.md>
 
@@ -282,6 +284,10 @@ sub _discover_skills {
 
 Recursively scan a directory for skill folders.
 
+C<.claude/> is skipped: C<.agents/skills/> is the shared agent-neutral
+convention, and a repository that carries both must not contribute the
+same skill twice under different aliases.
+
 Arguments:
 - $dir: Directory to scan
 - $results: Arrayref to append found paths to
@@ -302,6 +308,10 @@ sub _scan_for_skills {
     
     for my $entry (@entries) {
         next if $entry eq '.git';
+        # .agents/skills is the shared agent-neutral convention. A repo
+        # that also carries .claude/skills must not contribute the same
+        # skill twice under a different alias.
+        next if $entry eq '.claude';
         
         my $path = File::Spec->catdir($dir, $entry);
         next unless -d $path;
@@ -329,8 +339,9 @@ Arguments:
 - $skill_md_path: Path to SKILL.md
 - $repo_name: Source repository name
 
-Returns: Hashref with name, description, prompt, type, source_repo, 
-         skill_path, skill_dir, readonly. Returns undef on parse failure.
+Returns: Hashref with name, description, prompt, type, scope, source_repo,
+         skill_path, dir, group, alias, resources, readonly. Returns undef
+         on parse failure.
 
 =cut
 
@@ -374,18 +385,83 @@ sub _parse_skill_md {
     $dir_path =~ s|[\\/]+$||;
     my $skill_dir = File::Spec->catpath($vol, $dir_path, '');
     $skill_dir =~ s|[\\/]+$||;
-    
+
+    # Repositories may nest skills under a group directory, or under a
+    # conventional skills root. Report the path below the root so the
+    # skill can be loaded by that path as well as by name.
+    my $repo_root = File::Spec->catdir($self->{cache_dir}, $repo_name);
+    my $rel = $self->_skill_rel_path($repo_root, $skill_dir);
+    my $group = '';
+    if (length $rel) {
+        # The group is the path above the skill directory: 'evals/name'
+        # groups under 'evals', and a root-level skill has no group.
+        my @parts = split m{/}, $rel;
+        pop @parts;
+        $group = join '/', @parts;
+    }
+
+    my $resources = $self->list_skill_resources($skill_dir);
+
     return {
         name => $name,
         description => $description,
         prompt => $content,  # Full content including frontmatter
         type => 'repository',
+        scope => 'repository',
         source_repo => $repo_name,
         skill_path => $skill_md_path,
-        skill_dir => $skill_dir,
+        dir => $skill_dir,
+        group => $group,
+        (length $rel && $rel ne $name ? (alias => $rel) : ()),
+        resources => $resources,
         readonly => 1,
         license => $frontmatter->{license} || '',
     };
+}
+
+=head2 _skill_rel_path($repo_root, $skill_dir) (Internal)
+
+Return the path of a skill directory below its repository's skills root,
+or the empty string when the directory is not inside the repository.
+
+Conventional roots (C<.agents/skills>, C<skills>, C<.clio/skills>,
+C<.github/skills>) are stripped so the alias matches what a user would type.
+
+=cut
+
+my @SKILL_ROOT_SUFFIXES = (
+    '.agents/skills', '.github/skills', '.clio/skills', 'skills',
+);
+
+sub _skill_rel_path {
+    my ($self, $repo_root, $skill_dir) = @_;
+
+    return '' unless defined $repo_root && defined $skill_dir && length $skill_dir;
+
+    my $root = $repo_root;
+    $root =~ s{[/\\]+\z}{};
+    my $dir = $skill_dir;
+    $dir =~ s{[/\\]+\z}{};
+
+    # Normalize to forward slashes on both sides so the prefix test is
+    # separator-agnostic; the two strings stay byte-aligned.
+    $root =~ s{\\}{/}g;
+    $dir  =~ s{\\}{/}g;
+
+    return '' unless length $root;
+    return '' unless index($dir, "$root/") == 0;
+
+    my $rel = substr($dir, length($root) + 1);
+
+    for my $suffix (@SKILL_ROOT_SUFFIXES) {
+        if ($rel eq $suffix) { $rel = ''; last }
+        if (index($rel, "$suffix/") == 0) {
+            $rel = substr($rel, length($suffix) + 1);
+            last;
+        }
+    }
+
+    return $rel;
 }
 
 =head2 _parse_yaml_frontmatter

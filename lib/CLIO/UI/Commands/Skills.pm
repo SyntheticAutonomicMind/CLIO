@@ -11,6 +11,7 @@ use parent 'CLIO::UI::Commands::Base';
 use Carp qw(croak);
 use File::Spec;
 use CLIO::Util::JSON qw(decode_json safe_decode_json);
+use CLIO::Util::DisplayWidth qw(display_width);
 
 =head1 NAME
 
@@ -101,9 +102,15 @@ sub _get_skill_manager {
 
 Return the absolute path of the project root for the current working
 directory, or undef if CWD is not inside a CLIO project. A project is
-identified by a .clio/ subdirectory anywhere up the tree, but we
-prefer the closest ancestor so skills written to a sub-project do not
-leak into the parent project's skills.json.
+identified by a .clio/ subdirectory or an .agents/skills/ directory
+anywhere up the tree, and the closest one wins so skills written to a
+sub-project do not leak into the parent project's skills.json.
+
+An explicit C<CLIO_PROJECT_DIR> wins when it is not the user config dir.
+The runtime sets that variable to the session working directory and
+C<skill_operations> resolves skills against it unconditionally;
+resolving somewhere else would make C</skills list> show skills the tool
+cannot load.
 
 The C<$exclude> argument is an absolute path that must never be returned
 as a project root even if it has a .clio/ subdirectory. This is the
@@ -115,6 +122,23 @@ the user scope, not a project.
 sub _resolve_project_dir {
     my ($self, $exclude) = @_;
 
+    my $exclude_path;
+    if (defined $exclude) {
+        (undef, $exclude_path) = File::Spec->splitpath($exclude);
+        $exclude_path =~ s{[/\\]+\z}{};
+    }
+
+    my $explicit = $ENV{CLIO_PROJECT_DIR};
+    if (defined $explicit && length $explicit) {
+        my $candidate = $explicit;
+        $candidate =~ s{[/\\]+\z}{};
+        # The explicit directory wins even when it holds no skill root:
+        # skill_operations resolves against it unconditionally, and the
+        # list must describe the same tree the loader reads.
+        return $candidate
+            unless defined $exclude_path && $candidate eq $exclude_path;
+    }
+
     # Use Cwd's getcwd so we always work with an absolute path. Without
     # this, on a cwd like "..", splitpath produces a different parent
     # each iteration and the .clio check can race.
@@ -125,10 +149,10 @@ sub _resolve_project_dir {
     my $dir = $cwd;
     for (1..5) {
         my ($vol, $parent) = File::Spec->splitpath($dir);
-        $parent =~ s{/+\z}{};
+        $parent =~ s{[/\\]+\z}{};
         last unless length $parent && $parent ne $dir;
         $dir = $parent;
-        unshift @candidates, $dir;
+        push @candidates, $dir;
     }
 
     for my $candidate (@candidates) {
@@ -136,15 +160,27 @@ sub _resolve_project_dir {
         # skills file, not a project. Treat its parent as the boundary:
         # candidates equal to that parent would point at the user dir if
         # it had a .clio/ subdir, but it IS the user dir, so skip it.
-        if (defined $exclude) {
-            my ($exclude_vol, $exclude_dir) = File::Spec->splitpath($exclude);
-            $exclude_dir =~ s{/+\z}{};
-            next if $candidate eq $exclude_dir;
-        }
-        my $clio = File::Spec->catdir($candidate, '.clio');
-        return $candidate if -d $clio;
+        next if defined $exclude_path && $candidate eq $exclude_path;
+        return $candidate if _project_marker($candidate);
     }
     return undef;
+}
+
+=head2 _project_marker($dir) (Internal)
+
+True when C<$dir> looks like a project root: it holds a C<.clio/>
+directory (CLIO's own state) or an C<.agents/skills/> directory (the
+agent-neutral layout, which a repository can adopt without any CLIO
+configuration).
+
+=cut
+
+sub _project_marker {
+    my ($dir) = @_;
+    return 0 unless defined $dir && length $dir;
+    return 1 if -d File::Spec->catdir($dir, '.clio');
+    return 1 if -d File::Spec->catdir($dir, '.agents', 'skills');
+    return 0;
 }
 
 =head2 handle_skills_command(@args)
@@ -264,10 +300,24 @@ sub _scope_label {
     my ($self, $scope) = @_;
     my %labels = (
         user => 'user', project => 'project', session => 'session',
-        repository => 'repository', builtin => 'builtin', freeform => 'freeform',
-        system => 'system',
+        repository => 'repository', builtin => 'builtin', system => 'system',
     );
     return $labels{$scope} // $scope // 'unknown';
+}
+
+=head2 _type_label($type) (Internal)
+
+Storage label for a skill's type. Markdown-backed skills are reported as
+C<markdown> rather than C<freeform>, which is an internal loader term and
+not a scope: the scope line already says where the skill lives.
+
+=cut
+
+sub _type_label {
+    my ($self, $type) = @_;
+    return 'custom' unless defined $type && length $type;
+    return 'markdown' if $type eq 'freeform';
+    return $type;
 }
 
 =head2 _show_help()
@@ -276,6 +326,23 @@ Display skills command help using unified style.
 
 =cut
 
+=head2 _help_row($label, $text, $width) (Internal)
+
+Print a two-column help row with the label in the theme's command label
+color. Pads on the raw label so color escapes do not break alignment.
+
+=cut
+
+sub _help_row {
+    my ($self, $label, $text, $width) = @_;
+
+    my $padded = sprintf("%-${width}s", $label);
+    $self->writeline(
+        '  ' . $self->colorize($padded, 'command_label') . $text,
+        markdown => 0
+    );
+}
+
 sub _show_help {
     my ($self) = @_;
     
@@ -283,29 +350,45 @@ sub _show_help {
 
     $self->display_section_header("COMMANDS");
     $self->{chat}->display_command_row("/skills", "List all skills grouped by scope", 35);
-    $self->{chat}->display_command_row("/skills --scope=<scope>", "Filter list (user|project|system|session|freeform|repository|builtin)", 35);
+    $self->{chat}->display_command_row("/skills --scope=<scope>", "Filter list (user|project|session|system|repository|builtin|custom)", 35);
     $self->{chat}->display_command_row("/skills use <name> [file]", "Execute skill as user input", 35);
     $self->{chat}->display_command_row("/skills load <name>", "Load skill into system prompt", 35);
     $self->{chat}->display_command_row("/skills unload <name>", "Remove skill from system prompt", 35);
     $self->{chat}->display_command_row("/skills loaded", "Show loaded skills", 35);
     $self->{chat}->display_command_row("/skills show <name>", "Display skill details (includes scope + source)", 35);
-    $self->{chat}->display_command_row("/skills add <name> \"<text>\" [--scope=...]", "Add custom skill (scope: user|project|session)", 35);
+    $self->{chat}->display_command_row("/skills add <name> \"<text>\"", "Add custom skill (--scope=user|project|session)", 35);
     $self->{chat}->display_command_row("/skills delete <name>", "Delete custom skill", 35);
     $self->{chat}->display_command_row("/skills autocreate [on|off]", "Toggle auto-skill creation on substantial work", 35);
     $self->writeline("", markdown => 0);
 
     $self->display_section_header("SCOPES");
-    $self->writeline("  user       - ~/.clio/skills/*.md (visible in all projects)", markdown => 0);
-    $self->writeline("  project    - .clio/skills/*.md in the current project", markdown => 0);
-    $self->writeline("  session    - .clio/sessions/<id>/skills.json (cleared on session end)", markdown => 0);
-    $self->writeline("  repository - skills pulled from a configured git repository", markdown => 0);
-    $self->writeline("  system     - read-only skills shipped with CLIO (override via freeform)", markdown => 0);
-    $self->writeline("  builtin    - read-only skills built into CLIO", markdown => 0);
+    for my $scope (
+        ['user',       '~/.clio/skills/ (visible in all projects)'],
+        ['project',    '.clio/skills/ and .agents/skills/ in the current project'],
+        ['session',    '.clio/sessions/<id>/skills.json (cleared on session end)'],
+        ['repository', 'skills pulled from a configured git repository'],
+        ['system',     'read-only skills shipped with CLIO (override with a user or project skill)'],
+        ['builtin',    'read-only skills built into CLIO'],
+        ['custom',     'virtual: user + project + session combined'],
+    ) {
+        $self->_help_row($scope->[0], $scope->[1], 12);
+    }
+    $self->writeline("", markdown => 0);
+
+    $self->display_section_header("LAYOUT");
+    for my $layout (
+        ['<root>/<name>.md',              'single-file skill'],
+        ['<root>/<name>/SKILL.md',        'directory skill, resources alongside'],
+        ['<root>/<group>/<name>/SKILL.md','grouped; loads as <name> or <group>/<name>'],
+    ) {
+        $self->_help_row($layout->[0], $layout->[1], 32);
+    }
+    $self->writeline("  Load by name, by that path, or by full path to the skill directory.", markdown => 0);
     $self->writeline("", markdown => 0);
 
     $self->display_section_header("CATALOG");
     $self->{chat}->display_command_row("/skills search [query]", "Search skills catalog", 35);
-    $self->{chat}->display_command_row("/skills install <name> [--scope=...]", "Install skill from catalog (default: project)", 35);
+    $self->{chat}->display_command_row("/skills install <name>", "Install from catalog (--scope=..., default: project)", 35);
     $self->writeline("", markdown => 0);
 
     $self->display_section_header("REPOSITORIES");
@@ -318,8 +401,8 @@ sub _show_help {
     $self->writeline("", markdown => 0);
 
     $self->display_section_header("MODES");
-    $self->writeline("  use   - Send skill prompt as next message (immediate execution)", markdown => 0);
-    $self->writeline("  load  - Merge skill into system prompt (persistent for session)", markdown => 0);
+    $self->_help_row('use',  'send the skill prompt as the next message (immediate)', 12);
+    $self->_help_row('load', 'merge the skill into the system prompt (persists for the session)', 12);
     $self->writeline("", markdown => 0);
 }
 
@@ -427,8 +510,9 @@ sub _handle_autocreate {
 =head2 _list_skills($sm, @args)
 
 List all available skills with scope labels. Each skill is shown with
-its source (file path for custom/freeform, repo name for repository).
-A C<--scope=<user|project|system|session|repository|builtin|freeform>> filter
+its source (file path for custom, repo name for repository) and its path
+below the skills root when the skill lives in a group directory.
+A C<--scope=<user|project|system|session|repository|builtin>> filter
 narrows the list to a single scope; C<--scope=custom> matches the
 union of user, project, and session.
 
@@ -444,7 +528,7 @@ sub _list_skills {
         if ($arg =~ /^--scope=(\w+)$/i) {
             $filter{scope} = lc($1);
         }
-        elsif ($arg =~ /^--(user|project|session|repository|builtin|freeform|system)$/i) {
+        elsif ($arg =~ /^--(user|project|session|repository|builtin|system)$/i) {
             $filter{scope} = lc($1);
         }
         else {
@@ -456,11 +540,24 @@ sub _list_skills {
         return;
     }
 
+    # An unrecognized scope used to render an empty list, which reads as
+    # "no skills here" instead of "bad argument". Freeform is not a scope
+    # any more - markdown files land in user or project.
+    my %valid_scope = map { $_ => 1 } qw(user project session system repository builtin custom);
+    if (defined $filter{scope} && !$valid_scope{$filter{scope}}) {
+        $self->display_error_message(
+            "Unknown scope '$filter{scope}'. Use --scope=<"
+            . join('|', qw(user project session system repository builtin custom))
+            . ">. Markdown skill files are listed under user or project."
+        );
+        return;
+    }
+
     my $skills = $sm->list_skills();
 
     # Determine which scope buckets to show. 'custom' is a virtual bucket
-    # covering user + project + session .json-backed skills, kept for
-    # back-compat with scripts that used the old /skills list grouping.
+    # covering user + project + session skills, kept for back-compat with
+    # scripts that used the old /skills list grouping.
     my @buckets;
     my %by_scope = %{$skills->{by_scope} || {}};
     if (my $wanted = $filter{scope}) {
@@ -476,12 +573,15 @@ sub _list_skills {
         }
     }
     else {
+        # Highest authority first. Project skills are the ones the user is
+        # most likely to be working with; shipped and repository skills are
+        # the long tail.
         @buckets = (
-            ['user',       $by_scope{user}       // []],
             ['project',    $by_scope{project}    // []],
+            ['user',       $by_scope{user}       // []],
             ['session',    $by_scope{session}    // []],
-            ['repository', $by_scope{repository} // []],
             ['system',     $by_scope{system}     // []],
+            ['repository', $by_scope{repository} // []],
             ['builtin',    $by_scope{builtin}    // []],
         );
     }
@@ -490,115 +590,256 @@ sub _list_skills {
     my $state = $self->_get_session_state();
     my $loaded = $state ? ($state->{loaded_skills} || []) : [];
     my %loaded_names = map { $_->{name} => 1 } @$loaded;
-    
-    $self->display_command_header("SKILLS");
-    
-    # Loaded skills section (show first if any are loaded)
-    if (@$loaded) {
-        $self->display_section_header("LOADED (IN SYSTEM PROMPT)");
-        for my $ls (@$loaded) {
-            my $name = $ls->{name} || 'unknown';
-            my $desc = $ls->{description} || '(no description)';
-            my $size = length($ls->{content} || '');
-            $self->display_list_item(
-                $self->colorize($name, 'ASSISTANT') .
-                " " . $self->colorize("- $desc (${size}b)", 'DIM')
-            );
-        }
-        $self->writeline("", markdown => 0);
-    }
-    
-    # Render one section per bucket. Order is consistent: user, project,
-    # session, repository, builtin. A single bucket section is omitted
-    # when empty so the output stays focused.
-    # Note: freeform .md skills are now loaded into the user/project
-    # buckets (scope = 'user' or 'project'), not a separate 'freeform'
-    # bucket. The .md files live in .clio/skills/ and ~/.clio/skills/.
+
+    # One section per non-empty bucket. Markdown skill files land in the
+    # user/project buckets (scope = 'user' or 'project'); .agents/skills
+    # is project scope too.
     my %scope_descriptions = (
-        user       => 'Freeform .clio/skills/*.md files (edit the .md to modify).',
-        project    => 'Freeform .clio/skills/*.md files in this project (edit the .md to modify).',
-        session    => 'Stored in this session\'s skills.json. Cleared when the session ends.',
-        repository => 'Loaded from a configured skill repository.',
-        system     => 'Shipped with CLIO. Override by creating a freeform .md with the same name.',
-        builtin    => 'Built into CLIO. Read-only.',
+        project    => '.clio/skills/ and .agents/skills/',
+        user       => '~/.clio/skills/',
+        session    => 'this session only',
+        system     => 'shipped with CLIO',
+        repository => 'from configured repositories',
+        builtin    => 'read-only',
     );
 
+    my @sections;
     my $total_visible = 0;
     for my $bucket (@buckets) {
         my ($scope, $names) = @$bucket;
-        $total_visible += scalar(@$names);
         next unless $names && @$names;
 
-        my $label = uc($self->_scope_label($scope));
-        $self->display_section_header("$label SKILLS" . ($filter{scope} ? '' : ''));
-        if ($scope_descriptions{$scope} && !$filter{scope}) {
-            $self->display_tip($scope_descriptions{$scope});
-        }
-
+        my @rows;
         for my $name (sort @$names) {
             my $s = $sm->get_skill($name);
-            my $desc = $s->{description} || '(no description)';
-            my $indicator = $loaded_names{$name} ? ' [loaded]' : '';
-            my $source_label = '';
-            if ($scope eq 'repository' && $s->{source_repo}) {
-                $source_label = " (repo: $s->{source_repo})";
-            }
-            elsif ($scope eq 'user' && $s->{source}) {
-                $source_label = " (freeform: user)";
-            }
-            elsif ($scope eq 'project' && $s->{source}) {
-                $source_label = " (freeform: project)";
-            }
-            my $name_colored = $self->colorize($name, 'ASSISTANT');
-            my $meta = $self->colorize(" - $desc" . $source_label . $indicator, 'DIM');
-            $self->display_list_item("$name_colored$meta");
+            next unless $s;
+            push @rows, {
+                name => $s->{name} || $name,
+                desc => $s->{description} || '(no description)',
+                group => $s->{group},
+                alias => $s->{alias},
+                loaded => $loaded_names{$name} ? 1 : 0,
+                source => $self->_skill_source_tag($s, $scope),
+            };
         }
-        $self->writeline("", markdown => 0);
+        next unless @rows;
+
+        # A tag repeated on every row is noise. When the whole section comes
+        # from one place, say it once in the hint and drop it from the rows
+        # so the description gets the columns back.
+        my $hint = $filter{scope} ? undef : $scope_descriptions{$scope};
+        my %tag_count;
+        $tag_count{$_->{source} // ''}++ for @rows;
+        if (keys %tag_count == 1) {
+            my ($tag) = keys %tag_count;
+            if ($tag =~ /^repo:\s*(.+)$/) {
+                $hint = "from the $1 repository" unless $filter{scope};
+                $_->{source} = undef for @rows;
+            }
+            elsif ($tag eq 'agents') {
+                $_->{source} = undef for @rows;
+            }
+        }
+
+        $total_visible += scalar @rows;
+        push @sections, {
+            scope => $scope,
+            label => $self->_scope_label($scope),
+            hint  => $hint,
+            rows  => \@rows,
+        };
     }
 
-    # Empty hint when no skills are visible at all.
     if ($total_visible == 0) {
-        my $hint = $filter{scope}
-            ? "No $filter{scope} skills found"
-            : 'No skills found';
-        $self->display_tip($hint);
-        $self->writeline("", markdown => 0);
+        $self->display_command_header("SKILLS");
+        $self->display_tip(
+            $filter{scope} ? "No $filter{scope} skills found" : 'No skills found'
+        );
+        $self->display_tip("Run /skills help for command reference.");
+        return;
     }
 
-    # Summary
-    $self->writeline("", markdown => 0);
-    my $custom_count = scalar(@{$by_scope{user}   // []}) +
-                       scalar(@{$by_scope{project}// []}) +
-                       scalar(@{$by_scope{session}// []});
-    my $builtin_count = scalar(@{$by_scope{builtin} // []});
-    my $repo_count    = scalar(@{$by_scope{repository} // []});
-    my $system_count  = scalar(@{$by_scope{system} // []});
-    my $loaded_count  = scalar(@$loaded);
+    $self->_render_skill_list(\@sections, $filter{scope}, scalar @$loaded);
+}
 
-    my $summary;
-    if ($filter{scope}) {
-        # When filtered, show how many skills matched the filter, and
-        # remind the user which scope they were looking at. $total_visible
-        # was computed while rendering the buckets above.
-        $summary = $self->colorize("Filter: ", 'LABEL') .
-                   $self->colorize($filter{scope}, 'DATA') . " - " .
-                   $self->colorize("$total_visible", 'SUCCESS') . " visible";
-        $summary .= " | " . $self->colorize("$loaded_count", 'DATA') . " loaded" if $loaded_count > 0;
-    }
-    else {
-        my $total = $custom_count + $builtin_count + $repo_count;
-        $summary = $self->colorize("Total: ", 'LABEL') .
-                   $self->colorize("$custom_count", 'DATA') . " custom, " .
-                   $self->colorize("$system_count", 'DATA') . " system, " .
-                   $self->colorize("$repo_count", 'DATA') . " repo, " .
-                   $self->colorize("$builtin_count", 'DATA') . " built-in" .
-                   " (" . $self->colorize("$total", 'SUCCESS') . " total)";
-        $summary .= " | " . $self->colorize("$loaded_count", 'DATA') . " loaded" if $loaded_count > 0;
-    }
-    $self->writeline($summary, markdown => 0);
+=head2 _skill_source_tag($skill, $scope) (Internal)
 
-    # Brief help tip — command reference lives in /skills help
-    $self->display_tip("Run /skills help for command reference. Use /skills load <name> to load a skill.");
+Return the short origin tag shown after a skill's description, or undef
+when the section heading already says where the skill lives.
+
+=cut
+
+sub _skill_source_tag {
+    my ($self, $skill, $scope) = @_;
+
+    if (($skill->{type} // '') eq 'repository' && $skill->{source_repo}) {
+        return "repo: $skill->{source_repo}";
+    }
+
+    # Directory-layout skills: show the path below the skills root so it is
+    # obvious the skill can also be loaded by that path.
+    if (my $alias = $skill->{alias}) {
+        # "(path: evals/benchmark-model)" in the prompt is right for the
+        # agent; in a table the name column already says "benchmark-model",
+        # so the tag only needs to name the group.
+        my $name = $skill->{name} // '';
+        (my $group = $alias) =~ s{/\Q$name\E\z}{};
+        return $group ne $alias ? "$group/" : $alias;
+    }
+
+    my $source = $skill->{source} || '';
+    return 'agents' if $source =~ m{[\\/]\.agents[\\/]};
+
+    return undef;
+}
+
+=head2 _render_skill_list($sections, $scope_filter, $loaded_count) (Internal)
+
+Render the skill list as paginated content. Skill name and description
+share a line with an aligned name column; descriptions are truncated to
+fit the terminal so a list of 50 skills still reads as a list. Section
+headings carry their own counts.
+
+Pagination goes through display_paginated_content, so a short list prints
+inline and a long one pages by screen.
+
+=cut
+
+sub _render_skill_list {
+    my ($self, $sections, $scope_filter, $loaded_count) = @_;
+
+    # One column of slack: the paginator does not wrap lines, so a line as
+    # wide as the terminal auto-wraps and shifts the whole page down.
+    my $width = ($self->{chat}{terminal_width} || 80) - 1;
+    $width = 39 if $width < 39;
+
+    # Minimum room the description needs to say anything. Below this the
+    # row is not worth rendering, so the name column yields instead.
+    my $min_desc_w = 16;
+
+    # Name column: as wide as the longest name, bounded so a long skill
+    # name cannot squeeze the descriptions out. The bound is generous on
+    # purpose: a truncated name cannot be typed into /skills load, so
+    # only pathological names lose characters.
+    my $name_w = 0;
+    for my $section (@$sections) {
+        for my $row (@{$section->{rows}}) {
+            my $w = display_width($row->{name});
+            $name_w = $w if $w > $name_w;
+        }
+    }
+    my $name_cap = 40;
+    my $name_ceiling = $width - 6 - $min_desc_w;
+    $name_ceiling = 12 if $name_ceiling < 12;
+    $name_cap = $name_ceiling if $name_cap > $name_ceiling;
+    $name_w = $name_cap if $name_w > $name_cap;
+    $name_w = 12 if $name_w < 12;
+
+    my @lines;
+    for my $section (@$sections) {
+        push @lines, '' if @lines;
+        my $heading = uc($section->{label}) . ' SKILLS (' . scalar @{$section->{rows}} . ')';
+        my $hint = $section->{hint};
+        my $room = $hint ? $width - display_width($heading) - 2 : 0;
+        if ($hint && $room >= 12) {
+            # Hint rides on the heading row when there is room for it.
+            push @lines, $self->colorize($heading, 'ASSISTANT')
+                       . '  ' . $self->colorize(_fit_text($hint, $room), 'DIM');
+        }
+        else {
+            push @lines, $self->colorize($heading, 'ASSISTANT');
+            push @lines, $self->colorize('  ' . _fit_text($hint, $width - 4), 'DIM')
+                if $hint;
+        }
+
+        for my $row (@{$section->{rows}}) {
+            # A name wider than the column would push everything right and
+            # wrap the line, which destroys alignment for every row below
+            # it. Truncate in the display only; the real name still loads.
+            my $shown_name = _fit_text($row->{name}, $name_w);
+            my $name_width = display_width($shown_name);
+            my $pad = $name_w - $name_width;
+            $pad = 0 if $pad < 0;
+
+            my @tags;
+            push @tags, 'loaded' if $row->{loaded};
+            push @tags, $row->{source} if $row->{source};
+            my $tag_text = @tags ? '[' . join(', ', @tags) . ']' : '';
+            my $tag_width = length $tag_text ? display_width($tag_text) + 1 : 0;
+
+            # Columns: 2 gutter + name column + 2 gap + description + tag.
+            # The name column is $name_w wide on every row, so the
+            # description budget does not depend on this row's name.
+            my $avail = $width - 2 - $name_w - 2;
+            my $desc_w = $avail - $tag_width;
+
+            if ($desc_w >= $min_desc_w) {
+                push @lines, '  '
+                           . $self->colorize($shown_name, 'ASSISTANT')
+                           . (' ' x $pad)
+                           . '  '
+                           . $self->colorize(_fit_text($row->{desc}, $desc_w), 'DIM')
+                           . (length $tag_text ? ' ' . $self->colorize($tag_text, 'DIM') : '');
+                next;
+            }
+
+            # Narrow terminal: the tag does not fit beside the description.
+            # Give the description the whole row and hang the tag below it
+            # so the path is still visible.
+            $desc_w = $avail;
+            $desc_w = $min_desc_w if $desc_w < $min_desc_w;
+            push @lines, '  '
+                       . $self->colorize($shown_name, 'ASSISTANT')
+                       . (' ' x $pad)
+                       . '  '
+                       . $self->colorize(_fit_text($row->{desc}, $desc_w), 'DIM');
+            push @lines, '    ' . $self->colorize($tag_text, 'DIM') if length $tag_text;
+        }
+    }
+
+    $self->display_paginated_content('SKILLS', \@lines);
+
+    if (defined $scope_filter) {
+        $self->display_tip("Filtered to $scope_filter scope");
+    }
+    elsif ($loaded_count) {
+        $self->display_tip("$loaded_count skill"
+            . ($loaded_count == 1 ? ' is' : 's are')
+            . ' loaded into the system prompt.');
+    }
+    $self->display_tip('See /skills help for commands; load with /skills load.');
+}
+
+=head2 _fit_text($text, $width) (Internal)
+
+Collapse whitespace and truncate to C<$width> display columns, appending
+C<...> when text is dropped. Wide (CJK) characters count as two columns.
+
+=cut
+
+sub _fit_text {
+    my ($text, $width) = @_;
+
+    $text = '' unless defined $text;
+    $text =~ s/[\r\n]+/ /g;
+    $text =~ s/\s+/ /g;
+    $text =~ s/^\s+|\s+$//g;
+    return $text if $width <= 0 || display_width($text) <= $width;
+
+    my $suffix = '...';
+    my $budget = $width - length($suffix);
+    $budget = 0 if $budget < 0;
+
+    my $out = '';
+    my $used = 0;
+    for my $char (split //, $text) {
+        my $w = display_width($char);
+        last if $used + $w > $budget;
+        $out .= $char;
+        $used += $w;
+    }
+    $out =~ s/\s+\z//;
+    return $out . $suffix;
 }
 
 =head2 _load_skill($sm, @args)
@@ -819,8 +1060,13 @@ sub _show_skill {
     my $skill = $sm->get_skill($name);
     unless ($skill) {
         $self->display_error_message("Skill '$name' not found");
+        my $suggestions = $sm->suggest_skill_names($name);
+        $self->display_tip("Did you mean: " . join(', ', @$suggestions) . "?") if @$suggestions;
+        $self->display_tip("Run /skills list to see installed skills.");
         return;
     }
+
+    my $display_name = $skill->{name} || $name;
     
     # Build output lines for paginated display
     my @lines;
@@ -828,13 +1074,25 @@ sub _show_skill {
     # Metadata section
     push @lines, $self->colorize("DETAILS", 'SECTION_HEADER');
     push @lines, "";
-    push @lines, $self->colorize("Name:        ", 'LABEL') . $self->colorize($name, 'DATA');
-    push @lines, $self->colorize("Type:        ", 'LABEL') . $self->colorize($skill->{type} || 'custom', 'DATA');
+    push @lines, $self->colorize("Name:        ", 'LABEL') . $self->colorize($display_name, 'DATA');
+    push @lines, $self->colorize("Type:        ", 'LABEL') . $self->colorize($self->_type_label($skill->{type}), 'DATA');
     push @lines, $self->colorize("Scope:       ", 'LABEL') . $self->colorize($self->_scope_label($skill->{scope} // 'user'), 'DATA');
     push @lines, $self->colorize("Description: ", 'LABEL') . $self->colorize($skill->{description} || '(none)', 'DATA');
 
+    # Directory-layout skills (SKILL.md + resource files) report the path
+    # they load by and the files that ship with them.
+    if ($skill->{alias} && $skill->{alias} ne $display_name) {
+        push @lines, $self->colorize("Path:        ", 'LABEL') . $self->colorize($skill->{alias}, 'DATA');
+    }
+    if ($skill->{dir}) {
+        push @lines, $self->colorize("Directory:   ", 'LABEL') . $self->colorize($skill->{dir}, 'DATA');
+    }
+    if ($skill->{resources} && @{$skill->{resources}}) {
+        push @lines, $self->colorize("Resources:   ", 'LABEL') . $self->colorize(join(', ', @{$skill->{resources}}), 'DATA');
+    }
+
     # Surface the file or repo that backs this skill so the user knows
-    # where to edit it. Built-ins and freeform skills each have their own
+    # where to edit it. Built-ins and markdown skills each have their own
     # hint about how to modify them.
     my $source = $skill->{source} || $skill->{_source_file};
     if ($skill->{source_repo}) {
@@ -873,7 +1131,7 @@ sub _show_skill {
     
     # Use Chat's display_paginated_content for consistent pagination
     $self->{chat}->display_paginated_content(
-        "SKILL: " . uc($name),
+        "SKILL: " . uc($display_name),
         \@lines,
         undef  # No filepath for skills
     );
@@ -1301,8 +1559,8 @@ sub _search_skills {
     for my $skill (@available_skills) {
         $self->display_key_value($skill->{name}, $skill->{description}, 20);
     }
-    
-    print "\n";
+
+    $self->writeline("", markdown => 0);
     my $count = scalar(@available_skills);
     $self->writeline($self->colorize("Total: ", 'LABEL') . $self->colorize($count, 'DATA') . " skills", markdown => 0);
     

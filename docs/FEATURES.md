@@ -1261,7 +1261,7 @@ Skills are reusable prompt templates. Instead of typing the same complex instruc
 
 ```text
 /skills list                          # Show all skills grouped by scope
-/skills list --scope=<scope>          # Filter list (user|project|system|session|freeform|repository|builtin)
+/skills list --scope=<scope>          # Filter list (user|project|session|system|repository|builtin)
 /skills add <name> "text" [--scope=]  # Create a new skill (scope: user|project|session)
 /skills delete <name>                 # Remove a skill
 /skills use <name> [file]             # Execute a skill as a user message (with optional file context)
@@ -1274,13 +1274,13 @@ Skills are reusable prompt templates. Instead of typing the same complex instruc
 /skills autocreate [on|off]          # Toggle automatic skill creation by the agent
 ```
 
-`/skills add` writes to a JSON skills file (one of `user`, `project`, `session`). For longer, version-controlled content, drop a `SKILL.md` file in `<project>/.clio/skills/` directly - CLIO picks it up automatically as a freeform skill and surfaces it in `/skills list` under the **freeform** scope.
+`/skills add` writes to a JSON skills file (one of `user`, `project`, `session`). For longer, version-controlled content, drop a `SKILL.md` file into `<project>/.clio/skills/` or `<project>/.agents/skills/` - CLIO picks it up automatically and lists it under the **project** scope. See [Skill File Layout](#skill-file-layout).
 
 ### Automatic Skill Creation
 
 When `auto_create_skills` is on (the default), the system prompt instructs the agent to call the `skill_operations` tool with `operation=create` after it finishes substantial, reusable work. "Substantial" means a multi-step procedure that produced a working result - not every one-off answer, and not work that is already covered by an existing skill.
 
-The `create` operation writes a freeform skill to `<project>/.clio/skills/<name>.md` (or `~/.clio/skills/<name>.md` with `scope=user`). The file is written atomically so a crash mid-write cannot corrupt the catalog. The name must be a kebab-case slug, must not shadow a built-in skill, and lives next to the code it documents so the team can review it like any other source file.
+The `create` operation writes a markdown skill to `<project>/.clio/skills/<name>.md` (or `~/.clio/skills/<name>.md` with `scope=user`). The file is written atomically so a crash mid-write cannot corrupt the catalog. The name must be a kebab-case slug, must not shadow a built-in skill, and lives next to the code it documents so the team can review it like any other source file.
 
 Tune the behavior with:
 
@@ -1294,19 +1294,40 @@ The setting persists in config as `auto_create_skills` (0/1). Disable it if you 
 
 ### Skill Scopes
 
-Skills live in one of **seven** scopes. The list and show commands surface the scope and the backing file so it is always clear where a skill is stored and what to edit.
+Skills live in one of **six** scopes. The list and show commands surface the scope and the backing file so it is always clear where a skill is stored and what to edit.
 
 | Scope | Source | Editable | Use for |
 |-------|--------|----------|---------|
 | `user` | `~/.clio/skills.json` | yes | Personal skills you want in every project |
-| `project` | `<cwd>/.clio/skills.json` | yes | Skills tied to a single codebase, commit to the repo |
+| `project` | `<cwd>/.clio/skills.json`, `<cwd>/.clio/skills/`, `<cwd>/.agents/skills/` | yes | Skills tied to a single codebase, commit to the repo |
 | `session` | `.clio/sessions/<id>/skills.json` | yes | Throwaway skills for the current session, cleared on exit |
-| `freeform` | `<dir>/.clio/skills/<name>.md` | yes (edit the .md) | Long-form skills version controlled alongside code |
-| `system` | `<clio-install>/skills/*.md` | no (upgrade CLIO instead) | Shipped markdown skills bundled with the CLIO installation; override by creating a freeform `.md` with the same name |
+| `system` | `<clio-install>/skills/*.md` | no (upgrade CLIO instead) | Shipped markdown skills bundled with the CLIO installation; override with a project or user skill of the same name |
 | `repository` | `~/.clio/skill-cache/<repo>/` | no (re-sync instead) | Skills pulled from a configured Git repository |
 | `builtin` | bundled with CLIO | no | Read-only skills shipped with CLIO |
 
 `/skills add` and `/skills install` accept a scope flag. The flag can be `--global`, `--user`, `--project`, `--session`, or `--scope=user|project|session`. When the flag is omitted, the skill lands in **project** if the current working directory contains a `.clio/` directory, otherwise **user**.
+
+### Skill File Layout
+
+A skill is either a single Markdown file or a directory containing `SKILL.md`. Both forms are discovered automatically under each skills root (`.clio/skills/`, `.agents/skills/`, `~/.clio/skills/`).
+
+| Layout | Structure | Notes |
+|--------|-----------|-------|
+| Single file | `<root>/<name>.md` | Simplest form; name is the filename |
+| Directory | `<root>/<name>/SKILL.md` | Reference files, scripts, and assets sit next to `SKILL.md` |
+| Grouped | `<root>/<group>/<name>/SKILL.md` | Groups keep a large catalog organized without changing the skill's name |
+
+Discovery stops at the first directory that contains `SKILL.md`, so a group directory is never registered as a skill - only the leaf is. Sibling files are reported as the skill's resources, and a loaded skill tells the agent its `dir` so it can read them.
+
+Every discovered skill is loadable by:
+
+- its **name** - from frontmatter `name:` when present, otherwise the directory or file name (`benchmark-model`)
+- its **path below the skills root** (`evals/benchmark-model`)
+- a **full path** to the `SKILL.md` or its directory (`/repo/.agents/skills/evals/benchmark-model`)
+
+Name collisions inside one scope resolve deterministically: the canonical name goes to the first match in sorted order, and the others stay reachable by their path. When you type a name that does not exist, `skill_load` reports the closest installed names instead of a dead-end error, and the system prompt lists path-qualified skills with their path so the agent never has to search the filesystem.
+
+`.claude/skills/` is not scanned - `.agents/skills/` is the shared convention CLIO follows.
 
 ### Skill Repositories
 
@@ -1332,8 +1353,11 @@ CLIO clones the repository to a local cache (`~/.clio/skill-cache/`) and scans f
 | Layout | Structure | Example |
 |--------|-----------|---------|
 | Root-level | `repo/skill-name/SKILL.md` | ComposioHQ/awesome-claude-skills |
-| Subdirectory | `repo/.github/skills/name/SKILL.md` | Claude Code default |
+| Subdirectory | `repo/.github/skills/name/SKILL.md`, `repo/.agents/skills/name/SKILL.md` | Claude Code and AGENTS.md conventions |
+| Grouped | `repo/skills/group/name/SKILL.md` | Collections grouped by topic |
 | Single skill | `repo/SKILL.md` | Individual skill repos |
+
+Repository skills load by name, by their path below the repository's skills root (`group/name`), or by full path.
 
 Optional flags when adding a repository:
 
@@ -1372,26 +1396,27 @@ When you run `/skills use code-review`, CLIO prompts you for `{{file}}` and subs
 When skills have the same name across sources, the priority order is:
 
 1. **Session** skills (highest - current session only)
-2. **Project** skills (`.clio/skills.json`)
-3. **User** skills (`~/.clio/skills.json`)
-4. **Freeform** skills (`.clio/skills/<name>.md`)
-5. **System** skills (`<clio-install>/skills/*.md`)
-6. **Repository** skills (from configured Git repos)
-7. **Built-in** skills (lowest - shipped with CLIO)
+2. **Project** skills (`.clio/skills.json`, `.clio/skills/`, `.agents/skills/`)
+3. **User** skills (`~/.clio/skills.json`, `~/.clio/skills/`)
+4. **System** skills (`<clio-install>/skills/*.md`)
+5. **Repository** skills (from configured Git repos)
+6. **Built-in** skills (lowest - shipped with CLIO)
+
+A skill's scope comes from where it lives, not from its storage format: a `SKILL.md` under `.agents/skills/` is a project skill and outranks every user-scope skill. Inside one scope the later source wins, so `.clio/skills/` shadows `.agents/skills/`, and a JSON entry shadows a markdown file of the same name.
 
 ### Built-in vs Custom
 
-Built-in skills are read-only and shipped with CLIO. Custom skills are JSON entries in either `~/.clio/skills.json` (user) or `<project>/.clio/skills.json` (project), with a third option of a `<dir>/.clio/skills/<name>.md` file for long-form content. Commit the project-level skills file to share skills with the rest of the team.
+Built-in skills are read-only and shipped with CLIO. Custom skills are JSON entries in either `~/.clio/skills.json` (user) or `<project>/.clio/skills.json` (project), or markdown files under any skills root. Commit the project-level skills file or directory to share skills with the rest of the team.
 
 ### Skipping System-Install Skills
 
-CLIO ships markdown skill files in its `skills/` directory (the system-install skills). These override the older Perl-baked builtin skills but can themselves be shadowed by user, project, session, and freeform `.md` skills. To audit which shipped skills are influencing behavior, or to run in a mode where only explicitly-authored skills apply, use the `--no-system-skills` CLI flag:
+CLIO ships markdown skill files in its `skills/` directory (the system-install skills). These override the older Perl-baked builtin skills but can themselves be shadowed by user, project, and session skills. To audit which shipped skills are influencing behavior, or to run in a mode where only explicitly-authored skills apply, use the `--no-system-skills` CLI flag:
 
 ```bash
 clio --no-system-skills --new        # Skip shipped skills/*.md (builtins still load)
 ```
 
-This flag sets `CLIO_SKIP_SYSTEM_SKILLS=1` and is respected by every `SkillManager` instance — including those created independently by `PromptBuilder` and `SkillOperations` — so system skills are skipped consistently across the session. Without the flag, system-install skills are loaded from `<install_dir>/skills/` and participate in the priority chain at tier 4 (between freeform and repository).
+This flag sets `CLIO_SKIP_SYSTEM_SKILLS=1` and is respected by every `SkillManager` instance - including those created independently by `PromptBuilder` and `SkillOperations` - so system skills are skipped consistently across the session. Without the flag, system-install skills are loaded from `<install_dir>/skills/` and sit at tier 2 in the priority chain, above repository skills and below user skills.
 
 ---
 

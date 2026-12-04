@@ -64,7 +64,7 @@ authority - read them, do not infer from the module name.
 | `lib/CLIO/Core/` | System core (APIs, workflow, config, prompts, diagnostics) |
 | `lib/CLIO/Core/API/` | APIManager sub-modules (ResponseHandler, MessageValidator, ErrorHandler, PayloadSanitizer) |
 | `lib/CLIO/Core/SkillRepository.pm` | Skill repository configuration and management |
-| `lib/CLIO/Core/SkillManager.pm` | Skill catalog, scopes, and freeform skill creation (`auto_create_skills`) |
+| `lib/CLIO/Core/SkillManager.pm` | Skill catalog, scopes, and markdown skill creation (`auto_create_skills`) |
 | `lib/CLIO/Core/RepositoryLoader.pm` | Load skills from cached Git repositories |
 | `lib/CLIO/Code/` | Code intelligence primitives (Scanner, Extractor) |
 | `lib/CLIO/Test/` | Test infrastructure (MockAPI) |
