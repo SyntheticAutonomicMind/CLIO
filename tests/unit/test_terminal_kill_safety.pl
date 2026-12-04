@@ -53,8 +53,23 @@ sub _pgid_of {
 # That victim reported success with the right exit code and no output at all.
 # Anything execute_command spawned is already reaped with its own process group.
 sub _cleanup {
-    system("pkill -f 'while true; do sleep 1; done' 2>/dev/null");
+    system("pkill -f 'while true; do sleep 1' 2>/dev/null");
     unlink glob "/tmp/clio_test_killsafety_*.log";
+}
+
+# Orphan check helper.
+#
+# Match only the sleep duration this file spawns. A bare 'sleep 1' pattern
+# also matches unrelated processes - the system fan control daemon on this
+# machine polls on 'sleep 1' every second - which made the orphan
+# assertions fail for reasons that have nothing to do with this tool.
+sub _orphans_sleeping {
+    my ($seconds) = @_;
+    my $quoted = quotemeta($seconds);
+    my $out = `ps -eo pid,command 2>/dev/null | grep -E 'sleep $quoted' | grep -v grep`;
+    $out //= '';
+    $out =~ s/^\s+|\s+\z//g;
+    return $out;
 }
 
 # ─────────────────────────────────────────────────────────────
@@ -109,7 +124,7 @@ subtest 'Parent survives shell pipeline + timeout (user scenario)' => sub {
     my $parent_pid = $$;
 
     # hdc-chat style: ignores SIGTERM, keeps running, only KILL terminates it
-    my $cmd = q{(trap '' TERM; while true; do sleep 1; done) | head -5};
+    my $cmd = q{(trap '' TERM; while true; do sleep 1.9; done) | head -5};
 
     my $result = $tool->execute_command({
         command => $cmd,
@@ -119,8 +134,7 @@ subtest 'Parent survives shell pipeline + timeout (user scenario)' => sub {
     is($result->{exit_code}, 124, 'exit code is 124 (timeout)');
     ok(kill(0, $parent_pid), 'parent survived shell pipeline + timeout');
 
-    my $orphans = `ps -eo pid,command 2>/dev/null | grep -E 'sleep 1|sleep 1000' | grep -v grep`;
-    is($orphans, '', 'no orphan grandchildren');
+    is(_orphans_sleeping('1.9'), '', 'no orphan grandchildren');
 
     ok(_pgid_of($parent_pid), "parent's PGID still resolvable");
 };
@@ -137,7 +151,7 @@ subtest 'Parent survives SIGKILL escalation when child catches TERM' => sub {
     my $parent_pid = $$;
 
     # hdc-chat style: ignores both SIGTERM and SIGINT
-    my $cmd = q{(trap '' TERM; trap '' INT; while true; do sleep 1; done) | head -5};
+    my $cmd = q{(trap '' TERM; trap '' INT; while true; do sleep 1.9; done) | head -5};
 
     my $result = $tool->execute_command({
         command => $cmd,
@@ -148,8 +162,7 @@ subtest 'Parent survives SIGKILL escalation when child catches TERM' => sub {
     ok(kill(0, $parent_pid), 'parent survived SIGKILL escalation');
 
     Time::HiRes::usleep(300_000);
-    my $orphans = `ps -eo pid,command 2>/dev/null | grep -E 'sleep 1\\b' | grep -v grep`;
-    is($orphans, '', 'no orphan processes after KILL escalation');
+    is(_orphans_sleeping('1.9'), '', 'no orphan processes after KILL escalation');
 
     my $shells = `ps -eo pid,command 2>/dev/null | grep -E 'while true' | grep -v grep`;
     is($shells, '', 'no orphan while-loop shells');
@@ -239,7 +252,7 @@ subtest 'Parent survives with grandchild processes' => sub {
     my $parent_pid = $$;
 
     # Command that forks a grandchild that ignores signals
-    my $cmd = q{(bash -c 'trap "" TERM; (sleep 10 &); exec sleep 10') | head -1};
+    my $cmd = q{(bash -c 'trap "" TERM; (sleep 10.5 &); exec sleep 10.5') | head -1};
 
     my $result = $tool->execute_command({
         command => $cmd,
@@ -250,10 +263,9 @@ subtest 'Parent survives with grandchild processes' => sub {
     ok(kill(0, $parent_pid), 'parent survived with grandchildren');
 
     Time::HiRes::usleep(500_000);
-    my $orphans = `ps -eo pid,command 2>/dev/null | grep -E 'sleep 10' | grep -v grep`;
-    is($orphans, '', 'no orphan grandchild processes');
+    is(_orphans_sleeping('10.5'), '', 'no orphan grandchild processes');
 
-    my $trapped = `ps -eo pid,command 2>/dev/null | grep -E 'bash.*sleep 10' | grep -v grep`;
+    my $trapped = `ps -eo pid,command 2>/dev/null | grep -E 'bash.*sleep 10\\.5' | grep -v grep`;
     is($trapped, '', 'no trapped bash subshells');
 };
 
@@ -267,16 +279,19 @@ subtest 'Parent survives stress test of rapid kills' => sub {
     my $tool = CLIO::Tools::TerminalOperations->new();
     my $parent_pid = $$;
 
+    # The sleep duration is the sentinel. Grepping for a bare 'sleep 1'
+    # matches unrelated processes on a live system (system fan control
+    # polls on 'sleep 1'), so the orphan check would fail for reasons
+    # that have nothing to do with this tool.
     for my $i (1..20) {
         $tool->execute_command({
-            command => q{(sleep 1) | head -1},
+            command => q{(sleep 1.75) | head -1},
             timeout => 30,
         });
     }
 
     ok(kill(0, $parent_pid), 'parent survived 20 rapid kills');
-    my $orphans = `ps -eo pid,command 2>/dev/null | grep -E 'sleep 1\\b' | grep -v grep`;
-    is($orphans, '', 'no orphan processes after stress test');
+    is(_orphans_sleeping('1.75'), '', 'no orphan processes after stress test');
 };
 
 # ─────────────────────────────────────────────────────────────
