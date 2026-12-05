@@ -169,7 +169,9 @@ sub build_assistant_response {
         role => 'assistant',
     };
     
-    if ($accumulated->{text}) {
+    # defined+length, not truthiness: a response whose entire text is "0" is
+    # still content and must survive ("0" is false in Perl).
+    if (defined $accumulated->{text} && length $accumulated->{text}) {
         $response->{content} = $accumulated->{text};
     }
     

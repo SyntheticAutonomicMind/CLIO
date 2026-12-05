@@ -5598,7 +5598,14 @@ sub _process_chat_completions_delta {
     my $emitted = 0;
 
     # 1. reasoning_content (DeepSeek, some OpenAI-compat)
-    if (!$emitted && $delta->{reasoning_content} && $ss->{on_thinking}) {
+    #
+    # NOTE: this guard must test defined+length, never truthiness. Reasoning
+    # streams one token per delta, so a digit arrives on its own as the string
+    # "0" - which is FALSE in Perl. A plain `if ($delta->{reasoning_content})`
+    # therefore silently drops every zero the model thinks, while all other
+    # digits pass through.
+    if (!$emitted && defined($delta->{reasoning_content})
+        && length($delta->{reasoning_content}) && $ss->{on_thinking}) {
         $ss->{reasoning_active} = 1;
         $ss->{accum_reasoning} .= $delta->{reasoning_content};
         $ss->{on_thinking}->($delta->{reasoning_content});
@@ -5621,8 +5628,10 @@ sub _process_chat_completions_delta {
         }
     }
 
-    # 3. Legacy reasoning string
-    if (!$emitted && $delta->{reasoning} && !ref($delta->{reasoning}) && $ss->{on_thinking}) {
+    # 3. Legacy reasoning string. Same "0"-is-false hazard as above: a delta
+    # of exactly "0" must still be accumulated and displayed.
+    if (!$emitted && defined($delta->{reasoning}) && !ref($delta->{reasoning})
+        && length($delta->{reasoning}) && $ss->{on_thinking}) {
         $ss->{reasoning_active} = 1;
         $ss->{accum_reasoning} .= $delta->{reasoning};
         $ss->{on_thinking}->($delta->{reasoning});
@@ -6778,11 +6787,12 @@ sub _extract_response_content {
         }
     }
     # Text completion format
-    elsif ($data->{choices} && @{$data->{choices}} && $data->{choices}[0]{text}) {
+    elsif ($data->{choices} && @{$data->{choices}}
+        && defined $data->{choices}[0]{text} && length $data->{choices}[0]{text}) {
         $content = $data->{choices}[0]{text};
     }
     # Direct content format
-    elsif ($data->{content}) {
+    elsif (defined $data->{content} && length $data->{content}) {
         $content = $data->{content};
     }
     # Message array format
@@ -6790,7 +6800,8 @@ sub _extract_response_content {
         $content = $data->{messages}[-1]{content};
     }
     # Nested response format
-    elsif ($data->{response} && $data->{response}{content}) {
+    elsif ($data->{response} && defined $data->{response}{content}
+        && length $data->{response}{content}) {
         $content = $data->{response}{content};
     }
 

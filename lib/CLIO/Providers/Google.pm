@@ -554,8 +554,9 @@ sub _convert_assistant_message {
         };
     }
 
-    # Add text content
-    if ($msg->{content}) {
+    # Add text content. defined+length: a message whose text is exactly "0"
+    # must still be sent ("0" is false in Perl).
+    if (defined $msg->{content} && length $msg->{content}) {
         push @parts, { text => $msg->{content} };
     }
 
