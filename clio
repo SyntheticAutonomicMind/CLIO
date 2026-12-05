@@ -1365,6 +1365,12 @@ if ($input) {
             current_file => $session->{state}->{current_file},
             working_directory => $session->{state}->{working_directory},
             conversation_history => $session->{state}->{history},
+            # Reasoning is only accumulated when a thinking callback is
+            # present (APIManager appends to accum_reasoning inside that
+            # guard). --input mode renders nothing, but it must still
+            # capture thinking so the assistant message can persist it.
+            # A no-op keeps stdout machine-readable.
+            on_thinking => sub { },
         );
         
         # Wire up host protocol callbacks when the protocol is active
@@ -1401,7 +1407,12 @@ if ($input) {
             # the message gets saved twice, causing duplicate entries in history
             # that can make the model echo/repeat itself on subsequent turns.
             if (!$result->{messages_saved_during_workflow}) {
-                $session->add_message('assistant', $response);
+                $session->add_message('assistant', $response, {
+                    reasoning_content  => $result->{reasoning_content},
+                    reasoning_details  => $result->{reasoning_details},
+                    reasoning_blocks   => $result->{reasoning_blocks},
+                    responses_reasoning_items => $result->{responses_reasoning_items},
+                });
             }
             
             # Render response through the Chat UI's renderers so that

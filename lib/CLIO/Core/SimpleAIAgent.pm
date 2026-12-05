@@ -287,6 +287,15 @@ sub process_user_request {
             $result->{final_response} = $orchestrator_result->{content};
             $result->{protocols_used} = $orchestrator_result->{tool_calls_made} || [];
             $result->{success} = 1;
+            # Propagate reasoning so the caller can persist it alongside the
+            # assistant text. Without this the orchestrator's thinking is
+            # dropped for every non-tool turn, because only the tool-calling
+            # path saves the message itself.
+            for my $key (qw(reasoning_content reasoning_details reasoning_blocks
+                            responses_reasoning_items)) {
+                $result->{$key} = $orchestrator_result->{$key}
+                    if exists $orchestrator_result->{$key};
+            }
             # Propagate flag to prevent Chat.pm from saving duplicate messages
             $result->{messages_saved_during_workflow} = $orchestrator_result->{messages_saved_during_workflow};
             
