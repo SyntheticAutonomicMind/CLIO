@@ -10,7 +10,7 @@ use CLIO::Core::Logger qw(should_log log_debug log_warning);
 
 # Ensure STDOUT is autoflushed for immediate terminal response
 $| = 1;
-use CLIO::Compat::Terminal qw(ReadMode ReadKey GetTerminalSize);
+use CLIO::Compat::Terminal qw(ReadMode ReadKey GetTerminalSize terminal_control_available);
 use CLIO::Util::DisplayWidth qw(display_width is_zero_width is_regional_indicator);
 use Encode ();
 use Time::HiRes ();
@@ -414,7 +414,14 @@ sub _query_cursor_pos {
 
     # Use cbreak mode (echo off) to prevent the DSR response from being
     # echoed back to stdout.
-    ReadMode(1);
+    #
+    # If the mode change did not take effect the terminal is still echoing
+    # and line-buffering. Sending DSR now would leave the reply on screen
+    # as literal ^[[row;colR text, so skip the query instead.
+    unless (ReadMode(1)) {
+        ReadMode(0);
+        return (0, 1);
+    }
 
     # Send DSR request.
     #
@@ -1275,6 +1282,15 @@ sub readline {
     if (-t STDIN) {
         my ($br, $bc) = $self->_query_cursor_pos();
         $self->{base_cursor_row} = $br;
+
+        # Say so once rather than letting the user wonder why keys do not
+        # work. Printing before the prompt keeps the warning legible.
+        if (!terminal_control_available() && !$self->{_warned_no_terminal_control}) {
+            $self->{_warned_no_terminal_control} = 1;
+            print STDERR "clio: terminal input control unavailable - tcsetattr ",
+                "was not applied. Key handling and line editing will not ",
+                "work. Under an OS sandbox, allow file-ioctl on /dev/tty*.\n";
+        }
     }
 
     # Print prompt

@@ -8,7 +8,7 @@ use warnings;
 use utf8;
 use Exporter 'import';
 
-our @EXPORT_OK = qw(GetTerminalSize ReadMode ReadKey ReadLine reset_terminal reset_terminal_light reset_terminal_full kill_stale_children);
+our @EXPORT_OK = qw(GetTerminalSize ReadMode ReadKey ReadLine reset_terminal reset_terminal_light reset_terminal_full kill_stale_children terminal_control_available);
 
 =head1 NAME
 
@@ -170,12 +170,50 @@ Arguments:
 - $mode: 0/'normal'/'restore' = normal, 1/'cbreak' = cbreak,
          2/'raw' = raw, 3/'ultra-raw' = ultra-raw, 4 = restore
 
-Returns: 1 on success
+Returns: 1 on success, 0 when the requested mode could not be applied.
+A return of 0 means the terminal is still echoing and line-buffering
+input - the usual cause is an OS sandbox that denies the termios ioctls
+(macOS C<file-ioctl> on the controlling tty).
 
 =cut
 
 {
-    my $current_mode = 0;  # Track current mode state
+    my $current_mode = 0;      # Track current mode state
+    my $control_failed = 0;    # tcsetattr was accepted but had no effect
+
+    # Verify that an lflag value really reflects the requested input mode.
+    # Split out from _mode_took_effect so it can be tested without a tty.
+    sub _lflag_matches_mode {
+        my ($mode_num, $lflag) = @_;
+        return 0 if $lflag & (POSIX::ECHO() | POSIX::ICANON());
+        return 0 if $mode_num >= 2 && ($lflag & POSIX::ISIG());
+        return 0 if $mode_num >= 3 && ($lflag & POSIX::IEXTEN());
+        return 1;
+    }
+
+    sub _mode_took_effect {
+        my ($mode_num) = @_;
+        return 1 if $mode_num == 0 || $mode_num == 4;
+        my $t = POSIX::Termios->new();
+        return 0 unless $t->getattr(fileno(STDIN));
+        return _lflag_matches_mode($mode_num, $t->getlflag());
+    }
+
+    sub _note_control_failure {
+        return if $control_failed;
+        $control_failed = 1;
+        eval {
+            require CLIO::Core::Logger;
+            CLIO::Core::Logger::log_debug('Terminal',
+                'tcsetattr() had no effect; terminal input control is unavailable');
+        };
+    }
+
+    # True until a mode change has been observed to fail. Callers use this
+    # to avoid emitting terminal queries whose replies would be echoed.
+    sub terminal_control_available {
+        return $control_failed ? 0 : 1;
+    }
 
     sub ReadMode {
         my ($mode) = @_;
@@ -226,6 +264,10 @@ Returns: 1 on success
             $t->setcc(POSIX::VMIN(), 1);
             $t->setcc(POSIX::VTIME(), 0);
             $t->setattr(fileno(STDIN), POSIX::TCSANOW());
+            unless (_mode_took_effect(1)) {
+                _note_control_failure();
+                return 0;
+            }
             $current_mode = 1;
         }
         elsif ($mode_num == 2) {
@@ -242,6 +284,10 @@ Returns: 1 on success
             $t->setcc(POSIX::VMIN(), 1);
             $t->setcc(POSIX::VTIME(), 0);
             $t->setattr(fileno(STDIN), POSIX::TCSANOW());
+            unless (_mode_took_effect(2)) {
+                _note_control_failure();
+                return 0;
+            }
             $current_mode = 2;
         }
         elsif ($mode_num == 3) {
@@ -260,6 +306,10 @@ Returns: 1 on success
             $t->setcc(POSIX::VMIN(), 1);
             $t->setcc(POSIX::VTIME(), 0);
             $t->setattr(fileno(STDIN), POSIX::TCSANOW());
+            unless (_mode_took_effect(3)) {
+                _note_control_failure();
+                return 0;
+            }
             $current_mode = 3;
         }
 
