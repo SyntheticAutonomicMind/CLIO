@@ -1034,17 +1034,60 @@ sub handle_api_error {
             log_debug('ErrorHandler', "API 400 Bad Request - retrying silently (attempt $$retry_count_ref)");
         }
         elsif ($type eq 'malformed_tool_json') {
+            # A tool call whose arguments are not valid JSON is deterministic:
+            # the same assistant turn earns the same rejection. Two things have
+            # to hold for a retry to mean anything - the bad turn must actually
+            # leave the history, and the attempt budget must be able to run out.
+            # Neither did. The pop only fired when the assistant message
+            # happened to be last, and by the time the provider rejects the
+            # request the tail is the tool_result for that call; and the second
+            # attempt reset the counter to 0, so the states alternated 1, 2, 1,
+            # 2 and the UI printed "attempt 1/3" until the user pressed ESC.
+            my $failed_tool_name = $api_response->{failed_tool} || 'unknown';
+
+            # The provider's own words. They were dropped entirely, so the user
+            # was told "invalid JSON parameters" with no tool name and no
+            # evidence of what the provider actually objected to.
+            my $provider_detail = $api_response->{error} || $error || '';
+            $provider_detail =~ s/\s+/ /g;
+            $provider_detail =~ s/^\s+|\s+$//g;
+            $provider_detail = substr($provider_detail, 0, 300) . '...'
+                if length($provider_detail) > 300;
+
+            my $removed = _drop_malformed_tool_turn($messages);
+            log_debug('ErrorHandler', $removed
+                ? "Removed the malformed assistant turn and $removed trailing message(s) for tool: $failed_tool_name"
+                : "No assistant turn to remove for malformed JSON (tool: $failed_tool_name)");
+
+            # Malformed JSON is not a transient condition, so an unbounded
+            # retry budget must not become an unbounded loop. Cap this branch
+            # at the generic budget, or three attempts when that budget is
+            # infinite.
+            my $malformed_limit = $retry_budget->{infinite} ? 3 : $retry_budget->{limit};
+            $malformed_limit = 3
+                unless defined $malformed_limit && $malformed_limit > 0;
+
+            if ($$retry_count_ref >= $malformed_limit) {
+                return {
+                    success         => 0,
+                    error           => "The provider rejected a tool call with invalid JSON "
+                                     . "($failed_tool_name) and $$retry_count_ref "
+                                     . "attempt(s) did not correct it.\n\n"
+                                     . "Provider said: $provider_detail\n\n"
+                                     . "The malformed turn and its tool results were removed "
+                                     . "from the conversation. Retrying the same request "
+                                     . "cannot fix this - try another model, or restate the "
+                                     . "request so the call is simpler.",
+                    iterations      => $iteration,
+                    tool_calls_made => $tool_calls_made,
+                };
+            }
+
+            my $guidance;
             if ($$retry_count_ref == 1) {
-                # First attempt: remove bad message, provide schema guidance
-                if (@$messages && $messages->[-1]{role} eq 'assistant') {
-                    pop @$messages;
-                    log_debug('ErrorHandler', "Removed malformed assistant message from history");
-                }
+                my $tool_schema = '';
 
-                my $failed_tool_name = $api_response->{failed_tool} || 'unknown';
-                my $tool_schema      = '';
-
-                if ($failed_tool_name ne 'unknown') {
+                if ($failed_tool_name ne 'unknown' && $wo->{tool_registry}) {
                     # get_definition returns the narrow schema the model was
                     # shown for this callable. get_tool returns the tool
                     # object, which has no 'function' key - asking it for the
@@ -1060,7 +1103,7 @@ sub handle_api_error {
 
                 my $tool_guidance = get_tool_specific_guidance($failed_tool_name);
 
-                _push_recovery_message($messages,
+                $guidance =
                     "Your previous tool call had invalid JSON parameters.\n\n" .
                     "Common issues:\n" .
                     "- Missing parameter values (e.g., \"offset\":, instead of \"offset\":0)\n" .
@@ -1070,35 +1113,27 @@ sub handle_api_error {
                     "ALL parameters must have valid values - no empty/missing values permitted.\n" .
                     "$tool_schema\n\n" .
                     "${tool_guidance}" .
-                    "Please retry the operation with correct JSON, or try a different approach if the tool call isn't critical.",
-                    $is_local_inference,
-                );
-
-                $error_type = "malformed tool JSON";
-                $system_msg = "AI generated invalid JSON parameters. Removed bad message, adding guidance and retrying... (attempt $$retry_count_ref/$max_retries)";
-                log_debug('ErrorHandler', "Added JSON formatting guidance for tool: $failed_tool_name");
+                    "Please retry the operation with correct JSON, or try a different approach if the tool call isn't critical.";
             }
             else {
-                # Second attempt failed: let agent recover
-                if (@$messages && $messages->[-1]{role} eq 'assistant') {
-                    pop @$messages;
-                    log_debug('ErrorHandler', "Removed second malformed assistant message");
-                }
-
-                _push_recovery_message($messages,
+                $guidance =
                     "TOOL CALL FAILED: The previous tool call still had invalid JSON after correction attempt. " .
-                    "The tool call has been removed from history. You can:\n" .
+                    "That turn has been removed from history. You can:\n" .
                     "1. Try a different approach to accomplish the same goal\n" .
                     "2. Continue with other work\n" .
                     "3. Ask the user for clarification if needed\n\n" .
-                    "Your conversation context is preserved - continue your work.",
-                    $is_local_inference,
-                );
-
-                $$retry_count_ref = 0;
-                log_debug('ErrorHandler', "Malformed JSON persisted - agent informed, continuing workflow");
-                return 'retry';  # Don't decrement iteration, just continue
+                    "Your conversation context is preserved - continue your work.";
             }
+
+            _push_recovery_message($messages, $guidance, $is_local_inference);
+
+            $error_type = "malformed tool JSON";
+            $system_msg = "AI generated invalid JSON parameters"
+                        . ($failed_tool_name ne 'unknown' ? " for $failed_tool_name" : '')
+                        . " - removed the bad message and retrying"
+                        . " (attempt $$retry_count_ref/$malformed_limit)."
+                        . ($provider_detail ? " Provider said: $provider_detail" : '');
+            log_debug('ErrorHandler', "Malformed tool JSON ($failed_tool_name) - guidance added, attempt $$retry_count_ref/$malformed_limit");
         }
         elsif ($type eq 'token_limit_exceeded') {
             my $trim_result = trim_for_token_limit($wo, %$ctx);
@@ -1592,6 +1627,65 @@ sub _inject_summary_before_last_user {
         # No user message found; fall back to system message
         splice(@$non_system, $inject_idx, 0, $summary);
     }
+}
+
+=head2 _drop_malformed_tool_turn($messages)
+
+Remove the most recent assistant turn, plus every message after it (its tool
+results), plus any guidance this branch pushed on an earlier attempt.
+
+Popping the last message is not equivalent. By the time the provider rejects
+the request, the tail is the C<tool_result> for the rejected call, so the
+assistant message carrying the malformed arguments was never removed and was
+resent verbatim - which reproduces the identical 400 on every retry.
+
+The system prompt at C<$messages-E<gt>[0]> is never touched, and guidance
+that is not recognised as belonging to this branch is left alone.
+
+For local-inference providers the guidance is folded into the last user
+message rather than pushed as a system message, so there is nothing here to
+strip. Those copies are bounded by the caller's attempt cap (three).
+
+Returns: the number of messages removed (0 when no assistant turn exists).
+
+=cut
+
+my @MALFORMED_GUIDANCE_MARKERS = (
+    'Your previous tool call had invalid JSON parameters',
+    'TOOL CALL FAILED: The previous tool call still had invalid JSON',
+);
+
+sub _drop_malformed_tool_turn {
+    my ($messages) = @_;
+    return 0 unless $messages && @$messages;
+
+    my $index;
+    for (my $i = $#$messages; $i >= 1; $i--) {
+        my $msg = $messages->[$i];
+        next unless ref($msg) eq 'HASH';
+        next unless ($msg->{role} // '') eq 'assistant';
+        $index = $i;
+        last;
+    }
+
+    return 0 unless defined $index;
+
+    # Guidance from the previous attempt sits immediately before the new turn.
+    # Drop it with the turn, or every retry stacks another copy of the same
+    # instructions into the context.
+    my $start = $index;
+    while ($start > 1) {
+        my $prev = $messages->[$start - 1];
+        last unless ref($prev) eq 'HASH';
+        last unless ($prev->{role} // '') eq 'system';
+        my $content = $prev->{content} // '';
+        last unless grep { index($content, $_) == 0 } @MALFORMED_GUIDANCE_MARKERS;
+        $start--;
+    }
+
+    my $removed = @$messages - $start;
+    splice @$messages, $start;
+    return $removed;
 }
 
 =head2 _push_recovery_message($messages, $content, $is_local_inference)
