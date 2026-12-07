@@ -108,10 +108,13 @@ my $load_unknown = $tool->execute({ operation => 'load', name => 'definitely-not
 ok_test('load_result unknown skill error', !$load_unknown->{success});
 
 # PromptBuilder skill section: with auto_discover_skills=1, the
-# catalog appears. Use a stub tool registry (empty) since we are
-# testing only the skills section.
+# catalog appears. The catalog names the tool that loads it, so the stub
+# registry has to hold that tool - an empty registry means the catalog
+# would be advertising a callable that is not on the wire.
 require CLIO::Tools::Registry;
+require CLIO::Tools::SkillOperations;
 my $registry = CLIO::Tools::Registry->new(debug => 0);
+$registry->register_tool(CLIO::Tools::SkillOperations->new(debug => 0));
 
 my $builder = CLIO::Core::PromptBuilder->new(
     debug => 0,

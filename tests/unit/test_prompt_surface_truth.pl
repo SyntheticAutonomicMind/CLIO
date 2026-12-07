@@ -102,4 +102,73 @@ for my $def (@{ $registry->get_tool_definitions() }) {
 is_deeply(\@false_claims, [],
     'no description claims an operation field that its schema does not require');
 
+# ── The skills catalog follows the same rule ───────────────────────────────
+#
+# The catalog names skills and tells the model to load them with the skill
+# tool. Emitting it while that tool is absent from the wire advertises a
+# callable that cannot be called, which is the same defect as listing a
+# grouping name. Registration is the authority: a tool filtered out by
+# --enable/--disable never reaches the registry, so its catalog must not
+# reach the prompt.
+
+my $skills_off = CLIO::Core::PromptBuilder->new(
+    tool_registry        => $registry,      # has no conditional tools
+    debug                => 0,
+    auto_discover_skills => 1,
+    auto_create_skills   => 1,
+    enable_subagents     => 0,
+);
+
+is($skills_off->_skills_tool_published(), 0,
+    'skills are not published when the skill tool is unregistered');
+is($skills_off->generate_skills_section(), '',
+    'no catalog is injected when the skill tool is unregistered');
+is($skills_off->generate_auto_skill_section(), '',
+    'no skill-creation instructions are injected when the tool is unregistered');
+
+# Registered but excluded by the allowlist: the registry lookup alone would
+# pass, so the allowlist check has to catch it.
+{
+    (my $file = 'CLIO/Tools/SkillOperations.pm') =~ s{::}{/}g;
+    require $file;
+    my $with_skills = CLIO::Tools::Registry->new();
+    $with_skills->register_tool(CLIO::Tools::SkillOperations->new(debug => 0));
+
+    my $allowed = CLIO::Core::PromptBuilder->new(
+        tool_registry        => $with_skills,
+        debug                => 0,
+        auto_discover_skills => 1,
+        auto_create_skills   => 0,
+        enable_subagents     => 0,
+    );
+    is($allowed->_skills_tool_published(), 1,
+        'skills are published when the skill tool is registered');
+
+    my $filtered = CLIO::Core::PromptBuilder->new(
+        tool_registry        => $with_skills,
+        debug                => 0,
+        auto_discover_skills => 1,
+        auto_create_skills   => 0,
+        enable_subagents     => 0,
+        enable_tools         => 'file_operations,interact',
+    );
+    is($filtered->_skills_tool_published(), 0,
+        'skills are not published when the allowlist omits the skill tool');
+    is($filtered->generate_skills_section(), '',
+        'no catalog is injected when the allowlist omits the skill tool');
+}
+
+# A feature switch that is off still wins over a populated registry.
+{
+    my $disabled = CLIO::Core::PromptBuilder->new(
+        tool_registry        => $registry,
+        debug                => 0,
+        auto_discover_skills => 0,
+        auto_create_skills   => 0,
+        enable_subagents     => 0,
+    );
+    is($disabled->_skills_tool_published(), 0,
+        'skills are not published when auto-discovery is off');
+}
+
 done_testing();

@@ -295,7 +295,11 @@ sub new {
     );
 
     if ($auto_discover_skills) {
-        log_debug('WorkflowOrchestrator', 'Auto-discover skills enabled - skill catalog will be injected into system prompt');
+        my $skills_tool = $self->{tool_registry}
+            && $self->{tool_registry}->has_tool('skill_operations');
+        log_debug('WorkflowOrchestrator', $skills_tool
+            ? 'Auto-discover skills enabled - skill catalog will be injected into system prompt'
+            : 'Auto-discover skills enabled but the skill tool is not registered - no catalog will be injected');
     }
     
     # Initialize FileVault for targeted file backup and undo support

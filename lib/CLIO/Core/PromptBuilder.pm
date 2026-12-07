@@ -547,11 +547,48 @@ sub _resolve_callable {
     return $registry->is_emitted_name($tool_name) ? $tool_name : undef;
 }
 
+=head2 _skills_tool_published
+
+True when the skill catalog may be injected into the system prompt.
+
+A catalog is only actionable if the model can call the tool that reads it.
+Registration already applies the feature switch and the --enable/--disable
+filters, so the registry is the authority on whether the tool exists on the
+wire; the allowlist is re-checked because a caller may hand PromptBuilder a
+registry that was populated without it. Emitting the catalog otherwise
+lists names the model cannot load and teaches a call that fails.
+
+Returns: Boolean
+
+=cut
+
+sub _skills_tool_published {
+    my ($self) = @_;
+
+    return 0 unless $self->{auto_discover_skills};
+
+    my $registry = $self->{tool_registry};
+
+    # No registry means no wire was built here (PromptBuilder used on its
+    # own). There is nothing to contradict, so leave the catalog alone.
+    return 1 unless $registry && $registry->can('has_tool');
+
+    return 0 unless $registry->has_tool('skill_operations');
+
+    if ($self->{enable_tools}) {
+        my %enabled = map { $_ => 1 } split(/\s*,\s*/, $self->{enable_tools});
+        return 0 unless $enabled{'skill_operations'};
+    }
+
+    return 1;
+}
+
 =head2 generate_skills_section
 
 Generate the installed skills catalog for system-prompt injection.
-Returns an empty string when auto-discover is disabled or no skills are
-installed (caller treats empty as "do not inject").
+Returns an empty string when auto-discover is disabled, when the skill tool
+is not on the wire, or when no skills are installed (caller treats empty as
+"do not inject").
 
 The catalog is cached for the lifetime of the PromptBuilder instance.
 
@@ -563,7 +600,7 @@ Returns:
 sub generate_skills_section {
     my ($self) = @_;
 
-    return '' unless $self->{auto_discover_skills};
+    return '' unless $self->_skills_tool_published;
 
     if ($self->{_skills_section_cache}) {
         return $self->{_skills_section_cache};
@@ -675,7 +712,7 @@ protocol level so it doesn't drift when the schema evolves.
 Disabled when:
 - auto_create_skills is off in config
 - skip_custom is set (incognito / --no-custom-instructions)
-- auto_discover_skills is off (the whole skills feature is gated on this)
+- the skill tool is not on the wire (see _skills_tool_published)
 
 Returns:
 - Markdown text for the auto-skill section, or '' when disabled.
@@ -685,9 +722,10 @@ Returns:
 sub generate_auto_skill_section {
     my ($self) = @_;
 
-    # Gate on the parent skills feature first. If skills aren't being
-    # discovered, the auto-create path can't be useful either.
-    return '' unless $self->{auto_discover_skills};
+    # Gate on the parent skills feature first. If the skill tool is not on
+    # the wire, the catalog cannot be loaded and neither can anything this
+    # section teaches the model to create.
+    return '' unless $self->_skills_tool_published;
 
     # Gate on the auto_create_skills flag. The default is 1; incognito
     # (skip_custom) disables regardless of the flag.
