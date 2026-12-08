@@ -37,9 +37,12 @@ mkdir('.clio') or die "Cannot create .clio: $!";
 my $sessions_dir_a = CLIO::Util::PathResolver::get_sessions_dir();
 print "# Sessions dir A: $sessions_dir_a\n";
 
-# Verify it uses the centralized ~/.clio/projects/<uuid>/sessions layout
-ok($sessions_dir_a =~ m{/\.clio/projects/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/sessions$},
-   "Session dir A is centralized under ~/.clio/projects/<uuid>/sessions");
+# Verify it uses the centralized <config-dir>/projects/<uuid>/sessions layout.
+# The config directory is ~/.clio normally, and the test harness points
+# CLIO_CONFIG_DIR at a temp directory to keep runs off the real one.
+my $config_dir = CLIO::Util::PathResolver::_get_config_base_dir();
+ok($sessions_dir_a =~ m{\Q$config_dir\E/projects/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/sessions$},
+   "Session dir A is centralized under the config dir's projects/<uuid>/sessions");
 ok($sessions_dir_a !~ /\Q$project_a\E/,
    "Session dir A is NOT inside the project tree (centralized, not project-local)");
 

@@ -1,0 +1,256 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-FileCopyrightText: Copyright (c) 2026 Andrew Wyatt (Fewtarius)
+#
+# clio-sandbox - run CLIO inside an operating-system sandbox, with per-project state
+#
+# The boundary is an OS sandbox around the whole process (bubblewrap on
+# Linux, sandbox-exec on macOS), created by `clio --sandbox-os`. This script
+# is the launcher: it decides which directories the session may touch, gives
+# the project its own CLIO state, and hands the rest to CLIO.
+#
+# Writes are allowed in exactly three places:
+#   - the project directory (plus any directory in CLIO_SANDBOX_PROJECTS)
+#   - the project's CLIO state directory under $CLIO_SANDBOX_STATE
+#   - the sandbox home ($CLIO_SANDBOX_STATE/home), so git, npm, and friends
+#     have somewhere to put their caches without reaching the real ~
+# Everything else is read-denied as well as write-denied: the strict read
+# policy that ships with --sandbox-os keeps /etc/passwd, ~/.ssh, and the rest
+# of the home directory out of reach, not just out of writing reach.
+#
+# Usage:
+#   clio-sandbox                     # current directory, new session
+#   clio-sandbox ~/project           # named project
+#   clio-sandbox ~/project --resume  # resume that project's last session
+#   clio-sandbox --sessions          # list this project's sessions
+#
+# Anything after the project directory goes to CLIO unchanged. A session mode
+# flag in that tail (--new, --resume, --chat, --sessions, --list-*) suppresses
+# the implicit --new.
+#
+# State layout:
+#   $CLIO_SANDBOX_STATE/profile/           seed copied from ~/.clio on first run
+#   $CLIO_SANDBOX_STATE/home/              the sandbox's HOME
+#   $CLIO_SANDBOX_STATE/projects/<slug>/   CLIO_CONFIG_DIR for one project
+#
+# Each project gets its own config directory, so sessions, long-term memory,
+# and configuration overrides do not leak between projects. Providers, model
+# aliases, and skills come from the seed and are copied into a new project on
+# first use; after that the copies belong to the project. Delete a copy to
+# pick up the seed's version again.
+#
+# Environment:
+#   CLIO_SANDBOX_STATE     state root          (default ~/.clio-sandbox)
+#   CLIO_SANDBOX_PROJECTS  extra writable projects, colon-separated (opt-in)
+#   CLIO_SANDBOX_READ      read policy          (default strict)
+#   CLIO_SANDBOX_READ_DIRS extra readable dirs, colon-separated
+#   CLIO_SANDBOX_NET       network scope        (default model)
+#   CLIO_SANDBOX_PORTS     model scope ports    (default 443 8080 9090)
+#   CLIO_SANDBOX_TOOLS     restrict the tool set (passed as --enable)
+#   CLIO_SANDBOX_SEED      seed config dir      (default ~/.clio)
+#   CLIO_SANDBOX_SRC       CLIO checkout        (default: this script's dir)
+#   CLIO_SANDBOX_DRY_RUN   print the plan and run nothing
+
+set -euo pipefail
+
+case "${1:-}" in
+    -h|--help)
+        awk 'NR == 1 { next } /^# SPDX/ { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "${BASH_SOURCE[0]}"
+        exit 0
+        ;;
+esac
+
+die() { echo "clio-sandbox: $*" >&2; exit 1; }
+
+CLIO_SRC="${CLIO_SANDBOX_SRC:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)}"
+[[ -f "$CLIO_SRC/clio" ]] || die "no 'clio' entry point in $CLIO_SRC"
+
+STATE="${CLIO_SANDBOX_STATE:-$HOME/.clio-sandbox}"
+SEED="${CLIO_SANDBOX_SEED:-$HOME/.clio}"
+NET="${CLIO_SANDBOX_NET:-model}"
+PORTS="${CLIO_SANDBOX_PORTS:-443 8080 9090}"
+READ="${CLIO_SANDBOX_READ:-strict}"
+
+case "$NET" in
+    none|loopback|model|all) ;;
+    *) die "CLIO_SANDBOX_NET must be none, loopback, model or all (got: $NET)" ;;
+esac
+case "$READ" in
+    strict|credentials) ;;
+    *) die "CLIO_SANDBOX_READ must be strict or credentials (got: $READ)" ;;
+esac
+
+# The first argument is the project directory when it is not a flag.
+if [[ $# -gt 0 && "$1" != -* ]]; then
+    PROJECT="$1"
+    shift
+else
+    PROJECT="$(pwd)"
+fi
+[[ -d "$PROJECT" ]] || die "project directory does not exist: $PROJECT"
+PROJECT="$(cd "$PROJECT" && pwd -P)"
+
+# A readable name plus a digest of the absolute path: two checkouts that share
+# a basename get separate state, and the directory stays recognisable.
+SLUG_BASE="${PROJECT##*/}"
+SLUG_BASE="${SLUG_BASE//[^A-Za-z0-9._-]/-}"
+SLUG_HASH="$(perl -MDigest::SHA=sha1_hex -e 'print substr(sha1_hex($ARGV[0]), 0, 8)' "$PROJECT")"
+PROFILE="$STATE/profile"
+SANDBOX_HOME="$STATE/home"
+PROJECT_STATE="$STATE/projects/$SLUG_BASE-$SLUG_HASH"
+
+mkdir -p "$PROFILE" "$SANDBOX_HOME" "$PROJECT_STATE"
+mkdir -p "$SANDBOX_HOME/.config" "$SANDBOX_HOME/.cache" "$SANDBOX_HOME/.local/share"
+
+# The state root holds a copy of config.json, which holds provider API keys.
+# Keep it as private as ~/.clio itself.
+chmod 700 "$STATE" "$PROFILE" "$SANDBOX_HOME" "$PROJECT_STATE" 2>/dev/null || true
+
+# Copy a file or tree from the seed when it is missing or newer. The seed is
+# outside the sandbox: it is read here, by an unsandboxed process, and copied
+# in. Nothing under $STATE/profile is ever mounted into the sandbox.
+sync_from_seed() {
+    local name="$1"
+    local src="$SEED/$name"
+    local dst="$PROFILE/$name"
+    [[ -e "$src" ]] || return 0
+
+    if [[ ! -e "$dst" ]] || [[ "$src" -nt "$dst" ]]; then
+        rm -rf "$dst"
+        cp -R -p "$src" "$dst" 2>/dev/null || return 0
+    fi
+    return 0
+}
+
+# First run: take a snapshot of the real config. Providers, model aliases,
+# and the default model live here, and a session with no provider configured
+# cannot start at all.
+if [[ ! -f "$PROFILE/config.json" && -f "$SEED/config.json" ]]; then
+    cp "$SEED/config.json" "$PROFILE/config.json"
+    chmod 600 "$PROFILE/config.json"
+    echo "clio-sandbox: seeded config from $SEED/config.json" >&2
+fi
+
+for name in skills.json skill-repositories.json skills skill-cache; do
+    sync_from_seed "$name"
+done
+
+# Seed this project's state. config.json is copied once and then belongs to
+# the project - editing a provider in one project must not change another.
+seed_project() {
+    local name src dst
+    if [[ ! -f "$PROJECT_STATE/config.json" && -f "$PROFILE/config.json" ]]; then
+        cp "$PROFILE/config.json" "$PROJECT_STATE/config.json"
+        chmod 600 "$PROJECT_STATE/config.json"
+    fi
+
+    for name in skills.json skill-repositories.json; do
+        src="$PROFILE/$name"
+        dst="$PROJECT_STATE/$name"
+        [[ -f "$src" ]] || continue
+        if [[ ! -f "$dst" ]] || [[ "$src" -nt "$dst" ]]; then
+            cp "$src" "$dst"
+            chmod 600 "$dst"
+        fi
+    done
+
+    # -n so a skill the project already has is not overwritten by the seed.
+    for name in skills skill-cache; do
+        src="$PROFILE/$name"
+        [[ -d "$src" ]] || continue
+        mkdir -p "$PROJECT_STATE/$name"
+        cp -R -p -n "$src/." "$PROJECT_STATE/$name/" 2>/dev/null || true
+    done
+}
+seed_project
+
+# A commit needs an author, and the sandbox home has no .gitconfig because it
+# is not the real home. Seed name and email only - never credential helpers or
+# url rewrite rules, which is where tokens hide.
+if [[ ! -f "$SANDBOX_HOME/.gitconfig" ]]; then
+    GIT_NAME="$(git config --global --get user.name 2>/dev/null || true)"
+    GIT_EMAIL="$(git config --global --get user.email 2>/dev/null || true)"
+    if [[ -n "$GIT_NAME" && -n "$GIT_EMAIL" ]]; then
+        {
+            printf '[user]\n\tname = %s\n\temail = %s\n' "$GIT_NAME" "$GIT_EMAIL"
+            printf '[init]\n\tdefaultBranch = main\n'
+        } > "$SANDBOX_HOME/.gitconfig"
+        chmod 600 "$SANDBOX_HOME/.gitconfig"
+    fi
+fi
+
+CARGS=(
+    --sandbox-os
+    --sandbox-read "$READ"
+    --sandbox-net "$NET"
+    --sandbox-net-port "${PORTS// /,}"
+    --sandbox-write-dir "$PROJECT_STATE"
+    --sandbox-write-dir "$SANDBOX_HOME"
+)
+
+# Opt-in: extra projects this session may write. Colon-separated so a path
+# with a space survives.
+EXTRA_PROJECTS=()
+if [[ -n "${CLIO_SANDBOX_PROJECTS:-}" ]]; then
+    IFS=':' read -r -a extra_list <<< "$CLIO_SANDBOX_PROJECTS"
+    for extra in "${extra_list[@]}"; do
+        [[ -n "$extra" ]] || continue
+        [[ -d "$extra" ]] || die "CLIO_SANDBOX_PROJECTS entry does not exist: $extra"
+        extra="$(cd "$extra" && pwd -P)"
+        [[ "$extra" == "$PROJECT" ]] && continue
+        EXTRA_PROJECTS+=("$extra")
+        CARGS+=(--sandbox-write-dir "$extra")
+    done
+fi
+
+if [[ -n "${CLIO_SANDBOX_READ_DIRS:-}" ]]; then
+    IFS=':' read -r -a read_list <<< "$CLIO_SANDBOX_READ_DIRS"
+    for extra in "${read_list[@]}"; do
+        [[ -n "$extra" ]] || continue
+        [[ -d "$extra" ]] || die "CLIO_SANDBOX_READ_DIRS entry does not exist: $extra"
+        CARGS+=(--sandbox-read-dir "$(cd "$extra" && pwd -P)")
+    done
+fi
+
+if [[ -n "${CLIO_SANDBOX_TOOLS:-}" ]]; then
+    CARGS+=(--enable "$CLIO_SANDBOX_TOOLS")
+fi
+
+# Do not inject --new when the caller already chose a session mode.
+MODE_SET=0
+for arg in "$@"; do
+    case "$arg" in
+        --new|--resume|--chat|--sessions|--list-models|--list-styles|--list-themes|--list-spinners)
+            MODE_SET=1 ;;
+    esac
+done
+[[ $MODE_SET -eq 1 ]] || CARGS+=(--new)
+
+if [[ -n "${CLIO_SANDBOX_DRY_RUN:-}" ]]; then
+    echo "project : $PROJECT"
+    [[ ${#EXTRA_PROJECTS[@]} -gt 0 ]] && echo "extra   : ${EXTRA_PROJECTS[*]}"
+    echo "state   : $PROJECT_STATE"
+    echo "home    : $SANDBOX_HOME"
+    echo "profile : $PROFILE (seed, not mounted)"
+    echo "read    : $READ"
+    echo "network : $NET (ports: $PORTS)"
+    echo "tools   : ${CLIO_SANDBOX_TOOLS:-default sandbox set}"
+    echo "command : $CLIO_SRC/clio ${CARGS[*]} $*"
+    exit 0
+fi
+
+# The sandbox child inherits a whitelist of variables, all of which this
+# script sets deliberately: HOME and the XDG roots point into the state
+# directory so a tool cache never lands in the real home, and CLIO_CONFIG_DIR
+# is the per-project state directory.
+export HOME="$SANDBOX_HOME"
+export XDG_CONFIG_HOME="$SANDBOX_HOME/.config"
+export XDG_CACHE_HOME="$SANDBOX_HOME/.cache"
+export XDG_DATA_HOME="$SANDBOX_HOME/.local/share"
+export TMPDIR=/tmp
+export CLIO_CONFIG_DIR="$PROJECT_STATE"
+
+echo "clio-sandbox: $PROJECT" >&2
+
+cd "$PROJECT"
+exec "$CLIO_SRC/clio" "${CARGS[@]}" "$@"

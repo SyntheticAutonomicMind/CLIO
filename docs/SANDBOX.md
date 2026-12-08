@@ -15,6 +15,9 @@ control:
 | **OS sandbox** | `--sandbox-os` | bubblewrap (Linux) or `sandbox-exec` (macOS) around the whole process | no |
 | **Container** | `clio-container` | Docker: only the project is mounted | yes, with Docker |
 
+`clio-sandbox` is a launcher for `--sandbox-os` with per-project state; it is
+not a fourth layer.
+
 The soft sandbox is a policy layer. It stops accidents and keeps the agent
 inside the project, but a shell command escapes it by existing: the checks
 only see the paths a tool says it will touch. The OS sandbox and the container
@@ -92,7 +95,8 @@ For a real boundary, use an OS sandbox or a container.
 
 ```bash
 clio --sandbox-os --new
-clio --sandbox-os --sandbox-net none --new
+clio --sandbox-os --sandbox-read credentials --new
+clio --sandbox-os --sandbox-write-dir ~/other-project --new
 ```
 
 `--sandbox-os` starts an operating-system sandbox around the CLIO process and
@@ -100,12 +104,16 @@ re-executes CLIO inside it. It implies `--sandbox` and it implies
 `--sandbox-os-confined`, because after the re-exec the process really is
 confined.
 
+`clio-sandbox` (next section) is the launcher for daily use: it sets up
+per-project state and the sandbox home, then hands the process to
+`--sandbox-os`. There is one sandbox implementation, not two.
+
 ### Backends
 
 | Platform | Backend | Mechanism |
 |----------|---------|-----------|
-| Linux | `bwrap` (bubblewrap) | Mount namespace, empty environment, project and CLIO config are the only writable mounts |
-| macOS | `sandbox-exec` | SBPL policy profile: writes denied outside the project, credential locations denied reads, network scoped |
+| Linux | `bwrap` (bubblewrap) | Mount namespace, empty environment, project and CLIO config are the only writable mounts, `/etc/shadow` masked |
+| macOS | `sandbox-exec` | SBPL policy profile: reads and writes allowlisted per policy, network scoped |
 
 On Linux, install bubblewrap (`apt install bubblewrap`, `dnf install
 bubblewrap`, `pacman -S bubblewrap`). On macOS, `sandbox-exec` ships with the
@@ -114,6 +122,73 @@ CLI process. For stronger isolation on macOS, use a container.
 
 `--sandbox-os` fails with a clear message when no backend is available. It is
 never silently ignored.
+
+### Read policy
+
+Reads are governed by `--sandbox-read`:
+
+| Policy | What the session may read |
+|--------|---------------------------|
+| `strict` (default) | The project, the config directory, the CLIO checkout, a fixed set of system paths, and anything passed to `--sandbox-read-dir` |
+| `credentials` | Everything except the named credential locations |
+
+`strict` is the default because a sandbox that lets a shell read
+`/etc/passwd`, `~/.ssh/id_ed25519`, or another project is not a boundary worth
+the name. Metadata reads stay open: resolving a path stats every component on
+the way down, so denying metadata makes the loader resolve the entry point
+against `/` and module loading fails before any user code runs.
+
+Allowed as data under `strict`:
+
+- The project directory and the config directory
+- The CLIO checkout the process is running from
+- `/usr`, `/bin`, `/sbin`, `/System`, `/Library`, `/dev`, `/private/tmp`,
+  the timezone database, `/opt/homebrew`, the Xcode or Command Line Tools
+  directory (Apple's `/usr/bin/git` is a shim that loads through xcrun), and
+  the interpreter's `@INC` roots
+- The TLS trust store and the name-resolution files: `/private/etc/ssl`,
+  `/private/etc/hosts`, `/private/etc/resolv.conf`, `/private/etc/localtime`,
+  `/private/etc/protocols`, `/private/etc/services`
+
+Denied under `strict`:
+
+- Everything outside that list, as data. `cat /etc/passwd` returns
+  `Operation not permitted` because `/private/etc` is not on the list and the
+  password file is not one of the individual files that are.
+- Credential locations, even when they sit inside an allowed subtree:
+  `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.docker`,
+  `~/Library/Keychains`, `/Library/Keychains`, `~/.config/gh`,
+  `~/.config/gcloud`, `~/.local/share/keyrings`, `~/.netrc`,
+  `~/.git-credentials`, `~/.npmrc`, `~/.pypirc`, and the shell histories.
+
+`credentials` is the older, weaker policy: all reads allowed, with the same
+credential locations carved back out. Use it when a session genuinely needs to
+read elsewhere and `--sandbox-read-dir` would be a list of everything.
+
+### Write boundary
+
+Writes are denied outside the project, the config directory, `/private/tmp`,
+`/dev/null`, and the controlling terminal. Two flags widen it, and both are
+repeatable:
+
+```bash
+clio --sandbox-os --sandbox-write-dir ~/project-b --new
+clio --sandbox-os --sandbox-read-dir ~/reference --new
+```
+
+`--sandbox-write-dir` adds a directory the session may write; it is also
+readable. `--sandbox-read-dir` adds a directory that is readable only. Both
+accept a path that exists - a missing path is a launch error, not a silently
+narrower sandbox.
+
+The writable set reaches the tools, not only the profile: the launcher exports
+`CLIO_SANDBOX_WRITE_DIRS`, and `file_operations`, `version_control`,
+`apply_patch`, and the `working_directory` check in `terminal_operations`
+accept a path inside any entry. The boundary the process runs inside and the
+boundary the tools believe in are the same set.
+
+Passing either flag without `--sandbox-os` prints a note on stderr; nothing is
+silently dropped.
 
 ### What the OS layer changes
 
@@ -125,19 +200,21 @@ never silently ignored.
   absent rather than denied
 - `/usr`, `/usr/local`, and `/etc` are read-only; `/bin`, `/sbin`, `/lib`,
   `/lib64` are recreated as their host symlinks or mounts
+- `/etc/shadow` and `/etc/gshadow` are masked with `/dev/null`
 - `~/.gitconfig` and `~/.config/git` are mounted read-only so commits keep
   their author identity
 - `/tmp` is a private tmpfs; `/proc` and `/dev` are minimal
-- The child starts with a cleared environment: `TERM`, locale, colour, and
-  `CLIO_*` variables (including provider API keys) are passed explicitly
+- The child starts with a cleared environment: `TERM`, locale, colour,
+  `XDG_*`, and `CLIO_*` variables (including provider API keys) are passed
+  explicitly
 
 **macOS (sandbox-exec)**
 
-- Writes are denied outside the project, the config directory,
-  `/private/tmp`, `/private/var/folders`, `/dev/null`, and the controlling tty
-- Reads are open except for credential locations: `~/.ssh`, `~/.gnupg`,
-  `~/.aws`, `~/.kube`, `~/.docker`, `~/Library/Keychains`, cloud and package
-  manager config, and shell histories
+- Writes are denied outside the project, the config directory, `/private/tmp`,
+  the per-user temp directory (Apple tooling writes its xcrun cache there
+  through `confstr`, not through `$TMPDIR`), `/dev/null`, and the controlling
+  tty
+- Reads follow `--sandbox-read` as described above
 - The pasteboard and keychain are not reachable
 - Signals reach only processes this launch created, so the agent cannot signal
   your shell or editor
@@ -148,19 +225,25 @@ never silently ignored.
 
 ```bash
 --sandbox-net none       # no sockets at all
---sandbox-net loopback   # loopback only, every port (macOS in practice)
+--sandbox-net loopback   # loopback only, every port
 --sandbox-net model      # DNS + outbound TCP to --sandbox-net-port (default)
 --sandbox-net all        # unrestricted outbound
 ```
 
 `model` is the default because it is the narrowest scope that still reaches a
-model: DNS plus outbound TCP to the configured ports, default **443, 8080,
-9090**. 443 covers hosted providers; 8080 and 9090 cover the usual local
-servers. Override with:
+model: name lookup plus outbound TCP to the configured ports, default
+**443, 8080, 9090**. 443 covers hosted providers; 8080 and 9090 cover the
+usual local servers. Override with:
 
 ```bash
 clio --sandbox-os --sandbox-net model --sandbox-net-port 443 --new
 ```
+
+The `model` scope keeps one unix socket open - mDNSResponder's - because macOS
+resolves names through the system resolver, not by opening a socket to port
+53. It also allows the SystemConfiguration services that supply resolver
+configuration. Without them every provider call fails with a DNS error that
+looks like a network problem.
 
 Two constraints are worth knowing:
 
@@ -178,8 +261,9 @@ because the OS layer is now the boundary:
 - `terminal_operations` runs. CommandAnalyzer classification still applies;
   critical-risk commands are denied when there is no interactive TTY.
 - `apply_patch` runs. Every path in a patch is resolved and refused if it
-  falls outside the project.
-- `file_operations` and `version_control` are unchanged.
+  falls outside the project or another `--sandbox-write-dir`.
+- `file_operations` and `version_control` are unchanged, with the same
+  widened boundary.
 
 Still refused, because the OS layer does not narrow them:
 
@@ -195,6 +279,90 @@ Still refused, because the OS layer does not narrow them:
 `--sandbox-os` is skipped for `--help`, `--sessions`, and the `--list-*`
 modes. They read the config directory and exit; requiring a sandbox backend to
 print a list would be a dependency for no gain.
+
+---
+
+## Per-project launcher (`clio-sandbox`)
+
+```bash
+./clio-sandbox                    # current directory, new session
+./clio-sandbox ~/project          # named project
+./clio-sandbox ~/project --resume # resume that project's last session
+```
+
+`clio-sandbox` is a launcher, not a second sandbox. It resolves the project,
+gives it its own CLIO state, sets the sandbox home, and execs
+`clio --sandbox-os`. Everything it enforces comes from the OS layer described
+above.
+
+### State layout
+
+```text
+~/.clio-sandbox/
+├── profile/                 seed copied from ~/.clio on first run; never mounted
+│   ├── config.json
+│   ├── skills.json  skill-repositories.json
+│   └── skills/  skill-cache/
+├── home/                    the sandbox's HOME (git, npm, caches)
+└── projects/
+    └── writing-7faff67f/    CLIO_CONFIG_DIR for ~/writing
+        ├── config.json      providers and aliases, copied once
+        ├── skills.json  skill-repositories.json  skills/  skill-cache/
+        ├── sessions/
+        └── projects/<uuid>/ (long-term memory, per-project data)
+```
+
+Each project gets its own config directory, so sessions, long-term memory,
+skills, and configuration overrides do not leak between projects. The
+directory name is the project's basename plus a digest of its absolute path:
+two checkouts that share a name stay separate.
+
+`config.json` is copied into a new project once and then belongs to it. Editing
+a provider in one project does not change another. Skills are copied rather
+than linked, because the sandbox can write its own state but must not be able
+to write the seed; delete the copy in a project to pick up the seed's version
+again.
+
+`$HOME` inside the sandbox is `~/.clio-sandbox/home`, and the XDG roots point
+inside it. A `.gitconfig` is seeded with `user.name` and `user.email` from the
+host so commits have an author; credential helpers and URL rewrite rules are
+deliberately not copied, because that is where tokens live.
+
+### One project by default, more on request
+
+The session may write the project directory, its own state directory, and the
+sandbox home. That is the whole list. To work across two projects in one
+session, opt in explicitly:
+
+```bash
+CLIO_SANDBOX_PROJECTS="$HOME/novel:$HOME/worldbook" ./clio-sandbox ~/novel
+```
+
+Colon-separated, each entry must exist, and every entry becomes both writable
+and readable. Everything else stays out of reach. `--sandbox-write-dir` does
+the same thing without the launcher.
+
+### Environment
+
+| Variable | Purpose | Default |
+|----------|---------|---------|
+| `CLIO_SANDBOX_STATE` | State root | `~/.clio-sandbox` |
+| `CLIO_SANDBOX_PROJECTS` | Extra writable projects, colon-separated | none |
+| `CLIO_SANDBOX_READ` | Read policy: `strict` or `credentials` | `strict` |
+| `CLIO_SANDBOX_READ_DIRS` | Extra readable directories, colon-separated | none |
+| `CLIO_SANDBOX_NET` | Network scope | `model` |
+| `CLIO_SANDBOX_PORTS` | Ports the `model` scope may reach | `443 8080 9090` |
+| `CLIO_SANDBOX_TOOLS` | Restrict the tool set (passed as `--enable`) | sandbox default set |
+| `CLIO_SANDBOX_SEED` | Directory the profile is seeded from | `~/.clio` |
+| `CLIO_SANDBOX_SRC` | CLIO checkout to run | this script's directory |
+| `CLIO_SANDBOX_DRY_RUN` | Print the plan and run nothing | unset |
+
+A dry run prints the resolved project, state directory, sandbox home, network
+scope, and the exact command line:
+
+```bash
+CLIO_SANDBOX_DRY_RUN=1 ./clio-sandbox ~/project
+```
 
 ---
 
@@ -297,7 +465,8 @@ clio: --sandbox-os-confined has no effect without --sandbox; use --sandbox-os to
 What still applies with the flag:
 
 - CommandAnalyzer classification for `terminal_operations`
-- An explicit `working_directory` outside the project is refused
+- An explicit `working_directory` outside the project (and outside any
+  `CLIO_SANDBOX_WRITE_DIRS` entry) is refused
 - Per-path containment for `apply_patch`, `file_operations`, and
   `version_control`
 - Every other sandbox restriction (network, remote, agent, MCP, plugin, code
@@ -315,7 +484,7 @@ session leaves a shell command free to read and write anywhere you can.
 | Conversational work on your own machine | `--chat` (sandboxed, restricted tools) |
 | Trusted local development | No sandbox |
 | Exploring an unfamiliar codebase | `--sandbox` |
-| Agent must edit and run inside a boundary | `--sandbox-os` |
+| Agent must edit and run inside a boundary | `clio-sandbox` or `--sandbox-os` |
 | CI or unattended automation | `clio-container` or `--sandbox-os`, never bare `--sandbox-os-confined` |
 | Maximum isolation | `clio-container` with `--network none` |
 
@@ -368,11 +537,15 @@ session may touch and asks before widening that set.
 
 1. Review changes before committing
 2. Use `--sandbox` when exploring unfamiliar code
-3. Use `--sandbox-os` when the agent needs to write and run inside a boundary
-4. Use containers for untrusted code
-5. Decide about network explicitly: `--sandbox-net` for `--sandbox-os`,
+3. Use `clio-sandbox` when the agent needs to write and run inside a boundary;
+   it gives each project its own state and a sandbox home
+4. Keep `--sandbox-read strict` unless the session genuinely needs to read
+   elsewhere; widen with `--sandbox-read-dir` rather than turning the policy
+   off
+5. Use containers for untrusted code
+6. Decide about network explicitly: `--sandbox-net` for `--sandbox-os`,
    `--network` for containers
-6. Enable secret redaction
+7. Enable secret redaction
 
 ## See also
 

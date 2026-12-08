@@ -78,7 +78,7 @@ authority - read them, do not infer from the module name.
 | `lib/CLIO/Protocols/` | Complex workflows (Puppeteer) |
 | `lib/CLIO/Providers/` | Native API provider modules (Anthropic, Google, NVIDIA, Base — 4 files) |
 | `lib/CLIO/Coordination/` | Multi-agent coordination (Broker, Client, SubAgent) |
-| `lib/CLIO/Sandbox/` | OS sandbox launch (OS: bwrap / sandbox-exec plan and re-exec) |
+| `lib/CLIO/Sandbox/` | OS sandbox launch (OS: bwrap / sandbox-exec plan and re-exec, read policy, extra writable/read-only dirs) |
 | `lib/CLIO/MCP/` | Model Context Protocol (Manager, Client, Transport::HTTP, Transport::Stdio, Auth/OAuth) |
 | `lib/CLIO/Logging/` | Structured logging (ToolLogger, ProcessStats) |
 | `lib/CLIO/Compat/` | Compatibility layers (Terminal, HTTP) |
@@ -109,6 +109,8 @@ authority - read them, do not infer from the module name.
 **Key Files:**
 
 - `clio` - Main executable
+- `clio-sandbox` - Launcher: `--sandbox-os` with per-project state and a sandbox `$HOME`
+- `clio-container` - Launcher: CLIO in Docker with only the project mounted
 - `lib/CLIO/Core/WorkflowOrchestrator.pm` - Tool orchestration, message array construction, role-based history push
 - `lib/CLIO/Core/APIManager.pm` - AI provider integration
 - `lib/CLIO/UI/Chat.pm` - Terminal interface

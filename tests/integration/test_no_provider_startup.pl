@@ -68,6 +68,7 @@ subtest 'clio starts successfully with no provider' => sub {
         ['--input', 'test', '--exit'],
         {
             HOME    => $tmpdir,
+            CLIO_CONFIG_DIR => $clio_dir,
             NO_COLOR => '1',
         },
     );
@@ -94,6 +95,11 @@ subtest 'no false positive: provider configured does not trigger no-provider pat
         ['--input', 'test', '--exit'],
         {
             HOME    => $tmpdir,
+            # The harness sets CLIO_CONFIG_DIR to keep runs off the real
+            # config, and it now takes effect. Point it at the temp config
+            # this subtest wrote, or the configured provider below is never
+            # seen.
+            CLIO_CONFIG_DIR => $clio_dir,
             NO_COLOR => '1',
         },
     );

@@ -86,14 +86,35 @@ sub init {
         $CONFIG_DIR = $BASE_DIR;
         return;
     }
-    
+
+    # Retrieve the script directory here: the CLIO_CONFIG_DIR branch below
+    # needs it for BASE_DIR, and so does the development-mode check.
+    my $script_dir = $FindBin::RealBin || $FindBin::Bin;
+
+    # Priority 3: CLIO_CONFIG_DIR - an explicit state directory that does not
+    # move the install. Sandbox launchers, containers, and the test harness
+    # set it so a session keeps its own config, sessions, and memory without
+    # touching ~/.clio. It has to be consulted before the HOME fallback:
+    # ~/.clio is a default, this is a request, and the state directory is
+    # derived from HOME - which a sandbox deliberately points elsewhere.
+    if (defined $ENV{CLIO_CONFIG_DIR} && length $ENV{CLIO_CONFIG_DIR}) {
+        my $dir = $ENV{CLIO_CONFIG_DIR};
+        if (!-d $dir) {
+            make_path($dir, { mode => 0700 })
+                or croak "Cannot create config directory $dir: $!";
+        }
+        $BASE_DIR   = $script_dir;
+        $CONFIG_DIR = $dir;
+        log_debug('PathResolver', "Config directory from CLIO_CONFIG_DIR: $dir");
+        return;
+    }
+
     # Priority 3: Check if running from development directory
     # (has lib/ and .clio/ subdirectories)
     # Use RealBin (resolves symlinks) so that an installed clio invoked via
     # a symlink (e.g. ~/.local/bin/clio -> ~/.local/clio/clio) still resolves
     # to the real directory that contains lib/ and skills/. Fall back to Bin
     # for environments where RealBin is not populated (e.g. perl -e).
-    my $script_dir = $FindBin::RealBin || $FindBin::Bin;
     if (-d "$script_dir/lib" && -d "$script_dir/.clio") {
         # Development mode - use script directory for base (lib/ access)
         # CONFIG_DIR always goes to HOME for global config (API keys, provider)

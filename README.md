@@ -31,7 +31,7 @@ Here's the concrete list - things that happen when you use CLIO:
 - **Runs across your fleet.** SSH into any machine, deploy CLIO, run a task, get results back in your local session. Or deploy across your entire fleet in parallel.
 - **Integrates with terminals.** Live agent output in tmux, GNU Screen, or Zellij panes. Auto-detected - works without them too.
 - **Stays private by design.** Secret redaction strips API keys, tokens, and passwords from AI context before they reach the model. File access outside the project directory needs your approval. Invisible Unicode characters that could hide prompt injections are filtered automatically.
-- **Sandboxes when needed.** `--sandbox` blocks web, remote, and agent access and restricts file operations to the project directory. `--sandbox-os` adds a real OS boundary (bubblewrap or `sandbox-exec`) around the whole process. For container isolation, `clio-container` runs CLIO in Docker with `--cap-drop ALL`.
+- **Sandboxes when needed.** `--sandbox` blocks web, remote, and agent access and restricts file operations to the project directory. `--sandbox-os` adds a real OS boundary (bubblewrap or `sandbox-exec`) around the whole process, with reads allowlisted so a shell inside it cannot read `/etc/passwd` or your home directory. `clio-sandbox` launches that boundary with per-project state. For container isolation, `clio-container` runs CLIO in Docker with `--cap-drop ALL`.
 - **Builds itself.** CLIO has been maintaining its own codebase, ALICE, and SAM through AI-assisted development since v20260119.1.
 
 ### Tools Available by Default
@@ -140,6 +140,7 @@ clio --resume                 # Resume last session
 clio --debug                  # Debug mode
 clio --sandbox                # Restrict to project directory only
 clio --sandbox-os             # Run inside an OS sandbox (bwrap / sandbox-exec)
+./clio-sandbox ~/project      # OS sandbox with per-project state
 clio --enable file_operations # Allowlist specific tools
 clio --disable web_operations # Block specific tools
 ```
@@ -158,7 +159,7 @@ Defense in depth - these layers apply regardless of provider:
 - **Command analysis** - shell commands are classified by risk level (network, credential access, destructive) and require your approval for high-risk operations
 - **Path authorization** - file access outside the project directory needs your permission
 - **Invisible character filtering** - Unicode prompt injection is blocked automatically
-- **Sandbox mode** - `--sandbox` blocks web, remote, and agent access, restricts files to the project directory; `--sandbox-os` adds a bubblewrap or `sandbox-exec` boundary around the process
+- **Sandbox mode** - `--sandbox` blocks web, remote, and agent access, restricts files to the project directory; `--sandbox-os` adds a bubblewrap or `sandbox-exec` boundary around the process; `clio-sandbox` launches it with per-project state
 - **Container isolation** - `clio-container` runs CLIO inside Docker with dropped capabilities
 
 See [docs/SECURITY.md](docs/SECURITY.md) and [docs/SANDBOX.md](docs/SANDBOX.md).

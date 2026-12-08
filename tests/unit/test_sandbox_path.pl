@@ -86,4 +86,24 @@ SKIP: {
 my $resolved = resolve_path(File::Spec->catdir($project, 'sub', 'x'), $project);
 is(path_within($resolved, resolve_path($project)), 1, 'resolved path is inside the resolved project');
 
+# Multiple boundaries. A session that opted into a second project is allowed
+# to write there, and still refused everywhere else.
+my $second = File::Temp::tempdir(CLEANUP => 1);
+my $second_real = Cwd::abs_path($second) || $second;
+
+my $multi = containment(File::Spec->catfile($second, 'file.txt'), [ $project, $second ]);
+ok($multi->{allowed}, 'a path in a second boundary is allowed');
+ok(!containment(File::Spec->catfile($outside, 'file.txt'), [ $project, $second ])->{allowed},
+   'a path outside every boundary is refused');
+
+# The OS sandbox launcher exports the writable set it mounted; the tool
+# checks add it to the boundary so the two cannot disagree.
+{
+    local $ENV{CLIO_SANDBOX_WRITE_DIRS} = $second_real;
+    ok(containment(File::Spec->catfile($second_real, 'file.txt'), $project)->{allowed},
+       'CLIO_SANDBOX_WRITE_DIRS widens the boundary');
+    ok(!containment(File::Spec->catfile($outside, 'file.txt'), $project)->{allowed},
+       'CLIO_SANDBOX_WRITE_DIRS does not widen past its entries');
+}
+
 done_testing();

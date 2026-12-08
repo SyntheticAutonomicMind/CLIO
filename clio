@@ -92,6 +92,9 @@ OPTIONS:
     --sandbox-os-confined     Allow write tools under --sandbox (only when an OS sandbox confines this process)
     --sandbox-os       Run inside an OS sandbox (bubblewrap or sandbox-exec) and enable --sandbox
     --sandbox-net <s>  Network scope for --sandbox-os: none, loopback, model (default), all
+    --sandbox-read <p> Read policy for --sandbox-os: strict (default) or credentials
+    --sandbox-write-dir <p> Extra directory the --sandbox-os session may write (repeatable)
+    --sandbox-read-dir <p>  Extra directory the --sandbox-os session may read (repeatable)
     --sandbox-net-port <p>  Ports the model scope may reach (default: 443,8080,9090)
     --chat             Chat mode: conversational AI with a restricted tool set (sandboxed)
     --config <path>    Use custom config directory (for isolated testing)
@@ -127,6 +130,8 @@ EXAMPLES:
     clio --incognito --new        # Fresh audit without project knowledge
     clio --sandbox --sandbox-os-confined --new  # Write tools inside an OS sandbox
     clio --sandbox-os --new       # OS-sandbox this session (bwrap / sandbox-exec)
+    clio --sandbox-os --sandbox-write-dir ~/other --new  # Two writable projects, one session
+    clio --sandbox-os --sandbox-read credentials --new   # Reads open except credential paths
     clio --chat --new             # Conversational chat mode (sandboxed)
     clio --chat --enable none --prompt pirate --incognito  # Persona chat, nothing written
     clio --config /tmp/clio-test  # Use isolated config for testing
@@ -162,6 +167,9 @@ HELP
     my $want_os = 0;
     my $net     = 'model';
     my $ports;
+    my $read_policy = 'strict';
+    my $read_policy_set = 0;
+    my (@extra_write, @extra_read);
     my @child_args;
 
     for (my $i = 0; $i < @ARGV; $i++) {
@@ -177,6 +185,22 @@ HELP
         }
         if ($arg eq '--sandbox-net-port' && defined $ARGV[$i+1]) {
             $ports = $ARGV[$i+1];
+            $i++;
+            next;
+        }
+        if ($arg eq '--sandbox-read' && defined $ARGV[$i+1]) {
+            $read_policy = $ARGV[$i+1];
+            $read_policy_set = 1;
+            $i++;
+            next;
+        }
+        if ($arg eq '--sandbox-write-dir' && defined $ARGV[$i+1]) {
+            push @extra_write, $ARGV[$i+1];
+            $i++;
+            next;
+        }
+        if ($arg eq '--sandbox-read-dir' && defined $ARGV[$i+1]) {
+            push @extra_read, $ARGV[$i+1];
             $i++;
             next;
         }
@@ -207,6 +231,13 @@ HELP
 
             my @args = (@child_args, '--sandbox', '--sandbox-os-confined');
 
+            # The confined process enforces the same writable set its tools
+            # check against; the profile is the boundary, this is how the
+            # tools agree with it about where that boundary is.
+            if (@extra_write) {
+                $ENV{CLIO_SANDBOX_WRITE_DIRS} = join(':', @extra_write);
+            }
+
             CLIO::Sandbox::OS->exec_sandboxed(
                 project    => $project,
                 config_dir => CLIO::Util::PathResolver::get_config_dir(),
@@ -216,6 +247,9 @@ HELP
                 args       => \@args,
                 net        => $net,
                 ports      => $ports,
+                writable   => \@extra_write,
+                readonly   => \@extra_read,
+                read_policy => $read_policy,
             );
 
             1;
@@ -229,6 +263,10 @@ HELP
     }
     elsif ($want_os) {
         log_debug('Main', '--sandbox-os skipped: informational mode needs no OS sandbox');
+    }
+    elsif ($read_policy_set || @extra_write || @extra_read) {
+        print STDERR "clio: --sandbox-read, --sandbox-write-dir, and --sandbox-read-dir only "
+            . "apply to --sandbox-os; use --sandbox-os to run inside an OS sandbox\n";
     }
 }
 

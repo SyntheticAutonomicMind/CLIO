@@ -1611,7 +1611,8 @@ boundary: paths outside it are refused outright rather than approved.
 
 Configuration options:
 - **Sandbox mode** - Blocks web/remote/agent/MCP access, restricts file operations to the working directory
-- **OS sandbox** - `--sandbox-os` adds a bubblewrap or `sandbox-exec` boundary around the whole process
+- **OS sandbox** - `--sandbox-os` adds a bubblewrap or `sandbox-exec` boundary around the whole process, with reads allowlisted by default
+- **Per-project launcher** - `clio-sandbox` runs that boundary with per-project state, a sandbox `$HOME`, and opt-in extra projects
 - **Auto-approve** - Allow all paths (default for convenience)
 - **Per-path rules** - Allow or deny specific paths
 

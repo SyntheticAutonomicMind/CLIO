@@ -158,13 +158,17 @@ sub _normalize {
 
 Arguments:
 - $path: Path to check
-- $project_dir: Boundary directory (default: cwd)
+- $project_dir: Boundary directory, or arrayref of boundary directories
+  (default: cwd). When an arrayref is not given, C<CLIO_SANDBOX_WRITE_DIRS>
+  (colon-separated) adds boundaries: the OS sandbox launcher exports the
+  paths it mounted writable, and the tool checks have to agree with the
+  boundary the process actually runs inside.
 - $base: Directory a relative C<$path> resolves against (optional, default: C<$project_dir>)
 
 Returns: Hashref with
 - allowed: 1 when the path resolves inside the boundary
 - resolved: The resolved path (undef when resolution failed)
-- project: The resolved boundary
+- project: The resolved boundary that matched
 - error: Message to return to the model when C<allowed> is false
 
 A path that cannot be resolved is denied. Treating an unresolvable path as
@@ -176,40 +180,59 @@ a write out of the project.
 sub containment {
     my ($path, $project_dir, $base) = @_;
 
-    $project_dir = Cwd::getcwd() unless defined $project_dir && length $project_dir;
+    my @given = ref($project_dir) eq 'ARRAY'
+        ? @$project_dir
+        : (defined $project_dir && length $project_dir ? $project_dir : Cwd::getcwd());
 
-    my $project = resolve_path($project_dir);
-    unless (defined $project) {
+    # The OS sandbox launcher exports every path it mounted writable. Adding
+    # them here keeps the accident guard (the agent should not wander out of
+    # its session) consistent with the real boundary (an extra project the
+    # operator opted into is inside it).
+    if (ref($project_dir) ne 'ARRAY' && defined $ENV{CLIO_SANDBOX_WRITE_DIRS}) {
+        push @given, grep { length } split(/:/, $ENV{CLIO_SANDBOX_WRITE_DIRS});
+    }
+
+    my %seen;
+    my @boundaries = grep { !$seen{$_}++ } @given;
+
+    my @resolved_boundaries;
+    for my $dir (@boundaries) {
+        my $resolved = resolve_path($dir);
         return {
             allowed  => 0,
             resolved => undef,
             project  => undef,
-            error    => "Sandbox mode: cannot resolve project directory '$project_dir'.",
-        };
+            error    => "Sandbox mode: cannot resolve project directory '$dir'.",
+        } unless defined $resolved;
+        push @resolved_boundaries, $resolved;
     }
 
-    my $resolved = resolve_path($path, defined $base ? $base : $project);
+    my $default_base = $resolved_boundaries[0];
+    my $resolved = resolve_path($path, defined $base ? $base : $default_base);
     unless (defined $resolved) {
         return {
             allowed  => 0,
             resolved => undef,
-            project  => $project,
-            error    => "Sandbox mode: Access denied to '$path' - the path could not be resolved inside project directory '$project'",
+            project  => $default_base,
+            error    => "Sandbox mode: Access denied to '$path' - the path could not be resolved inside project directory '$default_base'",
+        };
+    }
+
+    for my $boundary (@resolved_boundaries) {
+        next unless path_within($resolved, $boundary);
+        return {
+            allowed  => 1,
+            resolved => $resolved,
+            project  => $boundary,
+            error    => undef,
         };
     }
 
     return {
-        allowed  => 1,
-        resolved => $resolved,
-        project  => $project,
-        error    => undef,
-    } if path_within($resolved, $project);
-
-    return {
         allowed  => 0,
         resolved => $resolved,
-        project  => $project,
-        error    => "Sandbox mode: Access denied to '$path' - path resolves outside project directory '$project'",
+        project  => $default_base,
+        error    => "Sandbox mode: Access denied to '$path' - path resolves outside project directory '$default_base'",
     };
 }
 
