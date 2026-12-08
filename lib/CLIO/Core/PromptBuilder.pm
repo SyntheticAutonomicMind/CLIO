@@ -53,6 +53,8 @@ sub new {
         mcp_manager     => $opts{mcp_manager},
         prompt_override => $opts{prompt_override},  # --prompt: system prompt name override
         enable_tools    => $opts{enable_tools},     # Tool allowlist (for --chat mode)
+        sandbox         => $opts{sandbox} // 0,     # Sandbox mode: project directory is the boundary
+        sandbox_os_confined => $opts{sandbox_os_confined} // 0,  # Process is OS-confined (write tools live)
         enable_subagents => $opts{enable_subagents} // 1,  # Sub-agent spawning feature flag
         auto_discover_skills => $opts{auto_discover_skills} // 1,  # Skill auto-discovery
         auto_create_skills => $opts{auto_create_skills} // 1,  # Auto-skill creation prompt section
@@ -190,6 +192,15 @@ sub build_system_prompt {
         $base_prompt .= "\n\n$tools_section";
     }
 
+    # Sandbox section. The tool list above already excludes what the sandbox
+    # blocks; this states the boundary and the fact that a refusal is final,
+    # so the model does not spend turns hunting for another spelling of the
+    # same path.
+    my $sandbox_section = $self->generate_sandbox_section();
+    if ($sandbox_section) {
+        $base_prompt .= "\n\n$sandbox_section";
+    }
+
     # Insert skills catalog (auto-discovery) after tools section when enabled
     my $skills_section = $self->generate_skills_section();
     if ($skills_section) {
@@ -258,6 +269,45 @@ sub clear_prompt_cache {
     delete $self->{_tools_section_cache};
     delete $self->{_skills_section_cache};
     log_debug('PromptBuilder', "System prompt cache invalidated");
+}
+
+=head2 generate_sandbox_section
+
+Describe the sandbox boundary to the model.
+
+The tool list is already filtered to what the sandbox will actually run, so
+this section states the boundary itself and that a refusal is final. Without
+it the model treats a path refusal as a spelling problem and retries the same
+path in two more forms before giving up.
+
+Returns: Markdown text, or an empty string when sandbox mode is off.
+
+=cut
+
+sub generate_sandbox_section {
+    my ($self) = @_;
+
+    return '' unless $self->{sandbox};
+
+    my $section = "## Sandbox\n\n";
+    $section .= "This session is confined to the project directory. Reads and writes outside it are "
+              . "refused, and a refusal is final - do not retry the same path in another spelling.\n\n";
+
+    if ($self->{sandbox_os_confined}) {
+        $section .= "- `terminal_operations` and `apply_patch` are available inside the confinement. "
+                  . "Commands run inside the same sandbox as this process: the project and the "
+                  . "temporary directories are writable, the rest of the machine is not.\n";
+        $section .= "- `apply_patch` refuses any hunk whose path resolves outside the project.\n";
+    }
+    else {
+        $section .= "- Shell commands and `apply_patch` are unavailable in this session. Use the file "
+                  . "tools and version control instead.\n";
+    }
+
+    $section .= "- Network, remote, sub-agent, MCP, and plugin tools are unavailable.\n";
+    $section .= "- The tool list above is the complete set. A tool that is absent is not callable.\n";
+
+    return $section;
 }
 
 =head2 generate_tools_section

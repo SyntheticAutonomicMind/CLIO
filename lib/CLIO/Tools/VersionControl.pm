@@ -15,6 +15,7 @@ use Cwd qw(getcwd abs_path);
 use File::Spec ();
 use File::Temp qw(tempfile);
 use CLIO::Util::PathResolver qw(expand_tilde);
+use CLIO::Security::SandboxPath qw(containment);
 use CLIO::Util::JSON qw(decode_json encode_json);
 use POSIX qw(WNOHANG _exit);
 use Time::HiRes ();
@@ -1077,43 +1078,20 @@ sub _resolve_worktree_branch {
 
 sub _check_sandbox_path {
     my ($self, $path, $context) = @_;
-    
+
     # Get project directory
     my $project_dir = getcwd();
     if ($context->{session} && $context->{session}->{state}) {
         my $session_wd = $context->{session}->{state}->{working_directory};
         $project_dir = $session_wd if $session_wd;
     }
-    $project_dir = abs_path($project_dir) || $project_dir;
-    
-    # Expand tilde
-    $path = expand_tilde($path);
-    
-    # Resolve path
-    my $resolved_path;
-    if ($path =~ m{^/}) {
-        $resolved_path = abs_path($path) || $path;
-    } else {
-        my $full_path = File::Spec->rel2abs($path, $project_dir);
-        $resolved_path = abs_path($full_path) || $full_path;
-    }
-    
-    # Normalize paths
-    $project_dir =~ s{/+$}{};
-    $resolved_path =~ s{/+$}{};
-    
-    # Check containment
-    my $is_inside = ($resolved_path eq $project_dir) ||
-                    ($resolved_path =~ /^\Q$project_dir\E\//);
-    
-    if ($is_inside) {
-        return { allowed => 1 };
-    }
-    
-    return {
-        allowed => 0,
-        error => "Sandbox mode: Access denied to '$path' - path is outside project directory '$project_dir'",
-    };
+
+    # Repository paths are relative to the current directory, which is how git
+    # itself resolves them. Containment is still measured against the project.
+    my $check = containment($path, $project_dir, getcwd());
+    return { allowed => 1 } if $check->{allowed};
+
+    return { allowed => 0, error => $check->{error} };
 }
 
 sub _is_git_repo {

@@ -14,6 +14,7 @@ use File::Path qw(make_path);
 use File::Basename qw(dirname);
 use CLIO::Util::JSON qw(encode_json);
 use CLIO::Util::PathResolver qw(strip_path_quotes expand_tilde);
+use CLIO::Security::SandboxPath qw(containment);
 use Cwd qw(abs_path getcwd);
 use CLIO::Core::Logger qw(log_debug log_warning);
 use parent 'CLIO::Tools::Tool';
@@ -152,31 +153,19 @@ sub _check_sandbox_path {
     if ($context->{session} && $context->{session}->{state}) {
         $project_dir = $context->{session}->{state}->{working_directory};
     }
-    $project_dir //= $context->{session}->{working_directory} // getcwd();
+    if ($context->{session} && !defined $project_dir) {
+        $project_dir = $context->{session}->{working_directory};
+    }
+    $project_dir //= $self->{session_dir};
     $project_dir //= $self->{base_dir};
+    $project_dir = getcwd() unless defined $project_dir && length $project_dir;
 
-    $project_dir = abs_path($project_dir) || File::Spec->rel2abs($project_dir);
-
-    $path = expand_tilde($path);
-    my $resolved_path;
-    if ($path =~ m{^/}) {
-        $resolved_path = abs_path($path) || $path;
-    } else {
-        $resolved_path = abs_path(File::Spec->rel2abs($path, $project_dir))
-            || File::Spec->rel2abs($path, $project_dir);
-    }
-
-    $project_dir =~ s{/+$}{};
-    $resolved_path =~ s{/+$}{};
-
-    my $is_inside = ($resolved_path eq $project_dir) ||
-                    ($resolved_path =~ /^\Q$project_dir\E\//);
-
-    if ($is_inside) {
-        return (1, undef);
-    }
-
-    return (0, "Sandbox mode: Access denied to '$path' - path resolves outside project directory '$project_dir'");
+    # Hunk paths are relative to base_dir, which is where the write lands.
+    # Resolution follows symlinks through the deepest existing ancestor so a
+    # symlinked directory inside the project cannot carry a hunk outside it.
+    my $check = containment($path, $project_dir, $self->{base_dir});
+    return (1, undef) if $check->{allowed};
+    return (0, $check->{error});
 }
 
 =head2 _check_write_authorization

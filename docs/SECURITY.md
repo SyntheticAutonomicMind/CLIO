@@ -337,10 +337,13 @@ Security checks on outbound HTTP requests made via the `fetch_url` operation.
 
 ## Layer 6: Sandbox Mode
 
-**Flag:** `--sandbox`
+**Flags:** `--sandbox`, `--sandbox-os`, `--sandbox-os-confined`,
+`--sandbox-net`
 
-Restricts the agent to the project directory. See [SANDBOX.md](SANDBOX.md) for
-full details including container isolation.
+`--sandbox` restricts the agent to the project directory with CLIO's own path
+checks. `--sandbox-os` adds an operating-system sandbox around the whole
+process and re-executes CLIO inside it. See [SANDBOX.md](SANDBOX.md) for the
+full comparison, including container isolation.
 
 ### Usage
 
@@ -350,6 +353,12 @@ clio --sandbox --new
 
 # Resume session with sandbox enabled
 clio --sandbox --resume
+
+# Start an OS sandbox (bubblewrap on Linux, sandbox-exec on macOS)
+clio --sandbox-os --new
+
+# OS sandbox with no network at all
+clio --sandbox-os --sandbox-net none --new
 ```
 
 ### Tool Restrictions
@@ -362,16 +371,39 @@ clio --sandbox --resume
 | `web_operations` | Blocked entirely |
 | `remote_execution` | Blocked entirely |
 | `agent_operations` | Blocked entirely |
+| `code_intelligence` | Blocked entirely |
 | `mcp_*` tools | Blocked entirely |
 | `plugin_*` tools | Blocked entirely |
 | `version_control` | Repository path must be within project |
+| `memory_operations`, `todo_operations`, `interact` | Unaffected |
+
+Blocked tools are not registered and not advertised: the model's tool list is
+the set it can actually call.
+
+### OS Sandbox
+
+`--sandbox-os` is the boundary the soft sandbox cannot be. It starts a
+bubblewrap mount namespace (Linux) or a `sandbox-exec` profile (macOS) and
+re-executes CLIO inside it, so `--sandbox-os-confined` describes a fact rather
+than an assumption.
+
+| Property | Linux (bwrap) | macOS (sandbox-exec) |
+|----------|---------------|----------------------|
+| Writable paths | project + CLIO config | project + config + temp dirs |
+| `$HOME` | not mounted | readable except credential locations |
+| Credentials | absent | `~/.ssh`, `~/.gnupg`, `~/.aws`, keychains, etc. denied |
+| Network | shared unless `--sandbox-net none` | per scope: none, loopback, model, all |
+| Signals | namespace-isolated | only processes this launch created |
+
+`--sandbox-net model` (the default) allows DNS and outbound TCP to the
+configured ports, default 443, 8080, and 9090.
 
 ### Error Messages
 
 When the agent tries to access a path outside the project:
 
 ```text
-Sandbox mode: Access denied to '/etc/passwd' - path is outside project directory '/home/user/myproject'
+Sandbox mode: Access denied to '/etc/passwd' - path resolves outside project directory '/home/user/myproject'
 ```
 
 When remote execution is attempted:
@@ -428,14 +460,19 @@ The --sandbox flag blocks all MCP operations. This is a security feature to prev
 
 ### Limitations
 
-**Important:** The soft sandbox restricts terminal operations but cannot fully prevent
-all shell-based access. Commands go through CommandAnalyzer (Layer 4) which flags network
-access, credential reading, and other risky intents - but determined code can find
-creative paths.
+**The soft sandbox prevents accidental access, but it is not a boundary.** A
+shell command is refused outright rather than analyzed, because no path check
+can contain one. `--sandbox-os` and `clio-container` are the boundaries: an OS
+layer bounds the process regardless of what the agent asks it to do.
 
-**The soft sandbox prevents accidental access and prompts on risky commands, but is not
-a hard security boundary.** For untrusted code or maximum security, use container isolation
-(`clio-container`).
+Two soft-sandbox paths intentionally leave the project:
+
+- `memory_operations` and `todo_operations` write CLIO state under the config
+  directory
+- `skill_create` with `scope: user` writes prompt content to `~/.clio/skills`,
+  which persists into later sessions
+
+For untrusted code, use `--sandbox-os` or `clio-container`.
 
 ---
 

@@ -288,6 +288,8 @@ sub new {
         mcp_manager     => $self->{mcp_manager},
         prompt_override => $self->{prompt_override},
         enable_tools    => $self->{enable_tools},  # Tool allowlist (for --chat mode)
+        sandbox         => ($self->{config} && $self->{config}->get('sandbox')) ? 1 : 0,
+        sandbox_os_confined => ($self->{config} && $self->{config}->get('sandbox_os_confined')) ? 1 : 0,
         enable_subagents => $enable_subagents,
         auto_discover_skills => $auto_discover_skills,
         show_thinking   => $show_thinking,
@@ -533,6 +535,19 @@ sub _register_default_tools {
     # and wrong the moment a tool is added. Resolved in new() as no_tools.
     my $no_tools = $self->{no_tools};
 
+    # Under sandbox mode these tools answer every call with a refusal, so
+    # registering them advertises capability the session does not have - the
+    # system prompt tells the model that a listed tool can be used. Filtering
+    # at registration is what --enable/--disable already does, and it keeps
+    # the prompt and the wire honest about the sandbox.
+    my %sandbox_blocked;
+    if ($self->{config} && $self->{config}->get('sandbox')) {
+        %sandbox_blocked = map { $_ => 1 }
+            qw(web_operations remote_execution agent_operations code_intelligence);
+        log_debug('WorkflowOrchestrator',
+            'Sandbox: not registering ' . join(', ', sort keys %sandbox_blocked));
+    }
+
     if ($enable_str) {
         %enabled_set = map { $_ => 1 } split(/\s*,\s*/, $enable_str);
         log_debug('WorkflowOrchestrator', "Tool allowlist: " . join(', ', sort keys %enabled_set));
@@ -546,6 +561,10 @@ sub _register_default_tools {
     my $should_register = sub {
         my ($tool_name) = @_;
         return 0 if $no_tools;
+        if ($sandbox_blocked{$tool_name}) {
+            log_debug('WorkflowOrchestrator', "Skipped $tool_name: blocked by sandbox mode");
+            return 0;
+        }
         if (%enabled_set) {
             return $enabled_set{$tool_name} ? 1 : 0;
         }
@@ -1761,7 +1780,15 @@ sub _build_tools_for_api {
 
     my $tools = $self->{tool_registry}->get_tool_definitions();
 
-    if ($self->{mcp_manager}) {
+    # MCP and plugin tools execute processes outside CLIO's path checks, and
+    # both bridges refuse every call in sandbox mode. Publishing their
+    # definitions would offer the model tools it cannot use.
+    my $sandbox = ($self->{config} && $self->{config}->get('sandbox')) ? 1 : 0;
+    if ($sandbox) {
+        log_debug('WorkflowOrchestrator', 'Sandbox: omitting MCP and plugin tool definitions');
+    }
+
+    if ($self->{mcp_manager} && !$sandbox) {
         eval {
             require CLIO::Tools::MCPBridge;
             my $mcp_defs = CLIO::Tools::MCPBridge->generate_tool_definitions($self->{mcp_manager});
@@ -1782,7 +1809,7 @@ sub _build_tools_for_api {
         log_warning('WorkflowOrchestrator', "MCP tool definition error: $@") if $@;
     }
 
-    if ($self->{plugin_manager}) {
+    if ($self->{plugin_manager} && !$sandbox) {
         eval {
             require CLIO::Tools::PluginBridge;
             my $plugin_defs = CLIO::Tools::PluginBridge->generate_tool_definitions($self->{plugin_manager});

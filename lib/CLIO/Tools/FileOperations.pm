@@ -15,6 +15,7 @@ use parent 'CLIO::Tools::Tool';
 use File::Spec;
 use File::Basename;
 use CLIO::Util::PathResolver qw(expand_tilde strip_path_quotes);
+use CLIO::Security::SandboxPath qw(containment);
 use File::Path qw(make_path);
 use Cwd qw(abs_path getcwd);
 use Encode qw(decode);
@@ -704,59 +705,35 @@ sub _has_null_bytes {
 
 sub _check_sandbox {
     my ($self, $path, $context) = @_;
-    
+
     # Check if sandbox mode is enabled
-    my $config = $context->{config};
+    my $config = $context && $context->{config};
     return { allowed => 1 } unless $config;
-    
+
     my $sandbox_enabled = $config->get('sandbox');
     return { allowed => 1 } unless $sandbox_enabled;
-    
+
     # Get project directory from session state (NOT getcwd() which can differ)
     my $project_dir;
     if ($context->{session} && $context->{session}->{state}) {
         $project_dir = $context->{session}->{state}->{working_directory};
     }
-    
+
     # Fallback to getcwd if no session working_directory
     $project_dir //= getcwd();
-    
-    # Resolve project directory to absolute path
-    $project_dir = abs_path($project_dir) || $project_dir;
-    
-    $path = expand_tilde($path);
-    
-    # Resolve path to absolute - handle relative paths
-    my $resolved_path;
-    if ($path =~ m{^/}) {
-        # Absolute path
-        $resolved_path = abs_path($path) || $path;
-    } else {
-        # Relative path - resolve against project directory
-        my $full_path = File::Spec->rel2abs($path, $project_dir);
-        $resolved_path = abs_path($full_path) || $full_path;
-    }
-    
-    # Normalize paths for comparison (ensure trailing slash handling)
-    $project_dir =~ s{/+$}{};
-    $resolved_path =~ s{/+$}{};
-    
-    # Check if path is inside project directory
-    # Path is allowed if it equals project_dir OR starts with project_dir/
-    my $is_inside = ($resolved_path eq $project_dir) ||
-                    ($resolved_path =~ /^\Q$project_dir\E\//);
-    
-    if ($is_inside) {
-        log_debug('FileOp', "Sandbox: allowed path $resolved_path (inside $project_dir)");
+
+    # Resolution follows symlinks through the deepest existing ancestor.
+    # Comparing the lexical path let a symlinked directory inside the
+    # project carry a write to its target outside the project.
+    my $check = containment($path, $project_dir);
+
+    if ($check->{allowed}) {
+        log_debug('FileOp', "Sandbox: allowed path $check->{resolved} (inside $check->{project})");
         return { allowed => 1 };
     }
-    
-    log_debug('FileOp', "Sandbox: BLOCKED path $resolved_path (outside $project_dir)");
-    
-    return {
-        allowed => 0,
-        error => "Sandbox mode: Access denied to '$path' - path is outside project directory '$project_dir'",
-    };
+
+    log_debug('FileOp', "Sandbox: BLOCKED path '$path' (outside $check->{project})");
+    return { allowed => 0, error => $check->{error} };
 }
 
 #
@@ -1877,7 +1854,17 @@ sub _semantic_search_hybrid {
         is_regex => 1,
         max_results => 0,  # No limit — semantic_search ranks the pool via top_k below
     }, $context);
-    
+
+    # A sandbox denial from grep_search must reach the model. Reporting
+    # "no files matched" instead tells it the code does not exist, so it
+    # retries other scopes instead of leaving the boundary alone.
+    unless ($grep_result->{success}) {
+        return $self->error_result(
+            $grep_result->{error} || 'Search failed',
+            action_description => "semantic search denied for scope '$directory'",
+        );
+    }
+
     my %file_scores = ();  # file => score
     my %file_matches = ();  # file => array of match lines
     

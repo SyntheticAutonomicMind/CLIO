@@ -78,6 +78,7 @@ authority - read them, do not infer from the module name.
 | `lib/CLIO/Protocols/` | Complex workflows (Puppeteer) |
 | `lib/CLIO/Providers/` | Native API provider modules (Anthropic, Google, NVIDIA, Base — 4 files) |
 | `lib/CLIO/Coordination/` | Multi-agent coordination (Broker, Client, SubAgent) |
+| `lib/CLIO/Sandbox/` | OS sandbox launch (OS: bwrap / sandbox-exec plan and re-exec) |
 | `lib/CLIO/MCP/` | Model Context Protocol (Manager, Client, Transport::HTTP, Transport::Stdio, Auth/OAuth) |
 | `lib/CLIO/Logging/` | Structured logging (ToolLogger, ProcessStats) |
 | `lib/CLIO/Compat/` | Compatibility layers (Terminal, HTTP) |
@@ -235,7 +236,8 @@ If the system handles the condition (retry, reroute, fallback), use `log_debug`,
 | `CLIO::MCP::` | Model Context Protocol | Manager, Client, Transport::Stdio, Transport::HTTP, Auth::OAuth |
 | `CLIO::Profile::` | User profiling | Analyzer, Manager |
 | `CLIO::Protocols::` | Complex workflows | Puppeteer |
-| `CLIO::Security::` | Auth/authz | Auth, Authz, AuthorizationRelay, CommandAnalyzer, Consent, GrantStore, InvisibleCharFilter, PathAuthorizer, SecretRedactor |
+| `CLIO::Security::` | Auth/authz | Auth, Authz, AuthorizationRelay, CommandAnalyzer, Consent, GrantStore, InvisibleCharFilter, PathAuthorizer, SandboxPath, SecretRedactor |
+| `CLIO::Sandbox::` | OS sandboxing | OS (bubblewrap and sandbox-exec launch, network scopes) |
 | `CLIO::Logging::` | Structured logging | ToolLogger, ProcessStats |
 | `CLIO::Compat::` | Compatibility | Terminal (ReadKey, ReadMode), HTTP |
 | `CLIO::Util::` | Utilities | PathResolver, TextSanitizer, JSON, JSONRepair, YAML, ImageAttachment, ImageDisplay, ConfigPath, AtomicWrite, DisplayWidth, RateLimit, GitIgnore, AnthropicXMLParser, CABundle, Curl, InputHelpers, Proxy, UUID |

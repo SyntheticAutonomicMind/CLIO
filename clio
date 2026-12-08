@@ -90,7 +90,10 @@ OPTIONS:
     --disable <tools>  Disable these tools (comma-separated)
     --sandbox          Restrict file access to project directory only
     --sandbox-os-confined     Allow write tools under --sandbox (only when an OS sandbox confines this process)
-    --chat             Chat mode: conversational AI with web access (sandboxed)
+    --sandbox-os       Run inside an OS sandbox (bubblewrap or sandbox-exec) and enable --sandbox
+    --sandbox-net <s>  Network scope for --sandbox-os: none, loopback, model (default), all
+    --sandbox-net-port <p>  Ports the model scope may reach (default: 443,8080,9090)
+    --chat             Chat mode: conversational AI with a restricted tool set (sandboxed)
     --config <path>    Use custom config directory (for isolated testing)
     --no-color         Disable ANSI color output (for CI/workflows)
     --no-banner        Suppress the startup banner
@@ -123,6 +126,7 @@ EXAMPLES:
     clio --enable none --new      # Tool-less session (no callable tools at all)
     clio --incognito --new        # Fresh audit without project knowledge
     clio --sandbox --sandbox-os-confined --new  # Write tools inside an OS sandbox
+    clio --sandbox-os --new       # OS-sandbox this session (bwrap / sandbox-exec)
     clio --chat --new             # Conversational chat mode (sandboxed)
     clio --chat --enable none --prompt pirate --incognito  # Persona chat, nothing written
     clio --config /tmp/clio-test  # Use isolated config for testing
@@ -147,6 +151,85 @@ ENVIRONMENT:
 
 HELP
     exit 0;
+}
+
+# --sandbox confines CLIO's own tools. It cannot confine a shell command,
+# because a shell goes wherever the user can. The boundary that holds is an
+# OS sandbox around the process, so --sandbox-os starts one and re-executes
+# this CLI inside it. That turns --sandbox-os-confined from an assertion the
+# operator makes into a fact the process carries.
+{
+    my $want_os = 0;
+    my $net     = 'model';
+    my $ports;
+    my @child_args;
+
+    for (my $i = 0; $i < @ARGV; $i++) {
+        my $arg = $ARGV[$i];
+        if ($arg eq '--sandbox-os') {
+            $want_os = 1;
+            next;
+        }
+        if ($arg eq '--sandbox-net' && defined $ARGV[$i+1]) {
+            $net = $ARGV[$i+1];
+            $i++;
+            next;
+        }
+        if ($arg eq '--sandbox-net-port' && defined $ARGV[$i+1]) {
+            $ports = $ARGV[$i+1];
+            $i++;
+            next;
+        }
+        push @child_args, $arg;
+    }
+
+    # Informational modes touch nothing outside the config directory. Wrapping
+    # them would make `clio --sandbox-os --list-models` depend on a sandbox
+    # backend to print a list.
+    my $informational = grep { /^--(?:sessions|list-[a-z]+)\z/ } @child_args;
+
+    if ($want_os && !$informational) {
+        my $launch = eval {
+            require FindBin;
+            require CLIO::Sandbox::OS;
+
+            die "clio: already running inside an OS sandbox\n"
+                if CLIO::Sandbox::OS->active;
+
+            my $project = Cwd::getcwd();
+            for (my $i = 0; $i < @child_args; $i++) {
+                if ($child_args[$i] eq '--dir' && defined $child_args[$i+1]) {
+                    $project = Cwd::abs_path($child_args[$i+1]);
+                    die "clio: --sandbox-os cannot confine --dir '" . $child_args[$i+1] . "': directory does not exist\n"
+                        unless defined $project;
+                }
+            }
+
+            my @args = (@child_args, '--sandbox', '--sandbox-os-confined');
+
+            CLIO::Sandbox::OS->exec_sandboxed(
+                project    => $project,
+                config_dir => CLIO::Util::PathResolver::get_config_dir(),
+                clio_bin   => "$FindBin::RealBin/clio",
+                clio_src   => $FindBin::RealBin,
+                perl       => $^X,
+                args       => \@args,
+                net        => $net,
+                ports      => $ports,
+            );
+
+            1;
+        };
+
+        if (my $error = $@) {
+            $error =~ s/\s+\z//;
+            print STDERR "$error\n" unless $error =~ /^clio:/;
+            exit 2;
+        }
+    }
+    elsif ($want_os) {
+        log_debug('Main', '--sandbox-os skipped: informational mode needs no OS sandbox');
+    }
 }
 
 # Set debug level from --debug flag
@@ -601,6 +684,10 @@ if ($sandbox_os_confined && $sandbox_mode) {
     $config->set('sandbox_os_confined', 1, 0);
     log_debug('Main', 'Sandbox: write tools permitted (--sandbox-os-confined); OS-level confinement is required');
 } elsif ($sandbox_os_confined) {
+    # Silent here would be a security-shaped misunderstanding: the operator
+    # asked for the write-tool lift and did not get it.
+    print STDERR "clio: --sandbox-os-confined has no effect without --sandbox; "
+        . "use --sandbox-os to run inside an OS sandbox\n";
     log_debug('Main', '--sandbox-os-confined ignored: sandbox mode is not enabled');
 }
 

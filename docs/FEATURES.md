@@ -192,12 +192,17 @@ clio --chat --new
 
 Chat mode:
 - Auto-enables sandbox mode for safety
-- Restricts tools to: web, file read, memory, interact, todos
+- Restricts tools to: file read, memory, interact, todos
 - Uses a lighter system prompt optimized for chat
+
+Because chat mode is sandboxed and the sandbox blocks outbound network
+access, web tools are unavailable in it. Run a session without `--sandbox`
+(`clio --enable web_operations --new`) when you need web research.
 
 This is useful for:
 - Quick questions without modifying code
-- Web searches and research
+- Explaining concepts or code
+- General debugging help
 
 ### Tool-less Persona Sessions
 
@@ -1599,10 +1604,14 @@ CLIO connects to MCP servers via stdio or HTTP transport. Tools from MCP servers
 
 ### Path Authorization
 
-CLIO sandboxes file operations to the working directory by default. The AI can't read or write files outside your project unless explicitly allowed.
+CLIO tracks which paths a session may touch outside the working directory.
+In a normal session, access outside the project needs approval (auto-approve
+is the default for convenience). In sandbox mode the project directory is the
+boundary: paths outside it are refused outright rather than approved.
 
 Configuration options:
-- **Sandbox mode** - Blocks web/remote/agent/MCP access, restricts file operations to working directory
+- **Sandbox mode** - Blocks web/remote/agent/MCP access, restricts file operations to the working directory
+- **OS sandbox** - `--sandbox-os` adds a bubblewrap or `sandbox-exec` boundary around the whole process
 - **Auto-approve** - Allow all paths (default for convenience)
 - **Per-path rules** - Allow or deny specific paths
 

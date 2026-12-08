@@ -4,22 +4,204 @@
 # CLIO Sandbox Mode
 
 > **For the full security architecture overview, see [SECURITY.md](SECURITY.md).**
-> This document covers technical details and container isolation.
+> This document covers the sandbox layers and what each one actually bounds.
 
-CLIO provides two levels of isolation to help protect your system:
+CLIO has three ways to bound a session, and they are not the same kind of
+control:
 
-| Mode | Method | Protection Level |
-|------|--------|------------------|
-| **Soft Sandbox** | `--sandbox` flag | Blocks web/remote access, restricts file access to project directory |
-| **Container Sandbox** | `clio-container` script | True OS-level isolation |
+| Mode | Flag | What bounds the process | Portable |
+|------|------|------------------------|----------|
+| **Soft sandbox** | `--sandbox` | CLIO's own path checks and tool gates | yes |
+| **OS sandbox** | `--sandbox-os` | bubblewrap (Linux) or `sandbox-exec` (macOS) around the whole process | no |
+| **Container** | `clio-container` | Docker: only the project is mounted | yes, with Docker |
 
-For details on soft sandbox restrictions and behavior, see [SECURITY.md Layer 6](SECURITY.md#layer-6-sandbox-mode).
+The soft sandbox is a policy layer. It stops accidents and keeps the agent
+inside the project, but a shell command escapes it by existing: the checks
+only see the paths a tool says it will touch. The OS sandbox and the container
+are boundaries. Use them when the answer cannot be "trust the agent".
+
+---
+
+## Soft Sandbox (`--sandbox`)
+
+```bash
+clio --sandbox --new
+clio --sandbox --resume
+```
+
+Restricts file access to the project directory, blocks network tools, and
+refuses the tools that cannot be contained by a path check.
+
+### What gets restricted
+
+| Tool | Behavior under `--sandbox` |
+|------|---------------------------|
+| `file_operations` | Allowed inside the project, refused outside |
+| `version_control` | Repository path must resolve inside the project |
+| `apply_patch` | Refused entirely |
+| `terminal_operations` | Refused entirely |
+| `web_operations` | Refused entirely |
+| `remote_execution` | Refused entirely |
+| `agent_operations` | Refused entirely |
+| `code_intelligence` | Refused entirely |
+| MCP tools | Refused entirely |
+| Plugin tools | Refused entirely |
+| `memory_operations`, `todo_operations`, `interact` | Unaffected |
+
+Tools that the sandbox refuses are not registered, so they do not appear in
+the tool list the model is shown. The model is told the boundary in the
+`## Sandbox` section of the system prompt rather than discovering it by
+failing.
+
+### Path resolution
+
+Every path is resolved to absolute form before the containment test:
+
+- Relative paths resolve against the session working directory
+- `~` is expanded
+- Symlinks are followed through the deepest existing ancestor, so a symlinked
+  directory inside the project cannot carry a write to its target outside it
+- A path that cannot be resolved is refused
+
+```text
+# The boundary is the project directory
+/Users/me/project/file.txt          allowed
+/Users/me/project/../other/file.txt refused
+/etc/passwd                         refused
+```
+
+### Limitations
+
+The soft sandbox cannot contain a shell command, which is why
+`terminal_operations` and `apply_patch` are refused outright. Two further
+limits matter:
+
+- `memory_operations` and `todo_operations` write to CLIO's own data
+  directories (sessions, project data, `~/.clio`). That is CLIO state, not
+  project content, and it is outside the soft boundary by design.
+- `skill_create` with `scope: user` writes prompt content to `~/.clio/skills`.
+  Skills are instructions, not actions, but the file persists into later
+  sessions. Do not treat a soft-sandboxed session as unable to leave anything
+  behind.
+
+For a real boundary, use an OS sandbox or a container.
+
+---
+
+## OS Sandbox
+
+```bash
+clio --sandbox-os --new
+clio --sandbox-os --sandbox-net none --new
+```
+
+`--sandbox-os` starts an operating-system sandbox around the CLIO process and
+re-executes CLIO inside it. It implies `--sandbox` and it implies
+`--sandbox-os-confined`, because after the re-exec the process really is
+confined.
+
+### Backends
+
+| Platform | Backend | Mechanism |
+|----------|---------|-----------|
+| Linux | `bwrap` (bubblewrap) | Mount namespace, empty environment, project and CLIO config are the only writable mounts |
+| macOS | `sandbox-exec` | SBPL policy profile: writes denied outside the project, credential locations denied reads, network scoped |
+
+On Linux, install bubblewrap (`apt install bubblewrap`, `dnf install
+bubblewrap`, `pacman -S bubblewrap`). On macOS, `sandbox-exec` ships with the
+system; it is deprecated by Apple but still the only built-in way to sandbox a
+CLI process. For stronger isolation on macOS, use a container.
+
+`--sandbox-os` fails with a clear message when no backend is available. It is
+never silently ignored.
+
+### What the OS layer changes
+
+**Linux (bubblewrap)**
+
+- The project directory and the CLIO config directory are the only writable
+  mounts
+- `$HOME` is not mounted. `~/.ssh`, other projects, and other users' data are
+  absent rather than denied
+- `/usr`, `/usr/local`, and `/etc` are read-only; `/bin`, `/sbin`, `/lib`,
+  `/lib64` are recreated as their host symlinks or mounts
+- `~/.gitconfig` and `~/.config/git` are mounted read-only so commits keep
+  their author identity
+- `/tmp` is a private tmpfs; `/proc` and `/dev` are minimal
+- The child starts with a cleared environment: `TERM`, locale, colour, and
+  `CLIO_*` variables (including provider API keys) are passed explicitly
+
+**macOS (sandbox-exec)**
+
+- Writes are denied outside the project, the config directory,
+  `/private/tmp`, `/private/var/folders`, `/dev/null`, and the controlling tty
+- Reads are open except for credential locations: `~/.ssh`, `~/.gnupg`,
+  `~/.aws`, `~/.kube`, `~/.docker`, `~/Library/Keychains`, cloud and package
+  manager config, and shell histories
+- The pasteboard and keychain are not reachable
+- Signals reach only processes this launch created, so the agent cannot signal
+  your shell or editor
+- The terminal pty is writable and `file-ioctl` is allowed, or the UI cannot
+  set raw mode
+
+### Network scopes
+
+```bash
+--sandbox-net none       # no sockets at all
+--sandbox-net loopback   # loopback only, every port (macOS in practice)
+--sandbox-net model      # DNS + outbound TCP to --sandbox-net-port (default)
+--sandbox-net all        # unrestricted outbound
+```
+
+`model` is the default because it is the narrowest scope that still reaches a
+model: DNS plus outbound TCP to the configured ports, default **443, 8080,
+9090**. 443 covers hosted providers; 8080 and 9090 cover the usual local
+servers. Override with:
+
+```bash
+clio --sandbox-os --sandbox-net model --sandbox-net-port 443 --new
+```
+
+Two constraints are worth knowing:
+
+- **bwrap cannot filter by port** without elevated privileges. On Linux,
+  `loopback` and `model` both share the host network and behave like `all`;
+  only `none` is enforced. The launcher says so on startup.
+- A provider on a non-standard port needs `--sandbox-net all` or that port
+  added to `--sandbox-net-port`.
+
+### Tool surface inside the OS sandbox
+
+With `--sandbox-os`, the write tools the soft sandbox refuses become available
+because the OS layer is now the boundary:
+
+- `terminal_operations` runs. CommandAnalyzer classification still applies;
+  critical-risk commands are denied when there is no interactive TTY.
+- `apply_patch` runs. Every path in a patch is resolved and refused if it
+  falls outside the project.
+- `file_operations` and `version_control` are unchanged.
+
+Still refused, because the OS layer does not narrow them:
+
+- `web_operations` - network is the container's or the host's business, not
+  the path sandbox's
+- `remote_execution`, `agent_operations` - they reach outside by design
+- MCP and plugin tools - they spawn external processes whose confinement this
+  layer does not assert
+- `code_intelligence` - whole-tool block; use `grep_search` and `read_file`
+
+### Informational commands
+
+`--sandbox-os` is skipped for `--help`, `--sessions`, and the `--list-*`
+modes. They read the config directory and exit; requiring a sandbox backend to
+print a list would be a dependency for no gain.
 
 ---
 
 ## Container Sandbox (`clio-container`)
 
-For complete filesystem isolation, use the `clio-container` wrapper script. It runs CLIO inside a Docker container that can only access your project directory.
+For complete filesystem isolation, `clio-container` runs CLIO in Docker with
+the project as the only mount.
 
 ### Requirements
 
@@ -30,55 +212,46 @@ For complete filesystem isolation, use the `clio-container` wrapper script. It r
 ### Usage
 
 ```bash
-# Run CLIO sandboxed in current directory
-./clio-container
-
-# Run in a specific project
-./clio-container ~/projects/myapp
-
-# Resume a session
-./clio-container ~/projects/myapp --resume
-
-# Pass any CLIO flags
+./clio-container                           # current directory
+./clio-container ~/projects/myapp          # specific project
+./clio-container ~/projects/myapp --resume # resume a session
 ./clio-container ~/projects/myapp --debug --new
 ```
 
-### What It Does
+### What it does
 
-1. **Checks Docker** - Errors if Docker isn't installed or running
-2. **Creates auth volume** - Persists your API authentication between runs
-3. **Pulls latest image** - Updates to newest CLIO version
-4. **Starts container** - With security restrictions and `--sandbox` enabled
-5. **Cleans up** - Container destroyed on exit, auth preserved
+1. Checks Docker
+2. Creates an auth volume so provider configuration persists
+3. Pulls the latest image
+4. Starts the container with `--cap-drop ALL`,
+   `--security-opt no-new-privileges`, the project mounted at `/workspace`,
+   and `--sandbox --sandbox-os-confined`
+5. Destroys the container on exit; the auth volume survives
 
-### Security Properties
+The `--sandbox-os-confined` flag is the container's assertion: Docker is the
+OS boundary, so the agent may run commands and apply patches inside it.
+
+### Security properties
 
 | Property | Status |
 |----------|--------|
-| Filesystem access | [OK] Limited to mounted project directory only |
-| Sandbox mode | [OK] Automatically enabled |
-| Container capabilities | [OK] All dropped |
-| Privilege escalation | [OK] Blocked |
-| Auth persistence | [OK] Via Docker volume |
-| Network access | [WARN] Unrestricted |
+| Filesystem access | Limited to the mounted project directory |
+| Write tools | Enabled inside the container |
+| Sandbox mode | Enabled |
+| Container capabilities | All dropped |
+| Privilege escalation | Blocked |
+| Network access | Unrestricted |
 
-### Container Image
+Docker isolation is a mount and capability boundary, not a network boundary.
+The container reaches the provider API, and any other host the model can ask a
+shell to reach. Add `--network none` (and a local model) if the session must
+be offline.
 
-```text
-ghcr.io/syntheticautonomicmind/clio:latest
-```
-
-Supports: `linux/amd64` (Intel/AMD) and `linux/arm64` (Apple Silicon, ARM)
-
-### Manual Docker Usage
-
-If you prefer to run Docker directly:
+### Manual Docker usage
 
 ```bash
-# Create auth volume (once)
 docker volume create clio-auth
 
-# Run CLIO
 docker run -it --rm \
     --cap-drop ALL \
     --security-opt no-new-privileges \
@@ -86,151 +259,123 @@ docker run -it --rm \
     -v clio-auth:/root/.clio \
     -w /workspace \
     ghcr.io/syntheticautonomicmind/clio:latest \
-    --sandbox --new
+    --sandbox --sandbox-os-confined --new
 ```
 
-### Environment Variables
+### Environment variables
 
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `CLIO_IMAGE` | Override container image | `ghcr.io/syntheticautonomicmind/clio:latest` |
 
-Example: `CLIO_IMAGE=clio:dev ./clio-container`
-
 ---
 
-## Technical Implementation
+## Asserting confinement
 
-### Soft Sandbox Path Resolution
+`--sandbox-os-confined` tells CLIO that an OS sandbox already confines this
+process. It lifts the `terminal_operations` and `apply_patch` whole-tool
+blocks under `--sandbox`; nothing else changes.
 
-The soft sandbox resolves all paths to absolute form and checks containment:
-
-```perl
-# Path must be exactly project_dir or start with project_dir/
-my $is_inside = ($resolved_path eq $project_dir) ||
-                ($resolved_path =~ /^\Q$project_dir\E\//);
-```
-
-This handles:
-- Relative paths (`./file`, `subdir/file`)
-- Absolute paths (`/home/user/project/file`)
-- Tilde expansion (`~/project/file`)
-- Symlink resolution
-
-### Allowing write tools under sandbox
-
-`--sandbox` blocks `terminal_operations` and `apply_patch` because neither can
-be contained by path checks alone. When the whole CLIO process is already
-confined by an OS sandbox, those blocks become redundant and the agent loses
-its ability to edit and run the work it is doing. `--sandbox-os-confined` lifts
-them for that case:
+Use it when CLIO runs inside a boundary it did not create: a container, a
+bubblewrap invocation, a `sandbox-exec` profile, a CI runner with its own
+isolation.
 
 ```bash
-# Only meaningful together with --sandbox
+# Meaningful together with --sandbox
 clio --sandbox --sandbox-os-confined --new
+
+# Or let CLIO create the boundary itself
+clio --sandbox-os --new
 ```
 
-What changes:
+Without `--sandbox` the flag does nothing and says so on stderr:
 
-- `terminal_operations` is allowed to run, still with `CommandAnalyzer`
-  classification. Flagged commands prompt; critical-risk commands are denied
-  when there is no interactive TTY. An explicit `working_directory` outside the
-  project directory is rejected - an accident guard, not containment, since a
-  command can still `cd`.
-- `apply_patch` is allowed to run. Per-hunk containment is unchanged: every
-  path a patch names is resolved and refused if it falls outside the project
-  directory. Unlike a shell, a patch only writes paths it states explicitly, so
-  this check is real containment rather than a guess.
-- `file_operations` was already allowed inside the project under `--sandbox`
-  and is unaffected.
-- Every other restriction stays: web, remote, MCP, plugin, sub-agent, and code
-  intelligence tools remain blocked.
+```text
+clio: --sandbox-os-confined has no effect without --sandbox; use --sandbox-os to run inside an OS sandbox
+```
 
-What it does not do:
+What still applies with the flag:
 
-- It does not confine the process. The flag asserts that an OS sandbox already
-  does. Use it only inside a container, bubblewrap, or macOS `sandbox-exec`
-  profile. Without that outer layer, a shell command can read and write
-  anywhere the user can, and the soft sandbox's path checks are irrelevant.
-- A script the agent can edit is arbitrary code. Allowlisting "just this
-  script" adds no security; it is the same capability one edit away.
+- CommandAnalyzer classification for `terminal_operations`
+- An explicit `working_directory` outside the project is refused
+- Per-path containment for `apply_patch`, `file_operations`, and
+  `version_control`
+- Every other sandbox restriction (network, remote, agent, MCP, plugin, code
+  intelligence)
 
-The correct shape is: build the OS sandbox first, then pass
-`--sandbox-os-confined` to CLIO, because the outer layer is the boundary.
+What it does not do: it does not confine anything. Passing it in a bare
+session leaves a shell command free to read and write anywhere you can.
 
 ---
 
-## When to Use Each Mode
+## When to use each mode
 
 | Scenario | Recommendation |
 |----------|----------------|
-| Conversational AI, quick questions | `--chat` flag |
-| Trusted local environment | No sandbox needed |
-| Exploring unfamiliar codebase | `--sandbox` flag |
-| Working on sensitive project | `--sandbox` flag |
-| Bot or automation deployment | `--disable` specific tools |
-| Read-only analysis | `--enable file_operations,code_intelligence` |
-| Maximum security required | `clio-container` |
-| CI/CD pipelines | Container image directly |
+| Conversational work on your own machine | `--chat` (sandboxed, restricted tools) |
+| Trusted local development | No sandbox |
+| Exploring an unfamiliar codebase | `--sandbox` |
+| Agent must edit and run inside a boundary | `--sandbox-os` |
+| CI or unattended automation | `clio-container` or `--sandbox-os`, never bare `--sandbox-os-confined` |
+| Maximum isolation | `clio-container` with `--network none` |
 
-## Additional Security Features
+---
 
-These features work independently of sandbox mode but complement it:
+## Additional security features
 
-### Tool Filtering
+These work independently of sandbox mode.
 
-CLIO can restrict which tools are available using `--enable` (allowlist) or `--disable` (blocklist):
+### Tool filtering
 
 ```bash
-# Only allow file operations in sandbox
 clio --sandbox --enable file_operations,version_control --new
-
-# Block remote, web, and agent access (similar to sandbox but without path restrictions)
 clio --disable web_operations,remote_execution,agent_operations --new
 ```
 
-Tool filtering is applied at registration time - disabled tools never load, so the AI agent cannot call them at all. This is a hard restriction, unlike sandbox mode which gates specific operations within tools.
+Filtering happens at registration: a disabled tool never loads, so the model
+cannot call it. Sandbox mode uses the same mechanism for the tools it refuses.
 
 For persistent configuration:
+
 ```text
 /config set disabled_tools web_operations,remote_execution
 ```
 
-### Secret Redaction
-
-CLIO automatically detects and redacts secrets (API keys, tokens, passwords) from AI context. Configure the level:
+### Secret redaction
 
 ```text
-/config set redact_level standard   # Redacts PII, crypto, API keys, tokens
-/config set redact_level pii        # Only PII
-/config set redact_level off        # Disable redaction
+/config set redact_level standard   # PII, crypto, API keys, tokens
+/config set redact_level pii        # PII only
+/config set redact_level off        # Disabled
 ```
 
-See `CLIO::Security::SecretRedactor` for details.
+See `CLIO::Security::SecretRedactor`.
 
-### Invisible Character Filtering
+### Invisible character filtering
 
-CLIO strips invisible Unicode characters (zero-width spaces, directional overrides, etc.) from user input to prevent prompt injection attacks via invisible character sequences.
+CLIO strips zero-width and directional-override characters from user input so
+a prompt injection cannot hide behind them. See
+`CLIO::Security::InvisibleCharFilter`.
 
-See `CLIO::Security::InvisibleCharFilter` for details.
+### Path authorization
 
-### Path Authorization
-
-Outside sandbox mode, CLIO uses a session-level path authorization system (`CLIO::Security::PathAuthorizer`) to track which paths the agent has been granted access to, preventing accidental access to sensitive system directories.
+Outside sandbox mode, `CLIO::Security::PathAuthorizer` tracks which paths the
+session may touch and asks before widening that set.
 
 ---
 
-## Security Best Practices
+## Best practices
 
-1. **Review changes before committing** - Use `git diff` before `git commit`
-2. **Use sandbox for unfamiliar projects** - Extra protection when exploring new codebases
-3. **Don't rely solely on soft sandbox** - It prevents accidents, not attacks
-4. **Use containers for sensitive work** - When mistakes could be costly
-5. **Consider network isolation** - Container doesn't restrict network by default
-6. **Enable secret redaction** - Prevents accidental API key leakage to AI providers
+1. Review changes before committing
+2. Use `--sandbox` when exploring unfamiliar code
+3. Use `--sandbox-os` when the agent needs to write and run inside a boundary
+4. Use containers for untrusted code
+5. Decide about network explicitly: `--sandbox-net` for `--sandbox-os`,
+   `--network` for containers
+6. Enable secret redaction
 
-## See Also
+## See also
 
-- [USER_GUIDE.md](USER_GUIDE.md) - General usage guide
-- [REMOTE_EXECUTION.md](REMOTE_EXECUTION.md) - Remote execution (blocked in sandbox)
-- [SECURITY.md](SECURITY.md) - Security policy
+- [USER_GUIDE.md](USER_GUIDE.md) - general usage
+- [SECURITY.md](SECURITY.md) - security architecture
+- [REMOTE_EXECUTION.md](REMOTE_EXECUTION.md) - remote execution (blocked in sandbox)

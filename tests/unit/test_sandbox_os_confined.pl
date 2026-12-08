@@ -150,4 +150,49 @@ $result = $patcher->execute(
 );
 ok(!$result->{success}, 'relative ../ escape is rejected');
 
+# ------------------------------------------------- symlinked directory escape --
+
+require CLIO::Tools::FileOperations;
+
+my $link_project = File::Temp::tempdir(CLEANUP => 1);
+my $link_outside = File::Temp::tempdir(CLEANUP => 1);
+my $linked = symlink($link_outside, File::Spec->catdir($link_project, 'link'));
+
+SKIP: {
+    skip 'symlinks unavailable', 5 unless $linked;
+
+    # A path that does not exist yet cannot be resolved by abs_path alone. If
+    # the check falls back to the lexical path, the write follows the symlink
+    # out of the project while every check reports it was inside.
+    my $link_patcher = CLIO::Tools::ApplyPatch->new(
+        session_dir => $link_project, base_dir => $link_project);
+    my $link_ctx = ctx(sandbox => 1, sandbox_os_confined => 1);
+
+    $result = $link_patcher->execute({ patch => patch_for('link/escaped.txt') }, $link_ctx);
+    ok(!$result->{success}, 'patch through a symlinked directory is refused');
+    ok(!-f File::Spec->catfile($link_outside, 'escaped.txt'),
+       'nothing was written through the symlinked directory');
+
+    my $files = CLIO::Tools::FileOperations->new(session_dir => $link_project);
+    my $files_ctx = {
+        config  => MockConfig->new(sandbox => 1),
+        session => { state => { working_directory => $link_project } },
+    };
+    $result = $files->execute({
+        operation => 'write_file',
+        path      => File::Spec->catfile($link_project, 'link', 'escaped-write.txt'),
+        content   => "owned\n",
+    }, $files_ctx);
+    ok(!$result->{success}, 'file_operations refuses a write through a symlinked directory');
+    ok(!-f File::Spec->catfile($link_outside, 'escaped-write.txt'),
+       'file_operations wrote nothing outside the project');
+
+    $result = $files->execute({
+        operation => 'write_file',
+        path      => File::Spec->catfile($link_project, 'inside.txt'),
+        content   => "ok\n",
+    }, $files_ctx);
+    ok($result->{success}, 'file_operations still writes inside the project');
+}
+
 done_testing();

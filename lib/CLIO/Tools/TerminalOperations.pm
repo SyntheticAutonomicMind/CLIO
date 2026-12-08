@@ -12,6 +12,7 @@ binmode(STDERR, ':encoding(UTF-8)');
 use parent 'CLIO::Tools::Tool';
 use CLIO::Util::ShellSyntax qw(check_shell_syntax);
 use CLIO::Util::Temp qw(temp_dir);
+use CLIO::Security::SandboxPath qw(containment);
 use Cwd qw(getcwd abs_path);
 use File::Spec;
 use POSIX qw(WNOHANG dup2);
@@ -149,20 +150,8 @@ sub _sandbox_directory_allowed {
     my $project_dir = $self->{session_dir};
     return (1, undef) unless $project_dir && length $project_dir;
 
-    $project_dir = abs_path($project_dir) || $project_dir;
-
-    my $abs = File::Spec->file_name_is_absolute($dir)
-        ? File::Spec->canonpath($dir)
-        : File::Spec->rel2abs($dir, getcwd());
-    my $resolved = abs_path($abs) || File::Spec->canonpath($abs);
-
-    $project_dir =~ s{/+$}{};
-    $resolved    =~ s{/+$}{};
-
-    my $inside = ($resolved eq $project_dir) ||
-                 ($resolved =~ /^\Q$project_dir\E\//);
-
-    return ($inside ? 1 : 0, $project_dir);
+    my $check = containment($dir, $project_dir, getcwd());
+    return ($check->{allowed} ? 1 : 0, $check->{project} // $project_dir);
 }
 
 =head2 get_tool_definition

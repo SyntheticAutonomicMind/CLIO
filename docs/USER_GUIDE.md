@@ -2300,6 +2300,9 @@ CLI flags provide one-shot session overrides for security, privacy, and audit sc
 | `--no-session-save` | Do not write the session file. The session cannot be resumed |
 | `--sandbox` | Restrict file access to the project directory |
 | `--sandbox-os-confined` | Permit `terminal_operations` and `apply_patch` under `--sandbox`. Use only inside an OS sandbox (container, bubblewrap, sandbox-exec) |
+| `--sandbox-os` | Run inside an OS sandbox (bubblewrap or sandbox-exec) and enable `--sandbox`. Implies `--sandbox-os-confined` |
+| `--sandbox-net <scope>` | Network scope for `--sandbox-os`: `none`, `loopback`, `model` (default), `all` |
+| `--sandbox-net-port <ports>` | Ports the `model` scope may reach (default: 443,8080,9090) |
 | `--enable <tools>` | Allowlist specific tools (comma-separated, or `none` for no tools at all) |
 | `--disable <tools>` | Blocklist specific tools (comma-separated) |
 | `--debug` | Enable debug output to STDERR |
@@ -2422,7 +2425,12 @@ clio --sandbox --new
 - apply_patch: blocked entirely
 - Terminal operations: blocked entirely
 - Remote execution: completely blocked
+- Web, sub-agent, code intelligence, MCP, and plugin tools: blocked entirely
 - Version control: limited to project repository
+
+Blocked tools are not registered, so they do not appear in the model's tool
+list. The system prompt states the boundary instead of leaving the model to
+find it by failing.
 
 **Write tools under sandbox:**
 
@@ -2442,23 +2450,59 @@ write anywhere you can. Command classification still applies, `apply_patch`
 still refuses paths outside the project, and an explicit `working_directory`
 outside the project is rejected. Web, remote, agent, MCP, plugin, and code
 intelligence tools remain blocked. See
-[SANDBOX.md](SANDBOX.md#allowing-write-tools-under-sandbox).
+[SANDBOX.md](SANDBOX.md#asserting-confinement).
+
+### OS Sandbox (`--sandbox-os` flag)
+
+Let CLIO create the boundary instead of asserting one:
+
+```bash
+clio --sandbox-os --new
+clio --sandbox-os --sandbox-net none --new
+```
+
+This starts bubblewrap (Linux) or `sandbox-exec` (macOS) around the CLIO
+process and re-executes CLIO inside it. The project directory and the CLIO
+config directory are the writable paths; everything else is absent or denied.
+`terminal_operations` and `apply_patch` work inside that boundary.
+
+```bash
+# Hosted provider on 443 plus local model servers on 8080 and 9090 (default)
+clio --sandbox-os --new
+
+# Only a local model on loopback
+clio --sandbox-os --sandbox-net loopback --new
+
+# No network at all
+clio --sandbox-os --sandbox-net none --new
+
+# A provider on a non-standard port
+clio --sandbox-os --sandbox-net-port 443,8443 --new
+```
+
+Linux needs bubblewrap installed (`apt install bubblewrap`, `dnf install
+bubblewrap`, `pacman -S bubblewrap`). macOS ships `sandbox-exec`. If no
+backend is available, `--sandbox-os` exits with an error rather than running
+unconfined. See [SANDBOX.md](SANDBOX.md#os-sandbox).
 
 ### Chat Mode (`--chat` flag)
 
-A conversational AI mode optimized for quick questions and web access. Chat mode:
+A conversational AI mode optimized for quick questions. Chat mode:
 
 - Auto-enables sandbox mode for safety
-- Restricts tools to: web, file read, memory, interact, todos
+- Restricts tools to: file read, memory, interact, todos
 - Uses a lighter system prompt optimized for chat
 
 ```bash
 clio --chat --new
 ```
 
+Chat mode is sandboxed, and the sandbox blocks outbound network access, so web
+tools are unavailable in it. For web research, run a session without
+`--sandbox` (`clio --enable web_operations --new`).
+
 **When to use Chat Mode:**
 - Quick questions without modifying code
-- Web searches and research
 - Explaining concepts or code
 - General debugging help
 
@@ -2504,7 +2548,7 @@ docker run -it --rm \
     -v clio-auth:/root/.clio \
     -w /workspace \
     ghcr.io/syntheticautonomicmind/clio:latest \
-    --sandbox --new
+    --sandbox --sandbox-os-confined --new
 ```
 
 **What Gets Restricted:**
@@ -2559,7 +2603,8 @@ a toolset of zero.
 | Trusted environment | No sandbox needed |
 | Unfamiliar codebase | `--sandbox` flag |
 | Sensitive project | `--sandbox` flag |
-| Bot or automation | `--disable` specific tools |
+| Agent must edit and run inside a boundary | `--sandbox-os` flag |
+| Bot or automation | `--disable` specific tools, inside `--sandbox-os` |
 | Read-only analysis | `--enable` specific tools |
 | Maximum security | Container sandbox |
 
