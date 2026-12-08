@@ -680,7 +680,10 @@ sub _get_category_guidance {
 
         sandbox_blocked => sub {
             return "WHAT WENT WRONG: The --sandbox flag is enabled, which blocks this operation.\n" .
-                   "HOW TO FIX: Do NOT retry. Either disable sandbox (run CLIO without --sandbox) or pick a different operation that doesn't require external access.";
+                   "HOW TO FIX: Do NOT retry. Either disable sandbox (run CLIO without --sandbox) or pick a different operation that doesn't require external access. " .
+                   "If this process is already confined by an OS sandbox (container, bubblewrap, sandbox-exec), " .
+                   "--sandbox-os-confined re-enables terminal_operations and apply_patch inside that boundary. " .
+                   "It does not lift web, remote, agent, MCP, or plugin restrictions.";
         },
 
         remote_timeout => sub {

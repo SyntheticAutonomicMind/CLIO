@@ -2299,6 +2299,7 @@ CLI flags provide one-shot session overrides for security, privacy, and audit sc
 | `--no-log` | Write no log files (tool operations, process stats). Sessions still save |
 | `--no-session-save` | Do not write the session file. The session cannot be resumed |
 | `--sandbox` | Restrict file access to the project directory |
+| `--sandbox-os-confined` | Permit `terminal_operations` and `apply_patch` under `--sandbox`. Use only inside an OS sandbox (container, bubblewrap, sandbox-exec) |
 | `--enable <tools>` | Allowlist specific tools (comma-separated, or `none` for no tools at all) |
 | `--disable <tools>` | Blocklist specific tools (comma-separated) |
 | `--debug` | Enable debug output to STDERR |
@@ -2417,10 +2418,31 @@ clio --sandbox --new
 ```
 
 **What Gets Restricted:**
-- File operations: blocked outside project
+- File operations: allowed inside the project, blocked outside
+- apply_patch: blocked entirely
+- Terminal operations: blocked entirely
 - Remote execution: completely blocked
 - Version control: limited to project repository
-- Terminal operations: NOT restricted
+
+**Write tools under sandbox:**
+
+`--sandbox` blocks `terminal_operations` and `apply_patch` because neither can
+be contained by path checks alone. If the whole CLIO process already runs
+inside an OS sandbox (`clio-container`, bubblewrap, or macOS `sandbox-exec`),
+those blocks are redundant and leave the agent unable to edit or run the work
+it is doing. `--sandbox-os-confined` lifts them:
+
+```bash
+clio --sandbox --sandbox-os-confined --new
+```
+
+The flag does not confine the process; it asserts that an outer OS layer does.
+Do not use it in a bare `--sandbox` session - a shell command can read and
+write anywhere you can. Command classification still applies, `apply_patch`
+still refuses paths outside the project, and an explicit `working_directory`
+outside the project is rejected. Web, remote, agent, MCP, plugin, and code
+intelligence tools remain blocked. See
+[SANDBOX.md](SANDBOX.md#allowing-write-tools-under-sandbox).
 
 ### Chat Mode (`--chat` flag)
 

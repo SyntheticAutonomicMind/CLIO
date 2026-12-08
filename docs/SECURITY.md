@@ -357,7 +357,8 @@ clio --sandbox --resume
 | Tool | Sandbox Behavior |
 |------|------------------|
 | `file_operations` | Blocked outside project directory |
-| `terminal_operations` | All risk levels require user confirmation |
+| `terminal_operations` | Blocked entirely; `--sandbox-os-confined` permits execution only when an OS sandbox confines the process |
+| `apply_patch` | Blocked entirely; `--sandbox-os-confined` permits it, with per-hunk containment still enforced against the project directory |
 | `web_operations` | Blocked entirely |
 | `remote_execution` | Blocked entirely |
 | `agent_operations` | Blocked entirely |
@@ -395,6 +396,26 @@ When sub-agent operations are attempted:
 Sandbox mode: Sub-agent operations are disabled.
 
 The --sandbox flag blocks all sub-agent spawning and management. This is a security feature to prevent the agent from reaching outside the local project.
+```
+
+When terminal operations are attempted:
+
+```text
+Sandbox mode: Terminal operations are disabled.
+
+The --sandbox flag blocks all command execution to prevent arbitrary shell access. This is a security feature - there is no safe subset of shell commands to allow in sandboxed mode.
+
+If this process is already confined by an OS sandbox (container, bubblewrap, sandbox-exec), run with --sandbox-os-confined to permit command execution inside that boundary.
+```
+
+When a patch is attempted:
+
+```text
+Sandbox mode: apply_patch is disabled.
+
+The --sandbox flag blocks all filesystem write operations to prevent the agent from modifying files outside the protected project directory. This is a security feature - run CLIO without --sandbox to enable file modifications.
+
+If this process is already confined by an OS sandbox (container, bubblewrap, sandbox-exec), run with --sandbox-os-confined to enable writes inside that boundary. Each path in the patch is still validated against the project directory.
 ```
 
 When MCP or plugin tools are attempted:

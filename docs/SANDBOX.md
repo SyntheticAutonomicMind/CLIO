@@ -117,6 +117,47 @@ This handles:
 - Tilde expansion (`~/project/file`)
 - Symlink resolution
 
+### Allowing write tools under sandbox
+
+`--sandbox` blocks `terminal_operations` and `apply_patch` because neither can
+be contained by path checks alone. When the whole CLIO process is already
+confined by an OS sandbox, those blocks become redundant and the agent loses
+its ability to edit and run the work it is doing. `--sandbox-os-confined` lifts
+them for that case:
+
+```bash
+# Only meaningful together with --sandbox
+clio --sandbox --sandbox-os-confined --new
+```
+
+What changes:
+
+- `terminal_operations` is allowed to run, still with `CommandAnalyzer`
+  classification. Flagged commands prompt; critical-risk commands are denied
+  when there is no interactive TTY. An explicit `working_directory` outside the
+  project directory is rejected - an accident guard, not containment, since a
+  command can still `cd`.
+- `apply_patch` is allowed to run. Per-hunk containment is unchanged: every
+  path a patch names is resolved and refused if it falls outside the project
+  directory. Unlike a shell, a patch only writes paths it states explicitly, so
+  this check is real containment rather than a guess.
+- `file_operations` was already allowed inside the project under `--sandbox`
+  and is unaffected.
+- Every other restriction stays: web, remote, MCP, plugin, sub-agent, and code
+  intelligence tools remain blocked.
+
+What it does not do:
+
+- It does not confine the process. The flag asserts that an OS sandbox already
+  does. Use it only inside a container, bubblewrap, or macOS `sandbox-exec`
+  profile. Without that outer layer, a shell command can read and write
+  anywhere the user can, and the soft sandbox's path checks are irrelevant.
+- A script the agent can edit is arbitrary code. Allowlisting "just this
+  script" adds no security; it is the same capability one edit away.
+
+The correct shape is: build the OS sandbox first, then pass
+`--sandbox-os-confined` to CLIO, because the outer layer is the boundary.
+
 ---
 
 ## When to Use Each Mode

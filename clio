@@ -89,6 +89,7 @@ OPTIONS:
     --enable <tools>   Only enable these tools (comma-separated, or 'none')
     --disable <tools>  Disable these tools (comma-separated)
     --sandbox          Restrict file access to project directory only
+    --sandbox-os-confined     Allow write tools under --sandbox (only when an OS sandbox confines this process)
     --chat             Chat mode: conversational AI with web access (sandboxed)
     --config <path>    Use custom config directory (for isolated testing)
     --no-color         Disable ANSI color output (for CI/workflows)
@@ -121,6 +122,7 @@ EXAMPLES:
     clio --disable web_operations,remote_execution --new
     clio --enable none --new      # Tool-less session (no callable tools at all)
     clio --incognito --new        # Fresh audit without project knowledge
+    clio --sandbox --sandbox-os-confined --new  # Write tools inside an OS sandbox
     clio --chat --new             # Conversational chat mode (sandboxed)
     clio --chat --enable none --prompt pirate --incognito  # Persona chat, nothing written
     clio --config /tmp/clio-test  # Use isolated config for testing
@@ -282,6 +284,7 @@ my $skip_custom = 0;
 my $skip_ltm = 0;
 my $skip_system_skills = 0;
 my $sandbox_mode = 0;  # Sandbox mode - restrict file access to project directory
+my $sandbox_os_confined = 0;  # --sandbox-os-confined: relax the soft-sandbox tool blocks an OS layer already covers
 my $model_override = undef;  # Temporary model override from --model flag
 my $enable_tools = undef;   # --enable: allowlist of tools (comma-separated)
 my $disable_tools = undef;  # --disable: blocklist of tools (comma-separated)
@@ -344,6 +347,9 @@ for (my $i = 0; $i < @ARGV; $i++) {
     }
     if ($ARGV[$i] eq '--sandbox') {
         $sandbox_mode = 1;
+    }
+    if ($ARGV[$i] eq '--sandbox-os-confined') {
+        $sandbox_os_confined = 1;
     }
     if ($ARGV[$i] eq '--chat') {
         $mode = 'chat';
@@ -585,6 +591,17 @@ log_debug('Main', "Mode before session creation: $mode");
 if ($sandbox_mode) {
     $config->set('sandbox', 1, 0);  # 0 = don't mark as user-set (not persisted)
     log_debug('Main', 'Sandbox mode enabled - file access restricted to project directory');
+}
+
+# --sandbox-os-confined is a deliberate escape hatch for processes that are
+# already confined by an OS sandbox (container, bubblewrap, sandbox-exec).
+# CLIO's own --sandbox cannot contain a shell command or an arbitrary path
+# write - the OS layer must do it. Per-tool containment checks still run.
+if ($sandbox_os_confined && $sandbox_mode) {
+    $config->set('sandbox_os_confined', 1, 0);
+    log_debug('Main', 'Sandbox: write tools permitted (--sandbox-os-confined); OS-level confinement is required');
+} elsif ($sandbox_os_confined) {
+    log_debug('Main', '--sandbox-os-confined ignored: sandbox mode is not enabled');
 }
 
 # Handle --sessions mode (list and exit)

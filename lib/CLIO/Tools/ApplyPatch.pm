@@ -72,27 +72,40 @@ sub new {
 Security gate: block all apply_patch operations in sandbox mode.
 
 Since apply_patch can create, modify, and delete files at arbitrary
-paths, it must be blocked in sandboxed contexts there is no safe
-subset of file operations to allow. Per-path containment checks
-also run inside _do_apply.
+paths, it is blocked in sandboxed contexts by default. Note that the
+per-path containment check in C<_check_sandbox_path> still runs inside
+C<_do_apply> and is what actually bounds the writes: apply_patch only
+touches paths it names explicitly, so every hunk destination is checked
+against the project directory before the filesystem is touched.
+
+The whole-tool block is lifted by C<--sandbox-os-confined>, which asserts
+that an OS sandbox already confines the process (container, bubblewrap,
+sandbox-exec). The per-path check is not affected and still applies.
 
 =cut
 
 sub before_route {
     my ($self, $operation, $params, $context) = @_;
 
-    if ($context && $context->{config} && $context->{config}->get('sandbox')) {
-        log_debug('ApplyPatch', "Sandbox: BLOCKED apply_patch.$operation");
-        return $self->error_result(
-            "Sandbox mode: apply_patch is disabled.\n\n" .
-            "The --sandbox flag blocks all filesystem write operations to prevent " .
-            "the agent from modifying files outside the protected project directory. " .
-            "This is a security feature — run CLIO without --sandbox to enable " .
-            "file modifications."
-        );
+    return undef unless $context && $context->{config};
+    return undef unless $context->{config}->get('sandbox');
+
+    if ($context->{config}->get('sandbox_os_confined')) {
+        log_debug('ApplyPatch', "Sandbox: apply_patch.$operation allowed by --sandbox-os-confined (per-path containment still enforced)");
+        return undef;
     }
 
-    return undef;
+    log_debug('ApplyPatch', "Sandbox: BLOCKED apply_patch.$operation");
+    return $self->error_result(
+        "Sandbox mode: apply_patch is disabled.\n\n" .
+        "The --sandbox flag blocks all filesystem write operations to prevent " .
+        "the agent from modifying files outside the protected project directory. " .
+        "This is a security feature — run CLIO without --sandbox to enable " .
+        "file modifications.\n\n" .
+        "If this process is already confined by an OS sandbox (container, bubblewrap, sandbox-exec), " .
+        "run with --sandbox-os-confined to enable writes inside that boundary. " .
+        "Each path in the patch is still validated against the project directory."
+    );
 }
 
 =head2 _get_path_authorizer

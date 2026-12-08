@@ -12,7 +12,8 @@ binmode(STDERR, ':encoding(UTF-8)');
 use parent 'CLIO::Tools::Tool';
 use CLIO::Util::ShellSyntax qw(check_shell_syntax);
 use CLIO::Util::Temp qw(temp_dir);
-use Cwd 'getcwd';
+use Cwd qw(getcwd abs_path);
+use File::Spec;
 use POSIX qw(WNOHANG dup2);
 use File::Temp ();
 use Time::HiRes ();
@@ -37,8 +38,8 @@ are used when available for isolated execution.
 
 sub new {
     my ($class, %opts) = @_;
-    
-    return $class->SUPER::new(
+
+    my $self = $class->SUPER::new(
         name => 'terminal_operations',
         description => q{Execute shell commands safely with validation and timeout.
 
@@ -71,6 +72,13 @@ QUICK EXAMPLE:
         operation_aliases => [qw(run execute shell check)],
         %opts,
     );
+
+    # The base class discards constructor keys it does not know about, so
+    # session_dir has to be stored here. It is the project working directory
+    # used by path authorization and by the sandbox working_directory guard.
+    $self->{session_dir} = $opts{session_dir} || '';
+
+    return $self;
 }
 
 =head2 before_route
@@ -78,23 +86,83 @@ QUICK EXAMPLE:
 Block all terminal operations in sandbox mode. The CommandAnalyzer denylist
 is defense-in-depth only — it cannot reliably classify all commands (full
 paths, encoding, interpreter exfiltration, etc.). In sandbox mode, no shell
-command should execute.
+command should execute unless the caller explicitly opted in with
+C<--sandbox-os-confined>, which is only appropriate when the process is
+already confined by an OS sandbox (container, bubblewrap, sandbox-exec).
 
 =cut
 
 sub before_route {
     my ($self, $operation, $params, $context) = @_;
 
-    if ($context && $context->{config} && $context->{config}->get('sandbox')) {
-        log_debug('TerminalOps', "Sandbox: BLOCKED terminal_operations.$operation");
-        return $self->error_result(
-            "Sandbox mode: Terminal operations are disabled.\n\n" .
-            "The --sandbox flag blocks all command execution to prevent arbitrary shell access. " .
-            "This is a security feature — there is no safe subset of shell commands to allow in sandboxed mode."
-        );
+    return undef unless $context && $context->{config};
+    return undef unless $context->{config}->get('sandbox');
+
+    if ($context->{config}->get('sandbox_os_confined')) {
+        log_debug('TerminalOps', "Sandbox: terminal_operations.$operation allowed by --sandbox-os-confined");
+        return undef;
     }
 
-    return undef;
+    log_debug('TerminalOps', "Sandbox: BLOCKED terminal_operations.$operation");
+    return $self->error_result(
+        "Sandbox mode: Terminal operations are disabled.\n\n" .
+        "The --sandbox flag blocks all command execution to prevent arbitrary shell access. " .
+        "This is a security feature — there is no safe subset of shell commands to allow in sandboxed mode.\n\n" .
+        "If this process is already confined by an OS sandbox (container, bubblewrap, sandbox-exec), " .
+        "run with --sandbox-os-confined to permit command execution inside that boundary."
+    );
+}
+
+=head2 _sandbox_terminal_enabled (Internal)
+
+Return true when sandbox mode is active and the caller declared the process
+OS-confined with C<--sandbox-os-confined>.
+
+=cut
+
+sub _sandbox_terminal_enabled {
+    my ($self, $context) = @_;
+
+    return 0 unless $context && $context->{config};
+    my $config = $context->{config};
+    return 0 unless $config->get('sandbox');
+    return $config->get('sandbox_os_confined') ? 1 : 0;
+}
+
+=head2 _sandbox_directory_allowed (Internal)
+
+Check an explicit working directory against the session project directory.
+Used only when sandbox mode permits terminal execution: it keeps the agent
+from casually running a command in an unrelated directory. It is an accident
+guard, not containment - the shell can still C<cd>.
+
+Arguments:
+- $dir: Working directory as given by the caller.
+
+Returns: ($allowed, $project_dir)
+
+=cut
+
+sub _sandbox_directory_allowed {
+    my ($self, $dir) = @_;
+
+    my $project_dir = $self->{session_dir};
+    return (1, undef) unless $project_dir && length $project_dir;
+
+    $project_dir = abs_path($project_dir) || $project_dir;
+
+    my $abs = File::Spec->file_name_is_absolute($dir)
+        ? File::Spec->canonpath($dir)
+        : File::Spec->rel2abs($dir, getcwd());
+    my $resolved = abs_path($abs) || File::Spec->canonpath($abs);
+
+    $project_dir =~ s{/+$}{};
+    $resolved    =~ s{/+$}{};
+
+    my $inside = ($resolved eq $project_dir) ||
+                 ($resolved =~ /^\Q$project_dir\E\//);
+
+    return ($inside ? 1 : 0, $project_dir);
 }
 
 =head2 get_tool_definition
@@ -203,6 +271,20 @@ sub execute_command {
         $working_dir = $context->{session}->{state}->{working_directory};
     }
     $working_dir ||= '.';
+
+    # An explicit working directory outside the project would step around the
+    # sandbox boundary before the command even runs. Reject it rather than
+    # silently chdir'ing out.
+    if ($params->{working_directory} && $self->_sandbox_terminal_enabled($context)) {
+        my ($allowed, $project_dir) = $self->_sandbox_directory_allowed($working_dir);
+        unless ($allowed) {
+            log_debug('TerminalOps', "Sandbox: BLOCKED working_directory '$working_dir' (outside $project_dir)");
+            return $self->error_result(
+                "Sandbox mode: Access denied to working directory '$working_dir' - " .
+                "path is outside project directory '$project_dir'"
+            );
+        }
+    }
     
     my $result;
     
