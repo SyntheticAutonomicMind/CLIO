@@ -130,5 +130,28 @@ ok_int($help_out =~ /--theme\s+<name>/, "--help lists --theme option");
     ok_int($out =~ /Error: --dir/, "--dir error shown before any API activity");
 }
 
+# ── unknown options are rejected ─────────────────────────────────────
+# An unrecognized flag used to be ignored silently. That turns a version
+# mismatch into a quiet behavior change: a launcher passes a flag this build
+# does not have, the flag is dropped, and the session runs in a mode nobody
+# asked for. An older build ignored --sandbox-os-confined, kept --sandbox, and
+# blocked every command with no explanation. A typo must fail loudly instead.
+{
+    my ($out, $rc) = run_clio('--totally-bogus-flag', '--list-models');
+    ok_int($rc != 0, "unknown option exits non-zero");
+    ok_int($out =~ /unknown option: --totally-bogus-flag/, "unknown option names the flag");
+    ok_int($out =~ /--help/, "unknown option points at --help");
+
+    # The exact misspelling that produced the silent session: a build without
+    # --sandbox-os-confined must not fall back to running with --sandbox on.
+    my ($mout, $mrc) = run_clio('--sandbox-os-confind', '--list-models');
+    ok_int($mrc != 0, "misspelled --sandbox-os-confined exits non-zero");
+    ok_int($mout =~ /unknown option/, "misspelled --sandbox-os-confined is reported");
+
+    # A known flag must still be accepted after the new scan.
+    my ($ok_out, $ok_rc) = run_clio('--input', '/session', '--exit');
+    ok_int($ok_rc == 0, "known options still parse");
+}
+
 print "\n--- Results: $pass passed, $fail failed ---\n";
 exit($fail > 0 ? 1 : 0);

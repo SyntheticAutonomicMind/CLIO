@@ -158,6 +158,55 @@ HELP
     exit 0;
 }
 
+# An unrecognized --flag used to be ignored without a word. That turns a
+# version mismatch into a quiet behavior change instead of an error: a launcher
+# written against a newer build passes a flag this one has never heard of, the
+# flag is dropped, and the session runs in a mode nobody asked for. A sandbox
+# wrapper that passes --sandbox with --sandbox-os-confined is the shape of it:
+# the second flag was dropped, --sandbox stayed, and every command came back
+# "Terminal operations are disabled" with nothing on screen saying why.
+# Reject what this build does not understand rather than dropping it.
+{
+    # Flags whose next argument is a value. A value that itself begins with
+    # '--' is treated as a flag: --enable --new must not swallow --new.
+    my %TAKES_VALUE = map { $_ => 1 } qw(
+        --config --dir --input --model --route --route-role --style --theme
+        --prompt --enable --disable
+        --sandbox-net --sandbox-net-port --sandbox-read
+        --sandbox-write-dir --sandbox-read-dir
+    );
+    my %KNOWN = map { $_ => 1 } qw(
+        --chat --config --debug --dir --disable --enable --exit --help
+        --incognito --input --list-models --list-spinners --list-styles
+        --list-themes --model --new --no-banner --no-color
+        --no-custom-instructions --no-log --no-ltm --no-session-replay
+        --no-session-save --no-system-skills --prompt --reduced-motion
+        --resume --route --route-role --sandbox --sandbox-net
+        --sandbox-net-port --sandbox-os --sandbox-os-confined
+        --sandbox-read --sandbox-read-dir --sandbox-write-dir --sessions
+        --style --theme
+    );
+
+    my $unknown;
+    for (my $i = 0; $i < @ARGV; $i++) {
+        my $arg = $ARGV[$i];
+        next unless defined $arg && $arg =~ /^--/;
+        if ($TAKES_VALUE{$arg}) {
+            $i++ if defined $ARGV[$i+1] && $ARGV[$i+1] !~ /^--/;
+            next;
+        }
+        if (!$KNOWN{$arg}) {
+            $unknown = $arg;
+            last;
+        }
+    }
+    if (defined $unknown) {
+        print STDERR "clio: unknown option: $unknown\n";
+        print STDERR "Run 'clio --help' for the options this build accepts.\n";
+        exit 2;
+    }
+}
+
 # --sandbox confines CLIO's own tools. It cannot confine a shell command,
 # because a shell goes wherever the user can. The boundary that holds is an
 # OS sandbox around the process, so --sandbox-os starts one and re-executes
