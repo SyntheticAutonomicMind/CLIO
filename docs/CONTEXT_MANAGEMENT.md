@@ -215,6 +215,37 @@ is still prompt tokens on every request.
 YaRN's own summary cap for the trim paths (session and recovery) is 2.5%
 of the context window, bounded to 4,000..60,000 characters.
 
+### Verbatim content is never sliced
+
+Inside the summary, content falls into two classes:
+
+**Verbatim** - user messages and interact Q/A. These are the record of
+human and agent intent. Their tails carry the acceptance criteria, the
+"do not do X" constraints, and a sub-agent's conclusion, which is
+exactly what a fixed character cap removes first. They are rendered
+whole or dropped whole.
+
+**Derived excerpts** - decisions, discoveries, blockers, next action.
+Sentences picked out of assistant prose, cut at a word boundary.
+
+When the assembled summary exceeds its cap, whole items are evicted
+lowest-priority section first:
+
+```text
+files (80) -> commits (70) -> discoveries (60) -> decisions (50)
+  -> blockers (40) -> next action (30) -> discussion (20)
+  -> user requests (10) -> [current task: protected, never evicted]
+```
+
+Every eviction is counted in an omission marker so the model can see
+that material is missing instead of silently reading a truncated
+message. If protected content alone exceeds the cap, the summary is
+returned oversized and a debug line records the overrun.
+
+Multi-line values are indented two spaces on continuation lines, so a
+user message containing newlines round-trips through the parser instead
+of being cut at the first line that resembles a section header.
+
 The summary is deterministic: identical dropped turns and task produce
 byte-identical output. The projection caches it by signature (including
 the cap) so it is not regenerated on every iteration.
@@ -320,6 +351,7 @@ so it never falls back to an optimistic constant.
 | 2026-11-15 | Trim to a target (0.75) instead of to the limit | Trims stopped firing every few turns |
 | 2026-11-15 | Strip tool_call bookkeeping from every payload | `_emitted_name` and friends no longer sent |
 | 2026-11-15 | Budget-driven recent window; tail scales with volume; reasoning_content not echoed; `max_tokens` no longer read as a context window; validator ratio default fixed | See below |
+| 2026-12-09 | Verbatim content (user messages, interact Q/A) is never sliced; over-cap eviction replaces tail truncation; current task rendered once | See below |
 
 ### Defects found in this audit
 
@@ -362,6 +394,21 @@ Measured against real payloads captured from OpenRouter for sessions
 7. **Tool schema tokens were computed twice** (validator and any caller
    that needed the number) with the same formula. Now one function,
    `TokenEstimator::estimate_tools_tokens`.
+
+8. **Every user message and interact reply was sliced to a character cap
+   inside the summary.** User messages were cut at 600 characters, interact
+   questions and answers at 1,500. Measured on a 1,691-character request
+   with 13,104 characters of summary budget available: 1,291 characters out
+   of a 600-character prefix, the tail gone, and the same fragment emitted
+   twice (once as `Current task:`, once as a request bullet). A 3,268-char
+   sub-agent report lost its `CRITICAL FINDING` conclusion while its step
+   log survived. Across cycles the carried `[original]` request was
+   re-truncated by the same 600-char regex each time, eroding the session's
+   original task a little on every compression.
+   Fixed: verbatim content is rendered whole or evicted whole, over-cap
+   eviction replaces tail truncation, the `[original]` marker round-trips
+   without a length bound, and the current task is emitted once with the
+   marker folded onto its line when the duplicate bullet is dropped.
 
 Reported symptom that was not a defect: "trims at 300k on a 1M model".
 The billing log records the provider's native prompt count, which includes

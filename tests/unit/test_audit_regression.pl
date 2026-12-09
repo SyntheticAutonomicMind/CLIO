@@ -23,16 +23,15 @@ use CLIO::Memory::TokenEstimator qw(estimate_tokens);
 use CLIO::Core::API::MessageValidator qw(validate_and_truncate);
 
 # ===========================================================================
-# 1. Collaboration Discussion respects context-scaled max_collab_len
+# 1. Collaboration Q/A is stored verbatim - never sliced to a length cap
 # ===========================================================================
-subtest 'Collaboration Q/A preserved at full max_collab_len (128K)' => sub {
+subtest 'Collaboration Q/A preserved verbatim (no character cap)' => sub {
     my $yarn = CLIO::Memory::YaRN->new();
     my $limits = CLIO::Memory::YaRN::_compute_limits(131072);
-    my $expected = $limits->{collaboration_len};
-    # sanity: at 128K baseline it should be 1500
-    is($expected, 1500, '128K collaboration_len = 1500');
+    ok(!exists $limits->{collaboration_len},
+        'no collaboration_len in limits: interact content is not length-capped');
 
-    my $long_q = 'x' x 1600;   # exceeds old 300 cap
+    my $long_q = 'x' x 1600;
     my $long_a = 'y' x 1600;
 
     my @messages = (
@@ -45,7 +44,6 @@ subtest 'Collaboration Q/A preserved at full max_collab_len (128K)' => sub {
 
     my $r = $yarn->compress_messages(\@messages, context_window => 131072);
 
-    # Extract Q and A from the Discussion section
     my ($q_len, $a_len);
     if ($r->{content} =~ /Discussion:\n(.*?)(?=\n[A-Z][\w ]+:|\n<\/thread_summary>|\z)/s) {
         my $disc = $1;
@@ -54,14 +52,9 @@ subtest 'Collaboration Q/A preserved at full max_collab_len (128K)' => sub {
     }
 
     ok(defined $q_len, 'Q line found in Discussion') or diag("content:\n" . $r->{content});
-    ok(length($q_len) > 300, 'Q preserved beyond old 300-char hardcode (got ' . length($q_len) . ')')
-        or diag("Q was: '$q_len'");
-    is(int(length($q_len)), $expected, 'Q truncated to max_collab_len (1500)')
-        or diag("Q length: " . length($q_len) . ", expected: $expected");
-
+    is(length($q_len), 1600, 'Q preserved at full length (not sliced)');
     ok(defined $a_len, 'A line found in Discussion');
-    ok(length($a_len) > 300, 'A preserved beyond old 300-char hardcode (got ' . length($a_len) . ')');
-    is(int(length($a_len)), $expected, 'A truncated to max_collab_len (1500)');
+    is(length($a_len), 1600, 'A preserved at full length (not sliced)');
 };
 
 # ===========================================================================
@@ -148,59 +141,41 @@ subtest 'Collaboration parser round-trip preserves Q and A correctly' => sub {
 };
 
 # ===========================================================================
-# 4. [original] carryover preserves full max_ur_len (not truncated to 300)
+# 4. [original] carryover preserves the whole request, with no length cap
 # ===========================================================================
-subtest '[original] carryover preserves full user_request_len' => sub {
+subtest '[original] carryover preserves the full user request' => sub {
     my $yarn = CLIO::Memory::YaRN->new();
     my $limits = CLIO::Memory::YaRN::_compute_limits(131072);
-    my $ur_len = $limits->{user_request_len};
-    is($ur_len, 600, '128K user_request_len = 600');
+    ok(!exists $limits->{user_request_len},
+        'no user_request_len in limits: user messages are not length-capped');
 
-    # Create a user request that is exactly 600 chars (will be extracted at 600)
-    my $long_req = 'A' x 600;
-    my @messages = (
-        { role => 'user', content => $long_req },
-    );
-    # Need > max_ur_display (16) requests to trigger [original] preservation
-    # Actually, first_user_request is set when @user_requests > $max_ur_display
-    # Let's push many requests so the first one is saved as [original]
-    my @many;
-    for my $i (1..20) {
-        push @many, { role => 'user', content => "Request $i: " . ('B' x 50) };
-        push @many, { role => 'assistant', content => 'ok' };
-    }
-    my $summary = $yarn->compress_messages(\@many, context_window => 131072);
+    # A specification whose tail carries the constraint that matters.
+    my $head = 'REQUIREMENTS: ' . ('build the widget subsystem. ' x 40);
+    my $tail = 'FINAL CONSTRAINT: never drop the user message.';
+    my $long_req = $head . $tail;
+    ok(length($long_req) > 600, 'fixture exceeds the old 600-char cap');
 
-    # The first user request should be [original]
-    if ($summary->{content} =~ /\[- \[original\] (.+)\]/) {
-        # Extract the [original] line
-        my ($orig) = $summary->{content} =~ /^- \[original\] (.+)$/m;
-        ok(defined $orig, '[original] marker present');
-        # It should be the first request (truncated to max_ur_len=600)
-        like($orig, qr/^- Request 1:/, 'first request preserved as [original]');
-    }
-
-    # Now verify carryover: parse back the [original] and check full length
-    my @exchanges;
-    my @user_reqs;
-    CLIO::Memory::YaRN::_parse_previous_summary($summary->{content}, {
-        commits => [], files_touched => [], decisions => [],
-        user_requests => \@user_reqs, collaboration_exchanges => [],
-    });
-
-    # The carried original should be preserved at up to max_ur_len
-    # Re-compress with a short new task to force carryover
-    my @next = ({ role => 'user', content => 'continue' });
-    my $r2 = $yarn->compress_messages(\@next,
-        original_task => 'continue',
-        previous_summary => $summary->{content},
+    my @messages = ({ role => 'user', content => $long_req });
+    my $summary = $yarn->compress_messages(\@messages,
+        original_task => $long_req,
         context_window => 131072,
     );
 
-    # The carried original should appear in the new summary
-    # (as [original] or as Current task)
-    ok($r2->{content} =~ /Request 1/, 'carried original task survives the cycle')
-        or diag("content:\n" . $r2->{content});
+    like($summary->{content}, qr/FINAL CONSTRAINT: never drop the user message\./,
+        'tail of the user message survives compression');
+    ok(index($summary->{content}, $long_req) >= 0,
+        'user message rendered byte-for-byte, not sliced');
+
+    # Carryover: the whole request comes back on the next cycle.
+    my @next = ({ role => 'user', content => 'continue' });
+    my $r2 = $yarn->compress_messages(\@next,
+        original_task    => 'continue',
+        previous_summary => $summary->{content},
+        context_window   => 131072,
+    );
+
+    like($r2->{content}, qr/FINAL CONSTRAINT: never drop the user message\./,
+        'carried original keeps its tail across a cycle');
 };
 
 # ===========================================================================

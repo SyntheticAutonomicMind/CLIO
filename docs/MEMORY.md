@@ -77,14 +77,22 @@ When the context window needs trimming, `compress_messages()` takes the messages
 
 | Category | What's Extracted | 128K default | Scales with context |
 |----------|-----------------|-------------|---------------------|
-| **User requests** | The last N user messages (truncated to ~600 chars each) | 16 | Yes (down to 5 at 32K, up to 64 at 1M) |
+| **User requests** | Every user message, **verbatim and uncapped**. The oldest surviving request is marked `[original]`. No count limit: the summary budget decides, and evictions are recorded. | budget-bound | Budget only |
 | **Current task** | Most recent substantive user message (>= 50 chars) | — | Short acks (yes, go ahead) are filtered |
 | **Git commits** | Commit hashes and messages from tool output | 30 | Yes (down to 5 at 32K, up to 120 at 1M) |
 | **Files touched** | File paths from tool call arguments (path, new_path, old_path), deduplicated | 50 | Yes (down to 10 at 32K, up to 200 at 1M) |
 | **Key decisions** | Collaboration exchanges with metadata or [COLLABORATION] prefix | 8 | Yes (down to 2 at 32K, up to 32 at 1M) |
-| **Discussion** | Collaboration Q/A pairs from interact tool calls | 10 | Yes |
+| **Discussion** | Collaboration Q/A pairs from interact tool calls, **verbatim and uncapped** | 10 | Yes (count only) |
+
+**Verbatim content is never sliced.** User messages and interact Q/A are the record of human and agent intent, and their tails carry the acceptance criteria, the "do not do X" constraints, and a sub-agent's conclusion. They are rendered whole or dropped whole. Every drop is counted in an omission marker (`- [N items omitted to fit the summary budget]`), so the model can see that material is missing rather than silently reading half a message.
+
+**Derived excerpts** (decisions, discoveries, blockers, next action) are sentences picked out of assistant prose. Those are cut at a word boundary, with the caps in the table above.
+
+**Eviction priority.** When the assembled summary exceeds its cap, whole items are evicted lowest-priority section first: files, commits, discoveries, decisions, blockers, next action, discussion, user requests. The `Current task` line is protected and is never evicted. If protected content alone exceeds the cap, the summary is returned oversized and a debug line records the overrun - an oversized summary is recoverable, a sliced requirement is not.
 
 **Context-aware budgeting:** The trim-path summary cap scales with the model's context window at ~2.5% of the context window in tokens (converted to characters via the TokenEstimator ratio). For 128K contexts this produces ~12,800 chars (up from the previous hardcoded 4,000). For 256K it is ~25,600 chars; for 1M it is capped at 60,000 chars. The per-turn compressed tail is sized by what it replaces rather than by the window alone: max(0.5% of the context window, 10% of the dropped tokens), capped at 4% of the prompt budget. See [Context Management](CONTEXT_MANAGEMENT.md).
+
+**Multi-line content round-trips.** Continuation lines inside a summary item are indented two spaces, so a user message containing newlines (a pasted stack trace, an `Error: ...` line) is read back as item content rather than mistaken for the next section header.
 
 **Token estimation** uses `CLIO::Memory::TokenEstimator` (learned ratio from API feedback, default 4.0 chars/token) rather than a hardcoded 2.5 ratio.
 

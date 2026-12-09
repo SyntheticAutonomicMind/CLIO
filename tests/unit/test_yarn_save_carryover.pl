@@ -53,9 +53,16 @@ EOF
     );
 
     like($r->{content}, qr/Current task:/, 'Current task section present');
-    like($r->{content}, qr/- The initial widget construction task/, 'previous original request carried forward');
+    like($r->{content}, qr/Current task: \[original\] The initial widget construction task/,
+        'previous original request carried forward on the task line, marker intact');
     like($r->{content}, qr/- Follow up request/, 'previous user request carried forward');
     like($r->{content}, qr/next step/, 'new user request included');
+
+    # The current task must be rendered once. Emitting it both as the task
+    # line and as a duplicate bullet wasted the summary budget on a second
+    # copy of the same text.
+    my $task_occurrences = () = $r->{content} =~ /The initial widget construction task/g;
+    is($task_occurrences, 1, 'current task text rendered exactly once');
 
     unlike($r->{content}, qr/Commits:|Files:|Decisions:|Tools:|Git commits|Files created|Tool usage/,
         'no statistical noise sections in slim output');
@@ -142,7 +149,7 @@ EOF
         original_task => 'no',
         previous_summary => $summary_full,
     );
-    like($r->{content}, qr/Current task: The initial widget construction task/,
+    like($r->{content}, qr/Current task: (?:\[original\] )?The initial widget construction task/,
         'carried [original] (>=50 chars) populates Current task');
 };
 
@@ -166,15 +173,16 @@ EOF
         original_task => 'continue doing the thing please',
         previous_summary => $summary,
     );
-    like($r->{content}, qr/Current task: The initial widget construction task/,
+    like($r->{content}, qr/Current task: (?:\[original\] )?The initial widget construction task/,
         'carried task used when caller original_task is short');
 
     my @ct_lines = ($r->{content} =~ /^Current task: ([^\n]+)$/mg);
     is(scalar(@ct_lines), 1, 'exactly one Current task line emitted');
-    is($ct_lines[0], 'The initial widget construction task', 'Current task body is carried task value');
+    is($ct_lines[0], '[original] The initial widget construction task',
+        'Current task body is the carried task value');
 };
 
-# Test 5: User request bullet lines are line-bounded (no cross-line bleed)
+# Test 5: User request bullets keep their own line (no cross-line bleed)
 subtest 'user request bullets are line-bounded' => sub {
     my $yarn = CLIO::Memory::YaRN->new();
 
@@ -187,10 +195,14 @@ subtest 'user request bullets are line-bounded' => sub {
         original_task => 'First request'
     );
 
-    my ($req_block) = ($r->{content} =~ /^Recent user requests:\n((?:- [^\n]+\n?)+)/m);
-    ok($req_block, 'Recent user requests section captured');
-    like($req_block, qr/First request/, 'first request in section');
-    like($req_block, qr/Second request/, 'second request in section');
+    # Both texts must appear. The most recent one is also the current
+    # task, so it is rendered once as "Current task:" instead of a
+    # duplicate bullet.
+    like($r->{content}, qr/First request/, 'first request present');
+    like($r->{content}, qr/Second request/, 'second request present');
+    my @first_lines = ($r->{content} =~ /^- .*First request.*$/mg);
+    is(scalar(@first_lines), 1, 'first request rendered as exactly one bullet');
+    unlike($first_lines[0] // '', qr/Second request/, 'bullet does not bleed into the next request');
 };
 
 done_testing();

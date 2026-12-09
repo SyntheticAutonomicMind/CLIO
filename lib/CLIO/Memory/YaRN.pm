@@ -211,13 +211,22 @@ sub load {
 }
 
 # Truncate text to $max bytes, ending at a word boundary, appending '...'.
+#
+# Used for DERIVED EXCERPTS only (a sentence picked out of assistant prose).
+# Verbatim user messages and interact replies are never passed through
+# here - see _render_sections.
 sub _truncate {
     my ($text, $max) = @_;
     return '' unless defined $text && length($text);
     return $text unless length($text) > $max;
     my $truncated = substr($text, 0, $max);
-    $truncated =~ s/\s+\S*$//;
-    return $truncated . '...';
+    my $trimmed = $truncated;
+    $trimmed =~ s/\s+\S*$//;
+    # Fall back to a hard cut when the word boundary would discard most of
+    # the window: an unbroken token (URL, hash, long log line) has no
+    # boundary to find, and blanking the excerpt is worse than cutting it.
+    $trimmed = $truncated if length($trimmed) < length($truncated) / 2;
+    return $trimmed . '...';
 }
 
 # Extract plain text from message content, handling both scalar strings
@@ -245,16 +254,27 @@ sub _extract_content_text {
 
 # Default limits (designed for 128K-context models). _compute_limits()
 # scales these down for smaller contexts and up for larger ones.
-our $DEFAULT_MAX_USER_REQUESTS     = 16;
 our $DEFAULT_MAX_DECISIONS         = 8;
 our $DEFAULT_MAX_COLLABORATION     = 10;
 our $DEFAULT_MAX_FILES             = 50;
 our $DEFAULT_MAX_COMMITS           = 30;
 our $DEFAULT_MAX_DISCOVERIES       = 8;
 our $DEFAULT_MAX_BLOCKERS          = 4;
-our $DEFAULT_USER_REQUEST_LEN      = 600;
+
+# Length caps that remain are for DERIVED EXCERPTS only - sentences the
+# compressor picks out of assistant prose (a decision, a finding, the
+# next action). Those are excerpts by construction, and _truncate cuts
+# them at a word boundary.
+#
+# There is deliberately no equivalent cap for VERBATIM content: user
+# messages and interact Q/A answers. A user message cut at a fixed
+# character offset loses its tail, and the tail is where acceptance
+# criteria, "do not do X" constraints, and a sub-agent's conclusion
+# live. Verbatim items are rendered whole or dropped whole; see
+# _render_sections. The previous $DEFAULT_USER_REQUEST_LEN (600) and
+# $DEFAULT_COLLABORATION_LEN (1500) were removed for exactly that
+# reason.
 our $DEFAULT_DECISION_LEN          = 500;
-our $DEFAULT_COLLABORATION_LEN     = 1500;
 our $DEFAULT_DISCOVERY_LEN         = 400;
 our $DEFAULT_NEXT_ACTION_LEN       = 300;
 
@@ -335,26 +355,22 @@ sub _compute_limits {
     $context_window = _default_context_window() unless $context_window && $context_window > 0;
 
     my %limits = (
-        user_requests      => $DEFAULT_MAX_USER_REQUESTS,
         decisions          => $DEFAULT_MAX_DECISIONS,
         collaboration      => $DEFAULT_MAX_COLLABORATION,
         files              => $DEFAULT_MAX_FILES,
         commits            => $DEFAULT_MAX_COMMITS,
         discoveries        => $DEFAULT_MAX_DISCOVERIES,
         blockers           => $DEFAULT_MAX_BLOCKERS,
-        user_request_len   => $DEFAULT_USER_REQUEST_LEN,
         decision_len       => $DEFAULT_DECISION_LEN,
-        collaboration_len  => $DEFAULT_COLLABORATION_LEN,
         discovery_len      => $DEFAULT_DISCOVERY_LEN,
         next_action_len    => $DEFAULT_NEXT_ACTION_LEN,
     );
 
     if ($context_window < 131072) {
         my $scale = $context_window / 131072;
-        for my $k (qw(user_requests decisions collaboration files commits discoveries)) {
+        for my $k (qw(decisions collaboration files commits discoveries)) {
             $limits{$k} = int($limits{$k} * $scale);
         }
-        $limits{user_requests}   = 5  if $limits{user_requests}   < 5;
         $limits{decisions}       = 2  if $limits{decisions}       < 2;
         $limits{collaboration}   = 2  if $limits{collaboration}   < 2;
         $limits{files}           = 10 if $limits{files}           < 10;
@@ -366,9 +382,8 @@ sub _compute_limits {
         my $scale = 1.5;  # 256K and above: start at 1.5x
         $scale = 2.0 if $context_window >= 524288;
         $scale = 4.0 if $context_window >= 1048576;
-        for my $k (qw(user_requests decisions collaboration files commits
-                      user_request_len decision_len collaboration_len
-                      discovery_len next_action_len)) {
+        for my $k (qw(decisions collaboration files commits
+                      decision_len discovery_len next_action_len)) {
             $limits{$k} = int($limits{$k} * $scale);
         }
     }
@@ -421,13 +436,10 @@ sub compress_messages {
     my $max_chars = _compute_summary_cap($context_window);
     $max_chars = $opts{max_chars} if exists $opts{max_chars} && defined $opts{max_chars} && $opts{max_chars} > 0;
 
-    my $max_ur_len         = $limits->{user_request_len};
     my $max_decisions      = $limits->{decisions};
     my $max_collaboration  = $limits->{collaboration};
     my $max_files          = $limits->{files};
     my $max_commits        = $limits->{commits};
-    my $max_ur_display     = $limits->{user_requests};
-    my $max_collab_len     = $limits->{collaboration_len};
     my $max_decision_len   = $limits->{decision_len};
     my $max_discoveries    = $limits->{discoveries};
     my $max_blockers       = $limits->{blockers};
@@ -478,40 +490,55 @@ sub compress_messages {
             discoveries             => \@discoveries,
             blockers                => \@blockers,
         });
-        # Extract carried forward next_action
-        if ($previous_summary =~ /^Next action: (.+)$/m) {
-            $next_action = $1;
-            $next_action =~ s/\s+$//;
+        # Extract carried forward next_action. Read through the same
+        # continuation-aware field reader the writer produces, so a
+        # multi-line value survives the cycle.
+        my $carried_next = _extract_indented_field($previous_summary, 'Next action');
+        $next_action = $carried_next if defined $carried_next && length $carried_next;
+    }
+
+    # Carry forward the original task marker. The [original] bullet is
+    # parsed by _parse_previous_summary into @user_requests with its
+    # anchor flag intact, so the text comes from there rather than from a
+    # second regex pass. The old regexes bounded the capture at
+    # user_request_len, which meant the carried original was silently
+    # shortened on the first cycle and then again on every cycle after
+    # it - the requirement eroded a little each time it was carried.
+    my ($anchor_req) = grep { ref($_) eq 'HASH' && $_->{anchor} } @user_requests;
+    if ($anchor_req) {
+        $opts{_carried_original} = $anchor_req->{text};
+    } else {
+        # Legacy "Original task:" header (pre-current format).
+        my $legacy = _extract_indented_field($previous_summary, 'Original task');
+        if (defined $legacy && length $legacy) {
+            $opts{_carried_original} = $legacy;
+        } else {
+            # No explicit anchor survived. The previous cycle's current
+            # task is the best evidence available for the session's
+            # original request, and re-anchoring from it keeps the chain
+            # intact across cycles instead of letting the label drift to
+            # whichever request happens to be oldest.
+            my $prev = _extract_indented_field($previous_summary, 'Current task');
+            $opts{_carried_original} = $prev if defined $prev && length $prev;
         }
     }
 
-    # Carry forward the original task marker. Anchored to the bullet
-    # line so body text mentioning "[original]" elsewhere isn't adopted.
-    # Also support the legacy "Original task:" header (pre-current format).
-    if ($previous_summary =~ /^- \[original\] ([^\n]{1,$max_ur_len})$/m) {
-        $opts{_carried_original} = $1;
-    } elsif ($previous_summary =~ /- \[original\] ([^\n]{1,$max_ur_len})/s) {
-        $opts{_carried_original} = $1;
-    }
-    if (!$opts{_carried_original}
-        && $previous_summary =~ /^Original task: (.{1,$max_ur_len})$/m) {
-        $opts{_carried_original} = $1;
-    }
     # Carry forward the Current task line (used when caller's
-    # original_task is too short to be substantive).
-    if ($previous_summary =~ /^Current task: (.{1,$max_ur_len})$/m) {
-        my $prev_task = $1;
-        $prev_task =~ s/\s+$//;
-        if (!$original_task || length($original_task) < 50) {
-            $opts{_carried_task} = $prev_task;
-        }
-    }
-    if (!$opts{_carried_task}
-        && $previous_summary =~ /^Original task: (.{1,$max_ur_len})$/m) {
-        my $prev_task = $1;
-        $prev_task =~ s/\s+$//;
-        if (!$original_task || length($original_task) < 50) {
-            $opts{_carried_task} = $prev_task;
+    # original_task is too short to be substantive). A task line that
+    # carries the [original] marker is the session's original request -
+    # that identity survives here even when the bullet was folded into
+    # the task line to avoid rendering the same text twice.
+    if (!$original_task || length($original_task) < 50) {
+        my $prev_task = _extract_indented_field($previous_summary, 'Current task');
+        if (defined $prev_task && length $prev_task) {
+            if ($prev_task =~ s/^\[original\]\s*//) {
+                $opts{_carried_original} = $prev_task
+                    unless $opts{_carried_original};
+            }
+            $opts{_carried_task} = $prev_task if length $prev_task;
+        } elsif (!$opts{_carried_task}) {
+            my $legacy = _extract_indented_field($previous_summary, 'Original task');
+            $opts{_carried_task} = $legacy if defined $legacy && length $legacy;
         }
     }
 
@@ -520,9 +547,15 @@ sub compress_messages {
         my $content = _extract_content_text($msg->{content});
 
         if ($role eq 'user') {
-            my $summary = substr($content, 0, $max_ur_len);
-            $summary .= '...' if length($content) > $max_ur_len;
-            push @user_requests, $summary;
+            # Verbatim. A user message is the one thing in the context a
+            # character cap must never touch: its tail is where the
+            # acceptance criteria and the "do not do X" constraints live,
+            # and slicing at a fixed offset drops exactly that. Size is
+            # governed later by whole-item eviction under the summary
+            # budget (_render_sections), which keeps an item intact or
+            # drops it whole - it never renders half of one.
+            push @user_requests, { text => $content, anchor => 0 }
+                if length $content;
         }
         elsif ($role eq 'assistant') {
             # Collaboration/decision messages (identified by metadata or
@@ -531,12 +564,12 @@ sub compress_messages {
             if ($collab_type) {
                 my $dec = $content;
                 $dec =~ s/\s+/ /g;
-                push @decisions, substr($dec, 0, $max_decision_len);
+                push @decisions, _truncate($dec, $max_decision_len);
             } elsif ($content =~ /\[COLLABORATION\](.+)/s) {
                 # Legacy: [COLLABORATION] text prefix (backward compat)
                 my $dec = $1;
                 $dec =~ s/\s+/ /g;
-                push @decisions, substr($dec, 0, $max_decision_len);
+                push @decisions, _truncate($dec, $max_decision_len);
             }
 
             # Tool calls - extract paths, count operations, pair interact calls
@@ -592,7 +625,7 @@ sub compress_messages {
                     next if length($sent) < 20;
                     if ($sent =~ /\b(discovered|found that|conclusion|key finding|important|significant|revealed|shows that|indicates that|turns out|actually)\b/i) {
                         $sent =~ s/\s+/ /g;
-                        push @discoveries, substr($sent, 0, $max_discovery_len);
+                        push @discoveries, _truncate($sent, $max_discovery_len);
                     }
                 }
             }
@@ -607,7 +640,7 @@ sub compress_messages {
                     my ($m) = $content =~ /\b((?:next[^\n]*?,?\s*(?:I'll|we should|will)[^.]{0,80}|next step[^\n]*:[^\n]{0,80}|after that[^\n]*,?\s*(?:I'll|we'll|let's|will)[^.]{0,80}|then[^\n]*,?\s*(?:I'll|we'll|let's|will)[^.]{0,80}))/i;
                     if ($m) {
                         $m =~ s/\s+/ /g;
-                        $next_action = substr($m, 0, $max_next_action_len);
+                        $next_action = _truncate($m, $max_next_action_len);
                     }
                 }
             }
@@ -615,15 +648,14 @@ sub compress_messages {
         elsif ($role eq 'tool') {
             # Pair collaboration responses with their questions
             if ($msg->{tool_call_id} && exists $collab_tool_calls{$msg->{tool_call_id}}) {
-                my $question = $collab_tool_calls{$msg->{tool_call_id}};
-                my $response = $content;
-                $question = substr($question, 0, $max_collab_len) . '...'
-                    if length($question) > $max_collab_len;
-                $response = substr($response, 0, $max_collab_len) . '...'
-                    if length($response) > $max_collab_len;
+                # Verbatim, like user messages. An interact reply is the
+                # human's answer or a sub-agent's report, and the part
+                # that matters (the conclusion, the decision, the fix) is
+                # at the end. Capping it at a fixed length kept the
+                # preamble and dropped the finding.
                 push @collaboration_exchanges, {
-                    question => $question,
-                    response => $response,
+                    question => $collab_tool_calls{$msg->{tool_call_id}},
+                    response => $content,
                 };
                 delete $collab_tool_calls{$msg->{tool_call_id}};
             }
@@ -655,7 +687,7 @@ sub compress_messages {
             my $content = $entry->{content} // '';
             next unless length $content;
             $content =~ s/\s+/ /g;
-            push @discoveries, substr($content, 0, $max_discovery_len);
+            push @discoveries, _truncate($content, $max_discovery_len);
         }
     }
 
@@ -668,7 +700,7 @@ sub compress_messages {
             next unless defined $item && length($item);
             my $b = $item;
             $b =~ s/\s+/ /g;
-            push @blockers, substr($b, 0, $max_discovery_len);
+            push @blockers, _truncate($b, $max_discovery_len);
         }
     }
 
@@ -710,29 +742,37 @@ sub compress_messages {
         @collaboration_exchanges > $max_collaboration
             ? @collaboration_exchanges - $max_collaboration : 0);
 
-    # Always preserve the FIRST user request (the original session task)
-    # when we have more than the display limit. Use carried original
-    # from previous summary if available (survives cycles).
-    my $first_user_request;
-    if (@user_requests > $max_ur_display) {
-        $first_user_request = $user_requests[0];
-        splice(@user_requests, 0, 1);
-        my $keep = $max_ur_display - 1;
-        splice(@user_requests, 0, @user_requests - $keep) if @user_requests > $keep;
-    }
-    if ($opts{_carried_original}) {
-        my $carried = $opts{_carried_original};
-        unless (grep { $_ eq $carried } @user_requests) {
-            $first_user_request = $carried unless $first_user_request;
+    # User requests are NOT capped by count here. A count cap dropped
+    # items that would have fit, and it dropped them silently. The
+    # renderer below evicts an item only when the character budget
+    # actually forces it, and records every eviction in an omission
+    # marker.
+    my @request_items = _coerce_request_items(\@user_requests);
+
+    # An [original] anchor from a previous cycle arrives as a flagged
+    # item. If nothing is anchored, restore the carried original as an
+    # anchored item - unless its text is already in the list, so this
+    # cannot duplicate a request.
+    my $has_anchor = scalar(grep { $_->{anchor} } @request_items);
+    if (!$has_anchor && $opts{_carried_original}) {
+        my $key = _normalize_for_dedupe($opts{_carried_original});
+        unless (grep { _normalize_for_dedupe($_->{text}) eq $key } @request_items) {
+            unshift @request_items, {
+                text   => $opts{_carried_original},
+                anchor => 1,
+            };
+            $has_anchor = 1;
         }
+    }
+    if (!$has_anchor && @request_items) {
+        $request_items[0]{anchor} = 1;
     }
 
     # Find effective task: prefer carried task, then most recent
     # substantive user request, falling back to the caller's
     # original_task. Short acknowledgements ("yes", "go ahead")
     # do not replace a meaningful current task.
-    my @all_requests = @user_requests;
-    unshift @all_requests, $first_user_request if $first_user_request;
+    my @all_requests = map { $_->{text} } @request_items;
 
     my $effective_task;
     if ($opts{_carried_task} && length($opts{_carried_task})) {
@@ -751,115 +791,117 @@ sub compress_messages {
         );
     }
 
-    # Build summary. Includes collaboration exchanges, in a
-    # self-consistent format that _parse_previous_summary can round-trip.
+    # Discoveries and blockers: dedup, then keep the most recent N.
+    # These are derived excerpts, so a count cap is appropriate - the
+    # budget-driven eviction below handles the rest.
+    @discoveries = reverse(@discoveries);
+    @discoveries = do { my %s; grep { !$s{$_}++ } @discoveries };
+    @discoveries = reverse(@discoveries);
+    splice(@discoveries, 0,
+        @discoveries > $max_discoveries
+            ? @discoveries - $max_discoveries : 0);
+
+    @blockers = do { my %s; grep { !$s{$_}++ } @blockers };
+    splice(@blockers, 0,
+        @blockers > $max_blockers
+            ? @blockers - $max_blockers : 0);
+
+    # Build the summary from sections. Collaboration exchanges are
+    # included in a self-consistent format that _parse_previous_summary
+    # can round-trip.
+    #
     # Note: tool-operation counts are intentionally NOT included — they
     # are non-deterministic (they change every turn as the agent makes
-    # more tool calls) and break OpenRouter's prefix cache stability
-    # (the count appears inside the compressed_tail which is now folded
-    # into the user message at the end of the array, but it still
-    # causes unnecessary divergence in any comparison).
-    my @parts;
-    push @parts, "<thread_summary>";
-    push @parts, "";
-
-    if ($effective_task) {
-        push @parts, "Current task: " . substr($effective_task, 0, $max_ur_len);
-        push @parts, "";
-    }
-
-    if (@user_requests || $first_user_request) {
-        push @parts, "Recent user requests:";
-        if ($first_user_request && !grep { $_ eq $first_user_request } @user_requests) {
-            push @parts, "- [original] $first_user_request";
+    # more tool calls) and break OpenRouter's prefix cache stability.
+    #
+    # Double-charge guard: when the current task is also one of the
+    # request bullets, emit it once (as "Current task:") and drop the
+    # duplicate bullet. Emitting both spent half the budget on a second
+    # copy of the same fragment. If the dropped bullet was the [original]
+    # anchor, the marker moves onto the task line so the identity of the
+    # original request is not lost.
+    my $task_is_original = 0;
+    if (defined $effective_task && length $effective_task) {
+        my $task_key = _normalize_for_dedupe($effective_task);
+        my @kept;
+        for my $item (@request_items) {
+            if (_normalize_for_dedupe($item->{text}) eq $task_key) {
+                $task_is_original = 1 if $item->{anchor};
+                next;
+            }
+            push @kept, $item;
         }
-        push @parts, "- $_" for @user_requests;
-        push @parts, "";
+        @request_items = @kept;
     }
 
-    # Key decisions (collaboration metadata + [COLLABORATION] prefix)
-    if (@decisions) {
-        push @parts, "Key decisions:";
-        for my $d (@decisions) {
-            push @parts, "- " . substr($d, 0, $max_decision_len);
-        }
-        push @parts, "";
-    }
+    # Section order and priority. Priority decides what is evicted when
+    # the summary exceeds its cap: the larger the number, the sooner the
+    # section gives up items. Verbatim human content (user requests,
+    # interact Q/A) outranks derived excerpts (findings, commits, paths).
+    # "Current task" is protected outright - it is never evicted.
+    my @sections = (
+        {
+            label     => 'Current task',
+            priority  => 0,
+            protected => 1,
+            inline    => 1,
+            items     => (defined $effective_task && length $effective_task)
+                            ? [ {
+                                  text => ($task_is_original
+                                            ? '[original] ' . $effective_task
+                                            : $effective_task),
+                              } ]
+                            : [],
+        },
+        {
+            label    => 'Recent user requests',
+            priority => 10,
+            items    => \@request_items,
+        },
+        {
+            label    => 'Discussion',
+            priority => 20,
+            items    => [
+                map {
+                    { text => 'Q: ' . ($_->{question} // '')
+                              . "\nA: " . ($_->{response} // '') }
+                } @collaboration_exchanges
+            ],
+        },
+        {
+            label    => 'Next action',
+            priority => 30,
+            inline   => 1,
+            items    => $next_action ? [ { text => $next_action } ] : [],
+        },
+        {
+            label    => 'Current blockers',
+            priority => 40,
+            items    => [ map { { text => $_ } } @blockers ],
+        },
+        {
+            label    => 'Key decisions',
+            priority => 50,
+            items    => [ map { { text => $_ } } @decisions ],
+        },
+        {
+            label    => 'Discoveries',
+            priority => 60,
+            items    => [ map { { text => $_ } } @discoveries ],
+        },
+        {
+            label    => 'Commits',
+            priority => 70,
+            items    => [ map { { text => $_ } } @commits ],
+        },
+        {
+            label    => 'Files worked on',
+            priority => 80,
+            items    => [ map { { text => $_ } } @files_touched ],
+        },
+    );
 
-    # Files the model worked on (deduped, path-only).
-    if (@files_touched) {
-        push @parts, "Files worked on:";
-        for my $f (@files_touched) {
-            push @parts, "- " . substr($f, 0, 200);
-        }
-        push @parts, "";
-    }
-
-    # Commits made during the dropped turns (deduped, most recent kept).
-    if (@commits) {
-        push @parts, "Commits:";
-        push @parts, "- $_" for @commits;
-        push @parts, "";
-    }
-
-    # Collaboration Q/A exchanges (from interact tool calls).
-    if (@collaboration_exchanges) {
-        push @parts, "Discussion:";
-        for my $ex (@collaboration_exchanges) {
-            my $q = substr($ex->{question}, 0, $max_collab_len);
-            $q =~ s/\s+/ /g;
-            my $a = substr($ex->{response}, 0, $max_collab_len);
-            $a =~ s/\s+/ /g;
-            push @parts, "- Q: " . $q;
-            push @parts, "  A: " . $a;
-        }
-        push @parts, "";
-    }
-
-    # Discoveries / important conclusions / key findings.
-    # Deduplicated, most recent kept (reverse/dedup/reverse).
-    if (@discoveries) {
-        @discoveries = reverse(@discoveries);
-        @discoveries = do { my %s; grep { !$s{$_}++ } @discoveries };
-        @discoveries = reverse(@discoveries);
-        splice(@discoveries, 0,
-            @discoveries > $max_discoveries
-                ? @discoveries - $max_discoveries : 0);
-        push @parts, "Discoveries:";
-        for my $d (@discoveries) {
-            push @parts, "- " . substr($d, 0, $max_discovery_len);
-        }
-        push @parts, "";
-    }
-
-    # Current blockers (from unresolved state or discovered issues).
-    if (@blockers) {
-        @blockers = do { my %s; grep { !$s{$_}++ } @blockers };
-        splice(@blockers, 0,
-            @blockers > $max_blockers
-                ? @blockers - $max_blockers : 0);
-        push @parts, "Current blockers:";
-        for my $b (@blockers) {
-            push @parts, "- " . substr($b, 0, $max_discovery_len);
-        }
-        push @parts, "";
-    }
-
-    # Next intended action (so the model can resume immediately).
-    if ($next_action) {
-        push @parts, "Next action: " . substr($next_action, 0, $max_next_action_len);
-        push @parts, "";
-    }
-
-    push @parts, "</thread_summary>";
-
-    my $summary_content = join("\n", @parts);
-
-    # Cap at the context-aware limit (max_chars or _compute_summary_cap).
-    if (length($summary_content) > $max_chars) {
-        $summary_content = _truncate($summary_content, $max_chars);
-        $summary_content .= '...';
-    }
+    my $summary_content = _render_sections(\@sections, $max_chars);
 
     # Estimate token counts using TokenEstimator (learned ratio).
     require CLIO::Memory::TokenEstimator;
@@ -885,6 +927,265 @@ sub compress_messages {
                 ? $compressed_tokens / $original_tokens : 0,
         },
     };
+}
+
+=head2 _normalize_for_dedupe
+
+Collapse whitespace and trim, so a task string and the same text rendered
+as a bullet compare equal. Used to avoid emitting the current task twice
+(once as C<Current task:>, once as a request bullet).
+
+=cut
+
+sub _normalize_for_dedupe {
+    my ($text) = @_;
+    return '' unless defined $text;
+    my $norm = "$text";
+    $norm =~ s/\s+/ /g;
+    $norm =~ s/^\s+//;
+    $norm =~ s/\s+\z//;
+    return $norm;
+}
+
+=head2 _coerce_request_items
+
+Normalise a user-request bucket to a list of C<< { text, anchor } >> items.
+
+Callers (and tests) may seed the bucket with plain strings; those become
+un-anchored items. Hashref items keep their anchor flag, which is how the
+C<[original]> marker survives across compression cycles.
+
+=cut
+
+sub _coerce_request_items {
+    my ($requests) = @_;
+    return () unless $requests && ref($requests) eq 'ARRAY';
+
+    my @items;
+    for my $entry (@$requests) {
+        if (ref($entry) eq 'HASH') {
+            next unless defined $entry->{text} && length $entry->{text};
+            push @items, {
+                text   => $entry->{text},
+                anchor => $entry->{anchor} ? 1 : 0,
+            };
+        } elsif (defined $entry && length $entry) {
+            push @items, { text => $entry, anchor => 0 };
+        }
+    }
+    return @items;
+}
+
+# ---------------------------------------------------------------------------
+# Summary rendering under a character budget
+# ---------------------------------------------------------------------------
+
+=head2 _render_sections
+
+Render the summary sections, then evict whole items until the result fits
+C<$max_chars>.
+
+The governing rule is that verbatim content is never sliced. An item is
+either rendered in full or removed in full, and every removal is counted
+in the section's omission marker so the model can see that material was
+dropped rather than silently reading a half-message. Previously the
+assembled summary was passed through C<_truncate>, which cut the end of
+the text - the position where C<Next action:> and C<Current blockers:>
+are rendered. The least replaceable lines were the first to go.
+
+Eviction order: lowest-priority section first, oldest item first, with
+anchored items ([original]) evicted only after everything else in their
+section. A section marked C<protected> is never evicted. If protected
+content alone exceeds the cap, the summary is returned oversized and a
+debug line records the overrun: an oversized summary is recoverable,
+whereas a sliced requirement is not.
+
+Arguments:
+- $sections: ArrayRef of section hashrefs. Each is
+    { label => Str, priority => Int, items => [ { text => Str, anchor => Bool } ],
+      inline => Bool, protected => Bool }
+  Items are in chronological order (oldest first).
+- $max_chars: Character cap for the rendered summary.
+
+Returns: the rendered summary string, tags included.
+
+=cut
+
+sub _render_sections {
+    my ($sections, $max_chars) = @_;
+
+    $max_chars = 4000 unless defined $max_chars && $max_chars > 0;
+
+    # Copy the item lists: eviction must not mutate the caller's buckets.
+    my @work;
+    for my $sec (@$sections) {
+        next unless ref($sec) eq 'HASH';
+        my @items = grep { defined $_->{text} && length $_->{text} }
+                    map { { %$_ } } @{ $sec->{items} || [] };
+        next unless @items;
+        push @work, { %$sec, items => \@items, omitted => 0 };
+    }
+    return "<thread_summary>\n\n</thread_summary>" unless @work;
+
+    my $text = _join_sections(\@work);
+
+    # Every iteration removes one item permanently, so the loop is bounded
+    # by the total item count - no arbitrary guard is needed to terminate.
+    my $evictable = 0;
+    $evictable += scalar(@{ $_->{items} }) for grep { !$_->{protected} } @work;
+
+    my $evicted = 0;
+    while (length($text) > $max_chars && $evicted <= $evictable) {
+        my $victim = _next_eviction_candidate(\@work);
+        last unless $victim;
+        splice(@{ $work[$victim->{section}]{items} }, $victim->{index}, 1);
+        $work[$victim->{section}]{omitted}++;
+        $evicted++;
+        $text = _join_sections(\@work);
+    }
+
+    if (length($text) > $max_chars) {
+        log_debug('YaRN',
+            "thread_summary exceeds its cap by " . (length($text) - $max_chars)
+            . " chars: protected verbatim content (current task) is kept whole "
+            . "rather than sliced");
+    }
+
+    if ($evicted) {
+        log_debug('YaRN',
+            "thread_summary: evicted $evicted item(s) to fit $max_chars chars");
+    }
+
+    return $text;
+}
+
+=head2 _join_sections
+
+Render the working section list to a summary string. C<inline> sections
+render as C<Label: value>; the rest render as a header followed by
+indented bullets. Sections with no items are omitted entirely.
+
+=cut
+
+sub _join_sections {
+    my ($work) = @_;
+
+    my @parts = ('<thread_summary>', '');
+    for my $sec (@$work) {
+        my $items = $sec->{items};
+        next unless $items && @$items;
+
+        if ($sec->{inline}) {
+            # "Current task:" / "Next action:" stay a single field so the
+            # reader can find them by label. Continuation lines are
+            # indented, same as bullets.
+            push @parts, _render_inline($sec->{label}, $items->[0]{text});
+        } else {
+            push @parts, "$sec->{label}:";
+            push @parts, map { _render_bullet($_) } @$items;
+        }
+        push @parts, _omission_marker($sec->{omitted}) if $sec->{omitted};
+        push @parts, '';
+    }
+    push @parts, '</thread_summary>';
+    return join("\n", @parts);
+}
+
+=head2 _render_inline
+
+Render a labelled single value (C<Current task:>, C<Next action:>).
+Continuation lines are indented by two spaces, the same encoding
+L</_render_bullet> uses, so a multi-line value round-trips.
+
+=cut
+
+sub _render_inline {
+    my ($label, $text) = @_;
+    my $out = _indent_block($label . ': ', $text);
+    return $out;
+}
+
+=head2 _render_bullet
+
+Render one item as a bullet. Continuation lines are indented by two
+spaces so that a verbatim user message containing newlines round-trips
+through L</_parse_previous_summary> without being cut at the first line
+that resembles a section header (a pasted stack trace, or an
+C<Error: ...> line, for example).
+
+=cut
+
+sub _render_bullet {
+    my ($item) = @_;
+    my $prefix = $item->{anchor} ? '- [original] ' : '- ';
+    return _indent_block($prefix, $item->{text});
+}
+
+# Shared prefix+continuation renderer. Trailing blank lines are dropped so
+# no dangling indentation is emitted.
+sub _indent_block {
+    my ($prefix, $text) = @_;
+    $text = '' unless defined $text;
+    my @lines = split /\n/, $text, -1;
+    pop @lines while @lines && $lines[-1] =~ /^\s*$/;
+    return $prefix unless @lines;
+    my $out = $prefix . shift @lines;
+    for my $line (@lines) {
+        $out .= "\n" . ($line =~ /^\s*$/ ? '' : '  ' . $line);
+    }
+    return $out;
+}
+
+=head2 _omission_marker
+
+Text appended to a section that had items evicted to fit the budget. It
+is the only signal the model gets that material is missing, so it states
+the count explicitly.
+
+=cut
+
+sub _omission_marker {
+    my ($count) = @_;
+    return '' unless $count;
+    return sprintf('- [%d item%s omitted to fit the summary budget]',
+        $count, $count == 1 ? '' : 's');
+}
+
+=head2 _next_eviction_candidate
+
+Pick the next item to evict: the lowest-priority section that still has
+an evictable item, and within it the oldest non-anchored item. Anchored
+items are evicted only once everything else in the section is gone.
+Protected sections are never chosen.
+
+Returns a hashref C<< { section => $index, index => $item_index } >> or
+undef when nothing is evictable.
+
+=cut
+
+sub _next_eviction_candidate {
+    my ($work) = @_;
+
+    my @candidates = grep {
+        !$work->[$_]{protected} && @{ $work->[$_]{items} }
+    } 0 .. $#$work;
+    return undef unless @candidates;
+
+    # Highest priority number drains first.
+    @candidates = sort {
+        ($work->[$b]{priority} // 0) <=> ($work->[$a]{priority} // 0)
+    } @candidates;
+
+    my $si    = $candidates[0];
+    my $items = $work->[$si]{items};
+
+    for my $i (0 .. $#$items) {
+        next if $items->[$i]{anchor};
+        return { section => $si, index => $i };
+    }
+
+    # Only anchored items remain: the oldest anchor goes last.
+    return { section => $si, index => 0 };
 }
 
 =head2 find_substantive_task
@@ -1035,20 +1336,18 @@ sub _parse_previous_summary {
     my $discoveries            = $buckets->{discoveries}            || [];
     my $blockers               = $buckets->{blockers}               || [];
 
-    # Parse a bulleted section: captures lines starting with "- " after
-    # the header line, stopping at the next header (Capitalized words +
-    # colon) or end of text.
+    # Parse a bulleted section: lines starting with "- " begin an item,
+    # two-space indented lines continue it, and the block ends at the next
+    # "Label:" header. The indentation protocol is what lets a verbatim
+    # user message containing newlines survive a compression cycle: a
+    # pasted log line such as "Error: connection refused" is indented, so
+    # it is read as item content instead of being mistaken for the start
+    # of the next section.
     my $parse_bullets = sub {
         my ($text, $header_re) = @_;
-        return unless $text =~ /(?:^|\n)$header_re:\s*\n(.*?)(?=\n(?:[A-Z][\w ]+:|\z))/s;
-        my $block = $1;
-        my @items;
-        for my $line (split /\n/, $block) {
-            if ($line =~ /^\s*- (.+)$/) {
-                push @items, $1;
-            }
-        }
-        return @items;
+        my $block = _extract_section_block($text, $header_re);
+        return unless defined $block;
+        return _parse_indented_bullets($block);
     };
 
     # Parse a comma-separated file list (legacy format: "path1, path2")
@@ -1067,9 +1366,12 @@ sub _parse_previous_summary {
     # --- Recent user requests (current + legacy headers) ---
     my @items = $parse_bullets->($summary_text, qr/Recent user requests/i);
     for my $item (@items) {
-        # Strip [original] prefix for user_requests carryover
-        $item =~ s/^\[original\]\s*//;
-        push @$user_requests, $item;
+        # The [original] marker designates the session's first request.
+        # Keep the flag with the text so it survives the next cycle
+        # instead of degrading into "whichever request is oldest".
+        my $anchor = ($item =~ s/^\[original\]\s*//) ? 1 : 0;
+        push @$user_requests, { text => $item, anchor => $anchor }
+            if length $item;
     }
 
     # --- Key decisions ---
@@ -1101,29 +1403,57 @@ sub _parse_previous_summary {
     }
 
     # --- Discussion / collaboration Q&A ---
-    if ($summary_text =~ /(?:^|\n)Discussion:\s*\n(.*?)(?=\n(?:[A-Z][\w ]+:|\z))/s) {
-        my $block = $1;
-        my @lines = split /\n/, $block;
-        my $i = 0;
-        while ($i < @lines) {
-            # Use separate match statements so each captures its own $1.
-            # A single "regex1 && regex2" test would leave $1 bound to the
-            # second (A:) regex's capture, making question => $1 return the
-            # answer text. And storing $lines[$i+1] directly would include
-            # the "  A: " prefix, doubling it on re-emission.
-            my ($q_text) = $lines[$i] =~ /^\s*- Q:\s*(.+)$/;
-            my ($a_text) = ($i + 1 < @lines)
-                ? ($lines[$i + 1] =~ /^\s*A:\s*(.+)$/ ? $1 : undef)
-                : undef;
-            if (defined $q_text && defined $a_text) {
-                push @$collaboration_exchanges, {
-                    question => $q_text,
-                    response => $a_text,
-                };
-                $i += 2;
+    # A Q and an A can each span several lines now that they are stored
+    # verbatim. Question continuation lines are indented two spaces, the
+    # answer's first line is "  A: ", and further answer lines are
+    # indented two spaces. A question continuation beginning exactly with
+    # "A: " would be read as the answer boundary; that collision is
+    # accepted rather than encoding the text.
+    my $disc_block = _extract_section_block($summary_text, qr/Discussion/);
+    if (defined $disc_block) {
+        my (@pairs, $q, $a, $field);
+        for my $line (split /\n/, $disc_block) {
+            if ($line =~ /^- Q:[ \t]*(.*)$/) {
+                push @pairs, [ $q, $a ] if defined $q;
+                $q = $1;
+                undef $a;
+                $field = 'q';
+            } elsif ($line =~ /^  A:[ \t]*(.*)$/) {
+                $a = $1;
+                $field = 'a';
+            } elsif ($line =~ /^  (.*)$/) {
+                if (defined $field && $field eq 'q') {
+                    $q .= "\n" . $1;
+                } elsif (defined $field && $field eq 'a') {
+                    $a .= "\n" . $1;
+                }
+            } elsif ($line =~ /^\s*$/) {
+                if (defined $field && $field eq 'q') {
+                    $q .= "\n";
+                } elsif (defined $field && $field eq 'a') {
+                    $a .= "\n";
+                }
             } else {
-                $i++;
+                # Unindented non-bullet line: legacy item boundary.
+                push @pairs, [ $q, $a ] if defined $q;
+                undef $q;
+                undef $a;
+                undef $field;
             }
+        }
+        push @pairs, [ $q, $a ] if defined $q;
+
+        for my $pair (@pairs) {
+            my ($question, $response) = @$pair;
+            next unless defined $question;
+            $question =~ s/\s+\z//;
+            $response = '' unless defined $response;
+            $response =~ s/\s+\z//;
+            my @lines = grep { length } split /\n/, $question;
+            push @$collaboration_exchanges, {
+                question => (@lines ? join("\n", @lines) : ''),
+                response => $response,
+            };
         }
     }
 
@@ -1136,13 +1466,109 @@ sub _parse_previous_summary {
     push @$blockers, @items if @items;
 
     # --- Next action ---
-    if ($summary_text =~ /^Next action: (.+)$/m) {
-        my $na = $1;
-        $na =~ s/\s+$//;
-        $buckets->{next_action} = $na if length $na;
+    my $na = _extract_indented_field($summary_text, 'Next action');
+    if (defined $na && length $na) {
+        $buckets->{next_action} = $na;
     }
 
     return 1;
+}
+
+=head2 _extract_section_block
+
+Return the body of a labelled section: the lines between a C<Label:>
+header and the next C<Label:> header (or end of text).
+
+A section header is an unindented line whose whole content is
+C<Cap words colon>. Indented lines cannot match, which is what keeps a
+verbatim item's continuation lines (including ones that look like
+C<Error: ...>) inside the block they belong to.
+
+=cut
+
+sub _extract_section_block {
+    my ($text, $header_re) = @_;
+    return undef unless defined $text && length $text && defined $header_re;
+    return undef unless $text =~ /(?:^|\n)(?:$header_re):[ \t]*\n(.*?)(?=\n[A-Z][\w ]*:|\z)/s;
+    return $1;
+}
+
+=head2 _parse_indented_bullets
+
+Split a section block into items using the indentation protocol written by
+L</_render_bullet>: C<- > starts an item, two leading spaces continue the
+current one, and a blank line inside an item is preserved as a paragraph
+break. Trailing whitespace is stripped from each item.
+
+Returns a list of item strings, in chronological order.
+
+=cut
+
+sub _parse_indented_bullets {
+    my ($block) = @_;
+    return () unless defined $block;
+
+    my @items;
+    my $current;
+    for my $line (split /\n/, $block) {
+        if ($line =~ /^- (.*)$/) {
+            push @items, $current if defined $current;
+            $current = $1;
+        } elsif ($line =~ /^  (.*)$/) {
+            $current = '' unless defined $current;
+            $current .= "\n" . $1;
+        } elsif ($line =~ /^\s*$/) {
+            $current .= "\n" if defined $current;
+        } else {
+            # Legacy format: an unindented line is its own item.
+            push @items, $current if defined $current;
+            $current = $line;
+        }
+    }
+    push @items, $current if defined $current;
+
+    for my $item (@items) {
+        $item =~ s/\s+\z//;
+    }
+    return grep { length } @items;
+}
+
+=head2 _extract_indented_field
+
+Read a single labelled value written as C<Label: value>, absorbing
+two-space indented continuation lines. Returns undef when the label is
+absent.
+
+Used for C<Current task:> and C<Next action:>, which are fields rather
+than bullet lists. Reading them line-by-line with a C<(.+)> capture (the
+previous approach) silently dropped everything after the first newline.
+
+=cut
+
+sub _extract_indented_field {
+    my ($text, $label) = @_;
+    return undef unless defined $text && length $text && defined $label;
+
+    my $quoted = quotemeta($label);
+    return undef unless $text =~ /^$quoted:[ \t]*(.*)$/m;
+
+    my $value = $1;
+    my $end   = $+[0];
+    return $value unless defined $end;
+
+    my @rest = split /\n/, substr($text, $end), -1;
+    # Drop the first (empty) fragment produced by splitting at the newline.
+    shift @rest if @rest && $rest[0] eq '';
+
+    # Continue while the line is blank or indented. A blank line inside a
+    # value is a paragraph break, not the end of the field - stopping at
+    # the first blank line truncated multi-paragraph tasks.
+    for my $line (@rest) {
+        last if $line =~ /\S/ && $line !~ /^  /;
+        $value .= "\n" . ($line =~ /^  (.*)$/ ? $1 : '');
+    }
+    $value =~ s/\s+\z//;
+    return $value;
 }
 
 =head2 compress_for_context_recovery
@@ -1264,12 +1690,17 @@ compression paths:
 
 All paths produce a single C<< <thread_summary> >> message (the
 compression format marker) that preserves:
-- User requests (truncated to ~600 chars each; the first/original
-  request kept as C<<- [original] >>)
+- User requests, verbatim and uncapped (the first/original request is
+  marked C<<- [original] >>)
 - Key decisions (collaboration exchanges; capped at 8 for 128K+)
 - Files worked on (path-only, deduplicated; capped at 50 for 128K+)
 - Commits (deduped, most recent kept; capped at 30 for 128K+)
-- Discussion (collaboration Q/A pairs from interact calls; capped at 10 for 128K+)
+- Discussion (collaboration Q/A pairs from interact calls, verbatim and
+  uncapped; limited to 10 exchanges for 128K+)
+
+Verbatim content (user messages and interact Q/A) is never sliced to a
+character count. An item is rendered whole or dropped whole, and every
+drop is counted in an omission marker. See L</_render_sections>.
 
 The current task line ("Current task:") reflects the most recent
 substantive direction. Short acknowledgements ("yes", "go ahead")
@@ -1293,9 +1724,15 @@ by C<$MIN_SUMMARY_CAP> (4,000) and C<$MAX_SUMMARY_CAP> (60,000).
     1M ctx   -> ~60,000 chars (capped)
 
 Extraction limits (C<_compute_limits>): 128K is the baseline
-(16 user requests, 8 decisions, 10 discussion pairs, 50 files,
-30 commits). Scales DOWN for contexts below 128K
+(8 decisions, 10 discussion pairs, 50 files, 30 commits). Scales DOWN
+for contexts below 128K
 (local models, 64K and smaller) and UP for 256K+ contexts.
+
+User requests carry no count or length limit. They are bounded by the
+summary budget alone: C<_render_sections> evicts the oldest one only
+when the rendered summary would otherwise exceed the cap, and records
+the eviction. A count cap used to drop requests that would have fitted,
+without saying so.
 
 Callers that know the model's context window should pass it:
 C<ContextBuilder> (via C<build_projection>), C<MessageValidator>

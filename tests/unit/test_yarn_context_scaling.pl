@@ -81,30 +81,38 @@ subtest '_compute_limits scales with context window' => sub {
     my $l1m   = CLIO::Memory::YaRN::_compute_limits(1000000);
 
     # 128K is the baseline
-    is($l128k->{user_requests}, 16, '128K: 16 user requests');
     is($l128k->{decisions}, 8, '128K: 8 decisions');
+    is($l128k->{collaboration}, 10, '128K: 10 collaboration exchanges');
     is($l128k->{files}, 50, '128K: 50 files');
     is($l128k->{commits}, 30, '128K: 30 commits');
 
+    # User requests have no count limit: they are constrained by the
+    # summary budget, and whole-item eviction drops them only when the
+    # budget forces it (_render_sections). A count cap dropped items that
+    # would have fitted, silently.
+    ok(!exists $l128k->{user_requests}, 'no user_requests count cap');
+
     # 32K scales down but has floors
-    ok($l32k->{user_requests} <= $l128k->{user_requests}, '32K: fewer user requests than 128K');
-    ok($l32k->{user_requests} >= 5, '32K: at least 5 user requests (floor)');
+    ok($l32k->{files} <= $l128k->{files}, '32K: fewer files than 128K');
+    ok($l32k->{files} >= 10, '32K: at least 10 files (floor)');
     ok($l32k->{decisions} >= 2, '32K: at least 2 decisions (floor)');
 
     # 64K scales down (but more than 32K)
-    ok($l64k->{user_requests} >= $l32k->{user_requests}, '64K: more user requests than 32K');
-    ok($l64k->{user_requests} <= $l128k->{user_requests}, '64K: fewer than 128K');
+    ok($l64k->{files} >= $l32k->{files}, '64K: more files than 32K');
+    ok($l64k->{files} <= $l128k->{files}, '64K: fewer than 128K');
 
     # 256K scales up
-    ok($l256k->{user_requests} > $l128k->{user_requests}, '256K: more user requests than 128K');
+    ok($l256k->{decisions} > $l128k->{decisions}, '256K: more decisions than 128K');
 
     # 1M scales up further
-    ok($l1m->{user_requests} > $l256k->{user_requests}, '1M: more user requests than 256K');
+    ok($l1m->{decisions} > $l256k->{decisions}, '1M: more decisions than 256K');
     ok($l1m->{files} > $l256k->{files}, '1M: more files than 256K');
 
-    # Text lengths also scale
-    ok($l256k->{user_request_len} > $l128k->{user_request_len}, '256K: longer user request text');
-    ok($l1m->{user_request_len} > $l256k->{user_request_len}, '1M: even longer user request text');
+    # Derived excerpt lengths scale with the window. Verbatim content
+    # (user messages, interact Q/A) has no length key at all.
+    ok($l256k->{decision_len} > $l128k->{decision_len}, '256K: longer decision text');
+    ok($l1m->{decision_len} > $l256k->{decision_len}, '1M: even longer decision text');
+    ok(!exists $l128k->{user_request_len}, 'no user_request_len to scale');
 };
 
 subtest '_compute_summary_cap scales with context window' => sub {
@@ -570,14 +578,15 @@ subtest 'Token estimation uses TokenEstimator ratio' => sub {
 subtest 'Default limits match large-context targets' => sub {
     my $limits = CLIO::Memory::YaRN::_compute_limits(131072);
 
-    is($limits->{user_requests}, 16, 'default max_user_requests = 16');
     is($limits->{decisions}, 8, 'default max_decisions = 8 (was 3)');
     is($limits->{collaboration}, 10, 'default max_collaboration = 10');
     is($limits->{files}, 50, 'default max_files = 50 (was 30)');
     is($limits->{commits}, 30, 'default max_commits = 30 (was 15)');
-    is($limits->{user_request_len}, 600, 'default user_request_len = 600 (was 300)');
+    ok(!exists $limits->{user_request_len},
+        'no user_request_len: user messages are never length-capped');
+    ok(!exists $limits->{collaboration_len},
+        'no collaboration_len: interact Q/A is never length-capped');
     is($limits->{decision_len}, 500, 'default decision_len = 500 (was 250)');
-    is($limits->{collaboration_len}, 1500, 'default collaboration_len = 1500 (was 1000)');
 };
 
 done_testing();
