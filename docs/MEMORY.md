@@ -343,6 +343,10 @@ promoted out of a session automatically.
 A call made with no session in context has no session memory and returns an
 error. It does not fall back to a shared directory.
 
+There is also no directory argument. The location is derived from the call's
+session and nothing in the tool parameters can move it: an override would let
+a model name another session's directory, or the config directory itself.
+
 ### How Agents Use It
 
 Agents store working notes during complex investigations:

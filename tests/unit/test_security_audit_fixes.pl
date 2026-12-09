@@ -202,32 +202,28 @@ sub MockConfig::get {
 # Test 11: MemoryOperations accepts valid key
 {
     require CLIO::Util::PathResolver;
-    my $config_base = CLIO::Util::PathResolver::get_config_dir();
-    my $test_mem_dir = File::Spec->catdir($config_base, ".clio-test-mem-audit");
-    unless (-d $test_mem_dir) { mkdir $test_mem_dir; }
-
     require CLIO::Tools::MemoryOperations;
     my $tool = CLIO::Tools::MemoryOperations->new();
 
-    my $ctx = { config => undef, session => { session_id => 'test' } };
+    # The store location comes from the session, not from an argument.
+    my $ctx = { config => undef, session => { session_id => 'test-security-audit' } };
     my $result = $tool->execute({
         operation => 'store',
         key => 'valid_key-123',
         content => 'test',
-        memory_dir => $test_mem_dir
     }, $ctx);
 
-    ok($result->{success}, 'MemoryOperations accepts valid key in allowed memory_dir');
+    ok($result->{success}, 'MemoryOperations accepts a valid key');
 
-    # Cleanup
-    if (-d $test_mem_dir) {
-        opendir(my $dh, $test_mem_dir);
+    # Cleanup: remove the entry from the session's own directory.
+    my $mem_dir = CLIO::Util::PathResolver::get_session_memory_dir('test-security-audit');
+    if (-d $mem_dir) {
+        opendir(my $dh, $mem_dir);
         while (my $f = readdir($dh)) {
             next unless $f =~ /\.json$/;
-            unlink File::Spec->catfile($test_mem_dir, $f);
+            unlink File::Spec->catfile($mem_dir, $f);
         }
         closedir($dh);
-        rmdir $test_mem_dir;
     }
 }
 

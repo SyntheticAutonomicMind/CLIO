@@ -30,6 +30,20 @@ use CLIO::Util::PathResolver;
 
 my $tool = CLIO::Tools::MemoryOperations->new();
 
+# Session memory resolves under the config directory, so a temporary one keeps
+# the mock sessions out of the real store.
+my $config_tmp = File::Temp->newdir(CLEANUP => 1);
+$ENV{CLIO_CONFIG_DIR} = $config_tmp->dirname;
+{
+    no warnings 'once';
+    $CLIO::Util::PathResolver::CONFIG_DIR            = undef;
+    $CLIO::Util::PathResolver::PROJECT_DATA_DIR      = undef;
+    $CLIO::Util::PathResolver::PROJECT_UUID          = undef;
+    $CLIO::Util::PathResolver::PROJECT_RESOLVED_ROOT = undef;
+    $CLIO::Util::PathResolver::PROJECT_RESOLVED_CWD  = undef;
+}
+CLIO::Util::PathResolver::init();
+
 # ─── Helper: create mock session with empty goals ─────────────────────
 sub make_mock_session {
     my $id = shift // "test";
@@ -38,24 +52,12 @@ sub make_mock_session {
     return bless { state => $state, session_id => $id }, "CLIO::Session::Manager";
 }
 
-# ─── Helper: return a memory_dir path within the current config dir.
-# The validator only allows paths inside the config dir, so we construct
-# a nonexistent subdirectory there and use it as memory_dir.
-# ───
-sub valid_test_memory_dir {
-    my ($suffix) = @_;
-    $suffix //= "test_$$";
-    my $config_dir = CLIO::Util::PathResolver::get_config_dir();
-    return File::Spec->catdir($config_dir, "nonexistent_mem_$suffix");
-}
-
 # ─── 1. retrieve: empty state goals + nonexistent file ────────────────
 {
     my $session = make_mock_session("retrieve-empty");
     my $params = {
         operation => "retrieve",
         key       => "session_goals",
-        memory_dir => valid_test_memory_dir("1"),
     };
     my $context = { session => $session };
 
@@ -65,25 +67,23 @@ sub valid_test_memory_dir {
     like($result->{error}, qr/Memory not found/, 'retrieve error mentions "Memory not found"');
 }
 
-# ─── 2. retrieve: no session context + nonexistent file ───────────────
+# ─── 2. retrieve: no session context ──────────────────────────────────
 {
     my $params = {
         operation => "retrieve",
         key       => "nonexistent_key",
-        memory_dir => valid_test_memory_dir("2"),
     };
     my $context = {};
 
     my $result = $tool->execute($params, $context);
-    ok(ref($result) eq 'HASH', 'retrieve returns HASH when no session + file missing');
+    ok(ref($result) eq 'HASH', 'retrieve returns HASH when no session');
     ok($result->{success} == 0, 'retrieve returns error result without session');
 }
 
 # ─── 3. retrieve: success path still works ────────────────────────────
 {
-    my $mem_dir = valid_test_memory_dir("success");
-    require File::Path;
-    File::Path::make_path($mem_dir) unless -d $mem_dir;
+    my $session = make_mock_session("retrieve-success");
+    my $mem_dir = CLIO::Util::PathResolver::get_session_memory_dir($session->id);
     my $file = File::Spec->catfile($mem_dir, 'mykey.json');
     open my $fh, '>:utf8', $file or die "Cannot write $file: $!";
     print $fh encode_json({ key => 'mykey', content => 'hello world', timestamp => time() });
@@ -92,9 +92,8 @@ sub valid_test_memory_dir {
     my $params = {
         operation => "retrieve",
         key       => "mykey",
-        memory_dir => $mem_dir,
     };
-    my $context = {};
+    my $context = { session => $session };
 
     my $result = $tool->execute($params, $context);
     ok(ref($result) eq 'HASH', 'retrieve returns HASH on success');
@@ -102,28 +101,28 @@ sub valid_test_memory_dir {
     like($result->{output}, qr/hello world/, 'retrieve returns correct content');
 }
 
-# ─── 4. list (list_memories): nonexistent directory ───────────────────
+# ─── 4. list (list_memories): a session with nothing stored ───────────
 {
+    my $session = make_mock_session("list-empty");
     my $params = {
         operation => "list",
-        memory_dir => valid_test_memory_dir("4"),
     };
-    my $context = {};
+    my $context = { session => $session };
 
     my $result = $tool->execute($params, $context);
-    ok(ref($result) eq 'HASH', 'list returns HASH when dir missing');
-    ok($result->{success} == 0, 'list returns error result');
-    like($result->{error}, qr/directory not found/, 'list error mentions directory not found');
+    ok(ref($result) eq 'HASH', 'list returns HASH for an empty session');
+    ok($result->{success} == 1, 'list succeeds for an empty session');
+    is_deeply($result->{output}, [], 'list returns no keys');
 }
 
 # ─── 5. delete: nonexistent file ──────────────────────────────────────
 {
+    my $session = make_mock_session("delete-empty");
     my $params = {
         operation => "delete",
         key       => "nonexistent_to_delete",
-        memory_dir => valid_test_memory_dir("5"),
     };
-    my $context = {};
+    my $context = { session => $session };
 
     my $result = $tool->execute($params, $context);
     ok(ref($result) eq 'HASH', 'delete returns HASH when file missing');

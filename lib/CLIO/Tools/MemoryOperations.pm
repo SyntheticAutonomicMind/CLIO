@@ -10,11 +10,11 @@ binmode(STDOUT, ':encoding(UTF-8)');
 binmode(STDERR, ':encoding(UTF-8)');
 use Cwd;
 use Carp qw(croak confess);
+use Scalar::Util qw(blessed);
 use parent 'CLIO::Tools::Tool';
 use CLIO::Core::Logger qw(log_debug);
 use CLIO::Util::ConfigPath qw(get_config_dir);
 use CLIO::Util::JSON qw(encode_json decode_json safe_decode_json);
-use CLIO::Util::PathResolver qw(strip_path_quotes);
 use File::Spec;
 
 =head1 NAME
@@ -101,8 +101,8 @@ NOTE: Descriptions are minimal - detailed docs are in tool's main description.
 
 Per-operation parameter contract. See CLIO::Tools::Tool::operation_contract.
 
-memory_dir is deliberately absent: handlers resolve it from the calling
-session and it is not meant to be model-supplied.
+memory_dir is not a parameter at all. The store location is derived from the
+calling session; there is nothing for the model to point somewhere else.
 
 Returns: Hashref of operation => { required => [...], properties => [...] }
 
@@ -279,46 +279,6 @@ sub _sanitize_key {
     return undef;
 }
 
-=head2 _validate_memory_dir
-
-Ensure the memory_dir is within the project directory or the user's
-CLIO config directory. When memory_dir is user-supplied (from the LLM),
-it must not escape to arbitrary filesystem paths.
-
-=cut
-
-sub _validate_memory_dir {
-    my ($self, $memory_dir, $context) = @_;
-    return 1 unless defined $memory_dir && length $memory_dir;
-
-    # Resolve to absolute path
-    require Cwd;
-    my $real = Cwd::abs_path($memory_dir) || $memory_dir;
-
-    # Default memory dir
-    require CLIO::Util::PathResolver;
-    my $default_dir = eval { CLIO::Util::PathResolver::get_project_memory_dir() } || '.clio/memory';
-    my $default_real = Cwd::abs_path($default_dir) || $default_dir;
-
-    # Allow if it matches the default project memory dir
-    return 1 if $real eq $default_real;
-
-    # Allow if inside the default memory dir
-    $default_real =~ s{/+$}{};
-    $real =~ s{/+$}{};
-    return 1 if $real =~ m{^\Q$default_real\E/};
-
-    # Allow if inside the user's CLIO config dir (~/.clio or $XDG_CONFIG_HOME/clio)
-    my $config_dir = CLIO::Util::PathResolver::get_config_dir();
-    if ($config_dir) {
-        my $config_real = Cwd::abs_path($config_dir) || $config_dir;
-        $config_real =~ s{/+$}{};
-        return 1 if $real eq $config_real || $real =~ m{^\Q$config_real\E/};
-    }
-
-    return 0;
-}
-
 =head2 _session_id_for
 
 Resolve the id of the session that made this tool call.
@@ -338,10 +298,12 @@ sub _session_id_for {
     return undef unless ref($session);
 
     my $id;
-    if ($session->can('id')) {
+    # A plain hashref is a valid session carrier in embedded callers; only a
+    # blessed object has methods.
+    if (blessed($session) && $session->can('id')) {
         $id = $session->id;
     }
-    elsif ($session->can('session_id')) {
+    elsif (blessed($session) && $session->can('session_id')) {
         $id = $session->session_id;
     }
     elsif (eval { $session->{session_id} }) {
@@ -355,22 +317,18 @@ sub _session_id_for {
 
 Resolve the directory this call reads and writes.
 
-An explicit C<memory_dir> wins: unit tests and tooling operate on a
-directory they choose. Otherwise the store belongs to the calling
-session, because session memory is per-session - a project-level default
-would let two sessions in the same project read, list, and delete each
-other's entries. A call with no session has no session memory, so it
-fails instead of silently landing in a shared directory.
+The store belongs to the calling session. It is never taken from the
+arguments: a model-supplied directory would be a way around the boundary -
+another session's store, or the config directory itself. A call with no
+session has no session memory, so it fails instead of landing in a shared
+directory.
 
 Returns: ($memory_dir, $error). Exactly one is defined.
 
 =cut
 
 sub _resolve_memory_dir {
-    my ($self, $params, $context) = @_;
-
-    my $explicit = strip_path_quotes($params->{memory_dir});
-    return ($explicit, undef) if defined $explicit && length $explicit;
+    my ($self, $context) = @_;
 
     my $session_id = $self->_session_id_for($context);
     return (undef, "No session in context: session memory is per-session")
@@ -402,13 +360,8 @@ sub store {
         return $self->error_result("Invalid 'key' parameter: must be alphanumeric with only . _ - characters, no path separators");
     }
 
-    my ($memory_dir, $dir_error) = $self->_resolve_memory_dir($params, $context);
+    my ($memory_dir, $dir_error) = $self->_resolve_memory_dir($context);
     return $self->error_result($dir_error) if $dir_error;
-
-    # Validate memory_dir to prevent arbitrary filesystem access
-    unless ($self->_validate_memory_dir($memory_dir, $context)) {
-        return $self->error_result("Invalid 'memory_dir' parameter: must be within the project or CLIO config directory");
-    }
 
     # session_goals is routed to session state (not a separate file) so
     # it survives context trims, is race-free across concurrent sessions,
@@ -480,13 +433,8 @@ sub retrieve {
         return $self->error_result("Invalid 'key' parameter: must be alphanumeric with only . _ - characters, no path separators");
     }
 
-    my ($memory_dir, $dir_error) = $self->_resolve_memory_dir($params, $context);
+    my ($memory_dir, $dir_error) = $self->_resolve_memory_dir($context);
     return $self->error_result($dir_error) if $dir_error;
-
-    # Validate memory_dir
-    unless ($self->_validate_memory_dir($memory_dir, $context)) {
-        return $self->error_result("Invalid 'memory_dir' parameter: must be within the project or CLIO config directory");
-    }
 
     # session_goals lives in session state (not a separate file). Reads
     # come from there first; the per-session file is only reached when the
@@ -547,13 +495,8 @@ sub search {
 
     return $self->error_result("Missing required parameter: query") unless $query;
 
-    my ($memory_dir, $dir_error) = $self->_resolve_memory_dir($params, $context);
+    my ($memory_dir, $dir_error) = $self->_resolve_memory_dir($context);
     return $self->error_result($dir_error) if $dir_error;
-
-    # Validate memory_dir to prevent arbitrary filesystem enumeration
-    unless ($self->_validate_memory_dir($memory_dir, $context)) {
-        return $self->error_result("Invalid 'memory_dir' parameter: must be within the project or CLIO config directory");
-    }
 
     my $result;
     eval {
@@ -639,14 +582,9 @@ sub search {
 sub list_memories {
     my ($self, $params, $context) = @_;
     
-    my ($memory_dir, $dir_error) = $self->_resolve_memory_dir($params, $context);
+    my ($memory_dir, $dir_error) = $self->_resolve_memory_dir($context);
     return $self->error_result($dir_error) if $dir_error;
-    
-    # Validate memory_dir to prevent arbitrary filesystem enumeration
-    unless ($self->_validate_memory_dir($memory_dir, $context)) {
-        return $self->error_result("Invalid 'memory_dir' parameter: must be within the project or CLIO config directory");
-    }
-    
+        
     my $result;
     eval {
         if (-d $memory_dir) {
@@ -691,13 +629,8 @@ sub delete {
         return $self->error_result("Invalid 'key' parameter: must be alphanumeric with only . _ - characters, no path separators");
     }
 
-    my ($memory_dir, $dir_error) = $self->_resolve_memory_dir($params, $context);
+    my ($memory_dir, $dir_error) = $self->_resolve_memory_dir($context);
     return $self->error_result($dir_error) if $dir_error;
-
-    # Validate memory_dir
-    unless ($self->_validate_memory_dir($memory_dir, $context)) {
-        return $self->error_result("Invalid 'memory_dir' parameter: must be within the project or CLIO config directory");
-    }
     
     my $result;
     eval {

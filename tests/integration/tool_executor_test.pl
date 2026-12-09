@@ -61,14 +61,12 @@ say "";
 my $test_dir = tempdir(CLEANUP => 1);
 my $cwd = getcwd();
 
-# Isolate CLIO's config and data directories. MemoryOperations only accepts a
-# memory_dir inside the project or config directory, so the test needs a
-# sandbox rather than an arbitrary temp path. PathResolver honors CLIO_HOME.
+# Isolate CLIO's config and data directories so tool state lands in a temp
+# tree. PathResolver honors CLIO_HOME.
 use File::Path qw(make_path);
 my $clio_home = tempdir(CLEANUP => 1);
 $ENV{CLIO_HOME} = $clio_home;
-my $memory_dir = File::Spec->catdir($clio_home, 'memory');
-make_path($memory_dir);
+make_path(File::Spec->catdir($clio_home, 'memory'));
 
 say "Test directory: $test_dir";
 say "";
@@ -340,7 +338,6 @@ test "MemoryOperations: store", sub {
             arguments => encode_json({
                 key => 'test_key',
                 content => 'test value',
-                memory_dir => $memory_dir,
             })
         }
     };
@@ -358,7 +355,6 @@ test "MemoryOperations: retrieve", sub {
             name => 'memory_retrieve',
             arguments => encode_json({
                 key => 'test_key',
-                memory_dir => $memory_dir,
             })
         }
     };
@@ -377,7 +373,6 @@ test "MemoryOperations: search", sub {
             name => 'memory_search',
             arguments => encode_json({
                 query => 'test',
-                memory_dir => $memory_dir,
             })
         }
     };

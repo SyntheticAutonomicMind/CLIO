@@ -122,6 +122,31 @@ ok(!$deleted->{success}, 'session B cannot delete a key it does not own');
 ok($tool->retrieve({ key => 'shared_name' }, ctx($sess_a))->{success},
     'session A entry survived the attempt');
 
+# ------------------------------------------------------------ redirect ----
+
+note 'the store location cannot be redirected through arguments';
+
+# memory_dir is not a parameter of this tool. Honoring one would put the
+# boundary back in the caller's hands: another session's store, or the config
+# directory itself, where key "config" would overwrite config.json.
+my $redirected = $tool->store(
+    { key => 'planted', content => 'redirected', memory_dir => $dir_a },
+    ctx($sess_b),
+);
+ok($redirected->{success}, 'store succeeds with a directory argument present');
+like($redirected->{path} // '', qr{\A\Q$dir_b\E},
+    'the entry lands in the caller session directory, not the named one');
+ok(!-e File::Spec->catfile($dir_a, 'planted.json'),
+    'nothing appears in the other session directory');
+
+my $config_dir = CLIO::Util::PathResolver::get_config_dir();
+$tool->store(
+    { key => 'config', content => '{"overwritten":true}', memory_dir => $config_dir },
+    ctx($sess_b),
+);
+ok(!-e File::Spec->catfile($config_dir, 'config.json'),
+    'the config directory cannot be used as a store location');
+
 # ---------------------------------------------------------- session goals ----
 
 note 'session goals never cross the session boundary';

@@ -322,36 +322,9 @@ $failed++ unless $result->{success};
 $passed++ if assert_no_quote_dir("apply_patch move: no '$DQ' directory created");
 $passed++ if test_case("apply_patch move: moved file exists", -f $moved_target);
 
-# ---------------------------------------------------------------------------
-# MemoryOperations integration: verify memory_dir with quoted value
-# ---------------------------------------------------------------------------
-print "\n=== memory_operations integration tests ===\n";
-
-require CLIO::Tools::MemoryOperations;
-
-my $mem = CLIO::Tools::MemoryOperations->new();
-
-# Use a memory_dir within the user's CLIO config directory so the
-# path validation in MemoryOperations._validate_memory_dir allows it.
-require CLIO::Util::PathResolver;
-my $config_base = CLIO::Util::PathResolver::get_config_dir();
-my $mem_dir = File::Spec->catdir($config_base // $test_dir, ".clio-test-mem-" . time());
-$result = $mem->execute(
-    { operation => 'store', key => 'test-key', content => 'test-content', memory_dir => $DQ . $mem_dir . $DQ },
-    $ctx
-);
-$passed++ if test_case("memory store with quoted memory_dir", $result->{success}, $result->{error});
-$failed++ unless $result->{success};
-$passed++ if assert_no_quote_dir("memory store: no '$DQ' directory created");
-
-my $mem_file = File::Spec->catfile($mem_dir, "test-key.json");
-$passed++ if test_case("memory store: file at expected location", -f $mem_file);
-
-# Cleanup test memory directory
-remove_tree($mem_dir) if -d $mem_dir;
-# Also clean up from the old location if test was run before the fix
-my $old_mem_dir = File::Spec->catdir($test_dir, ".clio-test-mem");
-remove_tree($old_mem_dir) if -d $old_mem_dir;
+# MemoryOperations has no directory parameter to sanitize: the store location
+# is derived from the calling session. See test_session_memory_isolation.pl
+# for the boundary itself.
 
 print "\n=== Results: $passed passed, $failed failed ===\n";
 exit($failed > 0 ? 1 : 0);
