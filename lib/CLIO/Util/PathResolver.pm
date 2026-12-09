@@ -91,12 +91,14 @@ sub init {
     # needs it for BASE_DIR, and so does the development-mode check.
     my $script_dir = $FindBin::RealBin || $FindBin::Bin;
 
-    # Priority 3: CLIO_CONFIG_DIR - an explicit state directory that does not
-    # move the install. Sandbox launchers, containers, and the test harness
-    # set it so a session keeps its own config, sessions, and memory without
-    # touching ~/.clio. It has to be consulted before the HOME fallback:
-    # ~/.clio is a default, this is a request, and the state directory is
-    # derived from HOME - which a sandbox deliberately points elsewhere.
+    # Priority 3: CLIO_CONFIG_DIR - the config directory itself, the same
+    # thing ~/.clio is by default. Not a parent directory with a .clio inside
+    # it: config.json, projects/, and skills/ live directly here. Sandbox
+    # launchers, containers, and the test harness set it so a session keeps
+    # its own config, sessions, and memory without touching ~/.clio. It has
+    # to be consulted before the HOME fallback: ~/.clio is a default, this is
+    # a request, and the state directory is derived from HOME - which a
+    # sandbox deliberately points elsewhere.
     if (defined $ENV{CLIO_CONFIG_DIR} && length $ENV{CLIO_CONFIG_DIR}) {
         my $dir = $ENV{CLIO_CONFIG_DIR};
         if (!-d $dir) {
@@ -109,7 +111,7 @@ sub init {
         return;
     }
 
-    # Priority 3: Check if running from development directory
+    # Priority 4: Check if running from development directory
     # (has lib/ and .clio/ subdirectories)
     # Use RealBin (resolves symlinks) so that an installed clio invoked via
     # a symlink (e.g. ~/.local/bin/clio -> ~/.local/clio/clio) still resolves
@@ -119,11 +121,11 @@ sub init {
         # Development mode - use script directory for base (lib/ access)
         # CONFIG_DIR always goes to HOME for global config (API keys, provider)
         $BASE_DIR = $script_dir;
-        $CONFIG_DIR = undef;  # Will fall through to Priority 4
+        $CONFIG_DIR = undef;  # Will fall through to Priority 5
         # Don't return - fall through to HOME resolution
     }
     
-    # Priority 4: Installed mode - use ~/.clio
+    # Priority 5: Installed mode - use ~/.clio
     my $home_dir = $ENV{HOME} || $ENV{USERPROFILE};
     if (!$home_dir) {
         croak "Cannot determine home directory (HOME/USERPROFILE not set)";

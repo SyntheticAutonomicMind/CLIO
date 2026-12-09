@@ -248,6 +248,53 @@ print "\n--- One-time migration from old .clio/ paths ---\n";
     $CLIO::Util::PathResolver::PROJECT_UUID = $orig_project_uuid;
 }
 
+print "\n--- CLIO_CONFIG_DIR names the config directory itself ---\n";
+
+# CLIO_CONFIG_DIR is the config directory, the same thing ~/.clio is by
+# default - not a parent that has a .clio inside it and not a home directory
+# that a .clio hangs off. This distinction is load-bearing for launchers: a
+# sandbox wrapper that sets HOME to its state root and passes that same root
+# as CLIO_CONFIG_DIR lands one level off, and the session silently starts
+# with no config.json ("No AI provider configured") and no projects/ (every
+# existing session disappears). Pin the contract here so the next reader of
+# the env var cannot guess wrong.
+{
+    use File::Temp qw(tempdir);
+    my $orig_base_dir   = $CLIO::Util::PathResolver::BASE_DIR;
+    my $orig_config_dir = $CLIO::Util::PathResolver::CONFIG_DIR;
+
+    # A directory that does not exist yet: init() must create it and use it.
+    my $root   = tempdir(CLEANUP => 1);
+    my $cfgdir = File::Spec->catdir($root, 'state-config');
+
+    {
+        local $ENV{CLIO_HOME};
+        local $ENV{CLIO_CONFIG_DIR} = $cfgdir;
+
+        # init() returns early when both globals are already set.
+        undef $CLIO::Util::PathResolver::BASE_DIR;
+        undef $CLIO::Util::PathResolver::CONFIG_DIR;
+
+        CLIO::Util::PathResolver::init();
+
+        is($CLIO::Util::PathResolver::CONFIG_DIR, $cfgdir,
+            'CONFIG_DIR is CLIO_CONFIG_DIR verbatim, not CLIO_CONFIG_DIR/.clio');
+        ok(-d $cfgdir,
+            'CLIO_CONFIG_DIR is created when it does not exist');
+        ok(!-e File::Spec->catdir($cfgdir, '.clio'),
+            'no .clio subdirectory is fabricated inside CLIO_CONFIG_DIR');
+
+        # config.json lives directly in the config directory.
+        is(CLIO::Util::PathResolver::get_config_file(),
+            File::Spec->catfile($cfgdir, 'config.json'),
+            'config.json resolves directly inside CLIO_CONFIG_DIR');
+    }
+
+    # Restore
+    $CLIO::Util::PathResolver::BASE_DIR   = $orig_base_dir;
+    $CLIO::Util::PathResolver::CONFIG_DIR = $orig_config_dir;
+}
+
 print "\n";
 printf "%d passed, %d failed\n", $pass, $fail;
 exit($fail > 0 ? 1 : 0);
