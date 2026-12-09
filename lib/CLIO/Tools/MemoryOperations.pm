@@ -34,7 +34,10 @@ sub new {
         name => 'memory_operations',
         description => q{Memory and Long-Term Memory (LTM) operations.
 
-SESSION MEMORY (key-value, stored in ~/.clio/projects/<uuid>/memory/):
+SESSION MEMORY (key-value, private to the current session, stored in
+~/.clio/projects/<uuid>/sessions/<session-id>/memory/). Session memory is
+not shared with other sessions in the same project; use LTM for anything a
+later session needs to know.
 -  store: key (required), content (required)
 -  retrieve: key (required)
 -  search: query (required)
@@ -98,8 +101,8 @@ NOTE: Descriptions are minimal - detailed docs are in tool's main description.
 
 Per-operation parameter contract. See CLIO::Tools::Tool::operation_contract.
 
-memory_dir is deliberately absent: handlers default it from PathResolver and
-it is not meant to be model-supplied.
+memory_dir is deliberately absent: handlers resolve it from the calling
+session and it is not meant to be model-supplied.
 
 Returns: Hashref of operation => { required => [...], properties => [...] }
 
@@ -316,23 +319,91 @@ sub _validate_memory_dir {
     return 0;
 }
 
+=head2 _session_id_for
+
+Resolve the id of the session that made this tool call.
+
+Arguments:
+- $context: Tool context hashref; C<session> is the live session object
+
+Returns: Session id string, or undef when the call has no session
+
+=cut
+
+sub _session_id_for {
+    my ($self, $context) = @_;
+
+    return undef unless ref($context) eq 'HASH';
+    my $session = $context->{session};
+    return undef unless ref($session);
+
+    my $id;
+    if ($session->can('id')) {
+        $id = $session->id;
+    }
+    elsif ($session->can('session_id')) {
+        $id = $session->session_id;
+    }
+    elsif (eval { $session->{session_id} }) {
+        # A plain hashref, or an object of a class that was never loaded.
+        $id = $session->{session_id};
+    }
+    return (defined $id && length $id) ? $id : undef;
+}
+
+=head2 _resolve_memory_dir
+
+Resolve the directory this call reads and writes.
+
+An explicit C<memory_dir> wins: unit tests and tooling operate on a
+directory they choose. Otherwise the store belongs to the calling
+session, because session memory is per-session - a project-level default
+would let two sessions in the same project read, list, and delete each
+other's entries. A call with no session has no session memory, so it
+fails instead of silently landing in a shared directory.
+
+Returns: ($memory_dir, $error). Exactly one is defined.
+
+=cut
+
+sub _resolve_memory_dir {
+    my ($self, $params, $context) = @_;
+
+    my $explicit = strip_path_quotes($params->{memory_dir});
+    return ($explicit, undef) if defined $explicit && length $explicit;
+
+    my $session_id = $self->_session_id_for($context);
+    return (undef, "No session in context: session memory is per-session")
+        unless $session_id;
+
+    require CLIO::Util::PathResolver;
+    my $dir = eval { CLIO::Util::PathResolver::get_session_memory_dir($session_id) };
+    return (undef, "Cannot resolve session memory directory: " . $self->_clean_eval_error($@))
+        unless defined $dir && length $dir;
+
+    return ($dir, undef);
+}
+
 sub store {
     my ($self, $params, $context) = @_;
 
     my $key = $params->{key};
     my $content = $params->{content};
-    my $memory_dir = strip_path_quotes($params->{memory_dir}) || do { require CLIO::Util::PathResolver; eval { CLIO::Util::PathResolver::get_project_memory_dir() } || '.clio/memory'; };
 
     return $self->error_result("Missing 'key' parameter") unless $key;
     return $self->error_result("Missing 'content' parameter") unless $content;
 
     # Validate key to prevent path traversal. File::Spec->catfile does not
     # normalize ../ — a key like "foo/../../.ssh/authorized_keys" would
-    # escape the memory directory.
+    # escape the memory directory. Key validation comes before directory
+    # resolution so a malformed key is reported as such.
     my $safe_key = $self->_sanitize_key($key);
     unless ($safe_key) {
         return $self->error_result("Invalid 'key' parameter: must be alphanumeric with only . _ - characters, no path separators");
     }
+
+    my ($memory_dir, $dir_error) = $self->_resolve_memory_dir($params, $context);
+    return $self->error_result($dir_error) if $dir_error;
 
     # Validate memory_dir to prevent arbitrary filesystem access
     unless ($self->_validate_memory_dir($memory_dir, $context)) {
@@ -342,8 +413,7 @@ sub store {
     # session_goals is routed to session state (not a separate file) so
     # it survives context trims, is race-free across concurrent sessions,
     # and is always visible in PromptBuilder::user_context without a load
-    # step. The file fallback stays for backward compatibility with
-    # sessions that have goals written before this routing was added.
+    # step.
     if ($key eq 'session_goals' && $context && $context->{session}) {
         my $session = $context->{session};
         my $state = $session->can('state') ? $session->state() : undef;
@@ -401,7 +471,6 @@ sub retrieve {
     my ($self, $params, $context) = @_;
 
     my $key = $params->{key};
-    my $memory_dir = strip_path_quotes($params->{memory_dir}) || do { require CLIO::Util::PathResolver; eval { CLIO::Util::PathResolver::get_project_memory_dir() } || '.clio/memory'; };
 
     return $self->error_result("Missing 'key' parameter") unless $key;
 
@@ -411,14 +480,17 @@ sub retrieve {
         return $self->error_result("Invalid 'key' parameter: must be alphanumeric with only . _ - characters, no path separators");
     }
 
+    my ($memory_dir, $dir_error) = $self->_resolve_memory_dir($params, $context);
+    return $self->error_result($dir_error) if $dir_error;
+
     # Validate memory_dir
     unless ($self->_validate_memory_dir($memory_dir, $context)) {
         return $self->error_result("Invalid 'memory_dir' parameter: must be within the project or CLIO config directory");
     }
 
     # session_goals lives in session state (not a separate file). Reads
-    # come from there first; the file is only a backward-compat fallback
-    # for sessions that wrote goals before the routing was added.
+    # come from there first; the per-session file is only reached when the
+    # session state holds no goals, and that file belongs to this session.
     if ($key eq 'session_goals' && $context && $context->{session}) {
         my $session = $context->{session};
         my $state = $session->can('state') ? $session->state() : undef;
@@ -472,9 +544,11 @@ sub search {
     my ($self, $params, $context) = @_;
     
     my $query = $params->{query};
-    my $memory_dir = strip_path_quotes($params->{memory_dir}) || do { require CLIO::Util::PathResolver; eval { CLIO::Util::PathResolver::get_project_memory_dir() } || '.clio/memory'; };
-    
+
     return $self->error_result("Missing required parameter: query") unless $query;
+
+    my ($memory_dir, $dir_error) = $self->_resolve_memory_dir($params, $context);
+    return $self->error_result($dir_error) if $dir_error;
 
     # Validate memory_dir to prevent arbitrary filesystem enumeration
     unless ($self->_validate_memory_dir($memory_dir, $context)) {
@@ -565,7 +639,8 @@ sub search {
 sub list_memories {
     my ($self, $params, $context) = @_;
     
-    my $memory_dir = strip_path_quotes($params->{memory_dir}) || do { require CLIO::Util::PathResolver; eval { CLIO::Util::PathResolver::get_project_memory_dir() } || '.clio/memory'; };
+    my ($memory_dir, $dir_error) = $self->_resolve_memory_dir($params, $context);
+    return $self->error_result($dir_error) if $dir_error;
     
     # Validate memory_dir to prevent arbitrary filesystem enumeration
     unless ($self->_validate_memory_dir($memory_dir, $context)) {
@@ -607,8 +682,7 @@ sub delete {
     my ($self, $params, $context) = @_;
     
     my $key = $params->{key};
-    my $memory_dir = strip_path_quotes($params->{memory_dir}) || do { require CLIO::Util::PathResolver; eval { CLIO::Util::PathResolver::get_project_memory_dir() } || '.clio/memory'; };
-    
+
     return $self->error_result("Missing required parameter: key") unless $key;
 
     # Validate key to prevent path traversal
@@ -616,6 +690,9 @@ sub delete {
     unless ($safe_key) {
         return $self->error_result("Invalid 'key' parameter: must be alphanumeric with only . _ - characters, no path separators");
     }
+
+    my ($memory_dir, $dir_error) = $self->_resolve_memory_dir($params, $context);
+    return $self->error_result($dir_error) if $dir_error;
 
     # Validate memory_dir
     unless ($self->_validate_memory_dir($memory_dir, $context)) {

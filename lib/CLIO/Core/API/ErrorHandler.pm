@@ -1827,9 +1827,12 @@ sub trim_for_token_limit {
         },
     ) if $ENV{CLIO_TRIM_DIAG};
 
-    # Call WorkflowOrchestrator's checkpoint function
-    CLIO::Core::WorkflowOrchestrator::_checkpoint_session_progress($session, $tool_calls_made, $iteration, $messages)
-        if $session;
+    # Call WorkflowOrchestrator's checkpoint function. The method call is on
+    # the orchestrator: invoked as a bare function the first argument lands in
+    # $self and every parameter shifts by one, so the snapshot is built from
+    # the wrong values (or fails outright).
+    $wo->_checkpoint_session_progress($session, $tool_calls_made, $iteration, $messages)
+        if $session && $wo->can('_checkpoint_session_progress');
 
     # Separate system prompt and find most recent user message
     my $system_prompt = undef;

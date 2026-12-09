@@ -3875,7 +3875,8 @@ sub _summarize_tool_activity {
 
 =head2 _checkpoint_session_progress
 
-Saves a lightweight progress snapshot to .clio/memory/session_progress.md.
+Saves a lightweight progress snapshot to the session's own memory
+directory (session_progress.md).
 Called periodically during long sessions and before context trim events.
 This creates a recovery anchor the agent can retrieve after context is trimmed.
 
@@ -3891,10 +3892,23 @@ sub _checkpoint_session_progress {
     my ($self, $session, $tool_calls_made, $iteration, $messages) = @_;
 
     eval {
-        my $memory_dir = do { require CLIO::Util::PathResolver; eval { CLIO::Util::PathResolver::get_project_memory_dir() } || '.clio/memory'; };
-        unless (-d $memory_dir) {
-            require File::Path;
-            File::Path::make_path($memory_dir);
+        # The snapshot describes one session's progress. Two sessions in the
+        # same project would overwrite each other's checkpoint if it lived in
+        # the project directory, so it is written beside the session it
+        # belongs to. No session id means no checkpoint: a CWD-relative
+        # fallback would write the snapshot somewhere nobody reads.
+        my $session_id = (ref($session) && $session->can('id')) ? $session->id : undef;
+        unless (defined $session_id && length $session_id) {
+            log_debug('WorkflowOrchestrator', 'Session progress checkpoint skipped: session has no id');
+            return;
+        }
+
+        require CLIO::Util::PathResolver;
+        my $memory_dir = eval { CLIO::Util::PathResolver::get_session_memory_dir($session_id) };
+        my $dir_error = $@;
+        unless (defined $memory_dir && length $memory_dir) {
+            log_debug('WorkflowOrchestrator', "Session progress checkpoint skipped: $dir_error");
+            return;
         }
 
         my @parts = ();

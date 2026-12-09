@@ -16,7 +16,8 @@ use Exporter 'import';
 
 our @EXPORT_OK = qw(expand_tilde shell_quote strip_path_quotes find_ltm_path
     find_clio_dir get_project_data_dir get_project_data_dir_for
-    get_project_sessions_dir get_project_session_file get_project_ltm_file
+    get_project_sessions_dir get_project_session_file get_session_memory_dir
+    get_project_ltm_file
     get_project_memory_dir get_project_vault_dir get_project_logs_dir);
 
 =head1 NAME
@@ -629,6 +630,40 @@ sub get_project_session_file {
 
     my $sessions_dir = get_project_sessions_dir();
     return File::Spec->catfile($sessions_dir, "$session_id.json");
+}
+
+=head2 get_session_memory_dir
+
+Get the memory directory owned by one session.
+
+Session memory is per-session, not per-project. Two sessions in the same
+project run independently and neither may read, list, or delete what the
+other stored, so the store cannot be keyed on the project alone. The
+directory sits beside the session's C<tool_results/>, which means it
+survives resume and travels with the session it belongs to.
+
+Knowledge that is meant to cross sessions has its own layer:
+C<get_project_ltm_file>.
+
+Arguments:
+- $session_id: Session identifier
+
+Returns: Absolute path to the session's memory directory
+
+=cut
+
+sub get_session_memory_dir {
+    my ($session_id) = @_;
+
+    croak "Session ID required" unless defined $session_id && length $session_id;
+    # The id becomes a path component. It is generated, never model-supplied,
+    # but reject the two shapes that could leave the sessions directory.
+    croak "Invalid session ID: $session_id" if $session_id =~ m{[/\\]} || $session_id eq '..';
+
+    my $sessions_dir = get_project_sessions_dir();
+    my $memory_dir = File::Spec->catdir($sessions_dir, $session_id, 'memory');
+    make_path($memory_dir, { mode => 0700 }) unless -d $memory_dir;
+    return $memory_dir;
 }
 
 =head2 get_project_ltm_file

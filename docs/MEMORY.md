@@ -26,9 +26,10 @@ Unlike most AI assistants that start fresh every conversation, CLIO accumulates 
  - Auto-pruned when full             - Persisted in ~/.clio/projects/<uuid>/ltm.json
 
  YaRN Threads                        Session-Level Store
- - Full conversation archive          - Key-value pairs in ~/.clio/projects/<uuid>/memory/
- - Compression for recovery          - Investigation notes, checkpoints
- - Never loses messages              - Available via recall_sessions
+ - Full conversation archive          - Per-session key-value pairs in
+ - Compression for recovery            ~/.clio/projects/<uuid>/sessions/<session-id>/memory/
+ - Never loses messages              - Investigation notes, checkpoints
+                                     - Visible only to the session that wrote them
 ```
 
 ---
@@ -319,9 +320,28 @@ LTM saves are atomic: data is written to a temporary file (with PID suffix to ha
 ## Session-Level Store
 
 **Module:** `lib/CLIO/Tools/MemoryOperations.pm`  
-**Storage:** `~/.clio/projects/<uuid>/memory/<key>.json`
+**Storage:** `~/.clio/projects/<uuid>/sessions/<session-id>/memory/<key>.json`
 
 The session-level store is a simple key-value system for temporary notes, investigation findings, and working data. Unlike LTM (which accumulates project knowledge), the session store is for per-task scratch data that an agent needs to reference during a session.
+
+**The store belongs to one session.** It is keyed on the session id, not the
+project, so two sessions running in the same project never see each other's
+keys. `store`, `retrieve`, `search`, `list`, and `delete` all resolve the
+calling session's directory; none of them can reach another session's entry.
+
+That boundary is the difference between a scratch pad and a leak. A store
+keyed on the project alone lets a session that just started `list` a set of
+keys it did not write, read notes about work it is not doing, and delete
+another session's state - and every session in the project inherits whichever
+working state the last one left behind.
+
+Knowledge that is *meant* to cross sessions belongs in LTM, which is
+project-scoped and has its own tools (`add_discovery`, `add_pattern`,
+`add_solution`). Session memory is not a substitute for it, and nothing is
+promoted out of a session automatically.
+
+A call made with no session in context has no session memory and returns an
+error. It does not fall back to a shared directory.
 
 ### How Agents Use It
 
@@ -346,13 +366,13 @@ memory_list()
 
 | Operation | Description |
 |-----------|-------------|
-| `store` | Write a key-value pair to `~/.clio/projects/<uuid>/memory/` |
+| `store` | Write a key-value pair to the session's own memory directory |
 | `retrieve` | Read a stored value by key |
 | `search` | Find memories matching a keyword |
 | `list` | List all stored memory keys |
 | `delete` | Remove a stored memory |
 
-The session-level store is also used for automatic checkpoints. Before context trimming events, CLIO writes a `session_progress.md` checkpoint that includes the current task state, recent tool calls, and iteration count. After recovery, agents can retrieve this checkpoint to understand where they were.
+The session-level store is also used for automatic checkpoints. Before context trimming events, CLIO writes a `session_progress.md` checkpoint into the same per-session directory, covering the current task state, recent tool calls, and iteration count. After recovery, the agent retrieves that checkpoint to understand where it was. The checkpoint is per-session for the same reason the store is: concurrent sessions would otherwise overwrite each other's snapshot.
 
 ---
 
@@ -538,11 +558,16 @@ All memory data is stored in `~/.clio/projects/<uuid>/` (where `<uuid>` is read 
 ```text
 ~/.clio/projects/<uuid>/
   ltm.json                          # Long-Term Memory (project knowledge)
-  memory/
-    session_progress.md             # Checkpoint written before trim events
-    <key>.json                      # Session-level key-value pairs
+  memory/                           # Legacy shared store; no longer written by
+                                    # memory_* tools - session memory moved
+                                    # under each session (see below)
   sessions/
     <session-id>.json               # Full session state (history, STM, YaRN, billing)
+    <session-id>/
+      memory/
+        session_progress.md         # Checkpoint written before trim events
+        <key>.json                  # Session-level key-value pairs (private)
+      tool_results/                 # Large tool results spilled to disk
 
 <project>/.clio/                    # Project-local (user-authored, stays here)
   instructions.md                   # Custom instructions
@@ -647,7 +672,7 @@ The memory system isn't just infrastructure - it's actively used by agents throu
    starts work. Uncorroborated [UNVERIFIED] entries get a 0.3x scoring
    penalty so they rank below [TRUSTED] entries.
 2. If resuming a session, YaRN threads and STM are restored from the session file
-3. Session goals from `~/.clio/projects/<uuid>/memory/` are loaded and injected as active todos
+3. Session goals are restored from the session file and injected as active todos
 
 ### During Work
 
@@ -662,7 +687,7 @@ The memory system isn't just infrastructure - it's actively used by agents throu
 2. The walk drops oldest messages until the array reaches `CONTEXT_TRIM_TARGET` of that budget - see [Trim Target](#trim-target)
 3. Dropped messages are compressed via YaRN into a summary
 4. The summary is folded into the last user message so the AI knows what was dropped
-5. A progress checkpoint is written to `~/.clio/projects/<uuid>/memory/session_progress.md`
+5. A progress checkpoint is written to the session's own memory directory (`sessions/<session-id>/memory/session_progress.md`)
 
 ### After Context Recovery
 
@@ -677,7 +702,7 @@ The recovery injection tells the agent:
 
 1. LTM persists with all accumulated knowledge
 2. Session files contain the complete conversation archive
-3. Session-level memories in `~/.clio/projects/<uuid>/memory/` remain available
+3. Session-level memories in `sessions/<session-id>/memory/` remain available to the session that wrote them; they are not shared with other sessions in the project
 4. Next session: LTM relevance scoring runs on the first query and
     injects matching entries into the dynamic userContext
 

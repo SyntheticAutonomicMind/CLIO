@@ -307,51 +307,57 @@ sub test_memory_operations_with_encoding {
     );
     
     my $key = "encoding_test_$encoding_name";
-    
+
+    # The memory tools resolve their store from the session in context, so the
+    # context has to carry one. Other tools in this file read fields straight
+    # off the session object, which is why the rest of the file passes the
+    # object itself.
+    my $context = { session => $mock_session };
+
     # TEST: store with encoding
     {
         my $result = $tool->execute({
             operation => 'store',
             key => $key,
             content => $content,
-        }, $mock_session);
-        
+        }, $context);
+
         assert_true($result->{success}, "[$encoding_name] store succeeds");
     }
-    
+
     # TEST: retrieve with encoding
     {
         my $result = $tool->execute({
             operation => 'retrieve',
             key => $key,
-        }, $mock_session);
-        
+        }, $context);
+
         assert_true($result->{success}, "[$encoding_name] retrieve succeeds");
-        
+
         if ($result->{success}) {
             # MemoryOperations returns content in 'output' field
             assert_equals($content, $result->{output}, "[$encoding_name] retrieve content matches");
         }
     }
-    
+
     # TEST: search with encoding
     {
         my $search_term = substr($content, 0, 10);
         my $result = $tool->execute({
             operation => 'search',
             query => $search_term,
-        }, $mock_session);
-        
+        }, $context);
+
         assert_true($result->{success}, "[$encoding_name] search succeeds");
     }
-    
+
     # TEST: delete
     {
         my $result = $tool->execute({
             operation => 'delete',
             key => $key,
-        }, $mock_session);
-        
+        }, $context);
+
         assert_true($result->{success}, "[$encoding_name] delete succeeds");
     }
 }
