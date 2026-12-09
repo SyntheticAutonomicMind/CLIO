@@ -135,12 +135,16 @@ sub make_incomplete_turn {
     ];
 }
 
-subtest 'multiple trailing incomplete turns all popped' => sub {
+subtest 'earlier trailing incomplete turns stay in the recent window' => sub {
     # Scenario: session resume left two orphan user messages at the end
     # (user_90 and user_91) plus the current turn (user_92).
-    # The old code only popped user_92 (the last). With the fix, all
-    # three are popped, user_92 (current) is discarded, and user_90
-    # + user_91 are moved to the dropped set for compression.
+    #
+    # Only the current turn is popped. The earlier orphans stay in the
+    # recent window: each holds something the user typed, and a turn the
+    # assistant never answered is the last thing that should be demoted
+    # into a summary bullet. Consecutive user messages are acceptable -
+    # enforce_message_alternation preserves them and inserts a placeholder
+    # for providers whose templates need strict alternation.
     my @turns = (
         make_turn(1),
         make_turn(2),
@@ -154,31 +158,18 @@ subtest 'multiple trailing incomplete turns all popped' => sub {
         \@turns, undef, [], '',
     );
 
-    # Recent should be the last complete turns (not the incomplete ones)
-    my $recent_count = scalar(@$recent);
-    ok($recent_count >= 3, "Recent window has >= 3 complete turns (got $recent_count)")
-        or diag("Got $recent_count recent turns");
+    my $recent_contents = join('|', map { $_->[0]{content} // '' } @$recent);
+    like($recent_contents, qr/user_90 orphan/, 'user_90 stays in the recent window');
+    like($recent_contents, qr/user_91 orphan/, 'user_91 stays in the recent window');
+    unlike($recent_contents, qr/current user input/, 'current turn discarded (delivered separately)');
 
-    # No incomplete turn in the recent window
-    for my $turn (@$recent) {
-        for my $msg (@$turn) {
-            ok(($msg->{content} // '') ne 'user_90 orphan', "user_90 not in recent");
-            ok(($msg->{content} // '') ne 'user_91 orphan', "user_91 not in recent");
-            ok(($msg->{content} // '') ne 'current user input', "current input not in recent");
-        }
-    }
-
-    # Dropped should contain the prior incomplete turns
-    my $dropped_labels = join('|',
-        map { $_->[0]{content} // '' } @$dropped
-    );
-    like($dropped_labels, qr/user_90 orphan/, "user_90 moved to dropped set");
-    like($dropped_labels, qr/user_91 orphan/, "user_91 moved to dropped set");
-    unlike($dropped_labels, qr/current user input/, "current turn NOT in dropped (discarded)");
+    my $dropped_contents = join('|', map { $_->[0]{content} // '' } @$dropped);
+    unlike($dropped_contents, qr/current user input/, 'current turn NOT in dropped');
+    unlike($dropped_contents, qr/user_9[01] orphan/,
+        'user statements not demoted into the compressed set');
 };
 
 subtest 'single trailing incomplete turn still works' => sub {
-    # Backwards-compatibility: the old single-pop behavior must still work.
     my @turns = (
         make_turn(1),
         make_turn(2),
@@ -206,22 +197,13 @@ subtest 'current turn alone (no complete turns) returns empty recent' => sub {
     is(scalar(@$dropped), 0, "No dropped turns when only current turn exists");
 };
 
-subtest 'mid-window incomplete turn moved to dropped' => sub {
+subtest 'mid-window incomplete turn stays in the recent window' => sub {
     # An incomplete turn in the MIDDLE (from a prior interrupted session
-    # that was resumed with new work). It must be moved to the dropped
-    # set rather than appearing in the recent window and creating
-    # consecutive user messages.
+    # that was resumed with new work). It is the user's own statement, so
+    # it stays in the conversation rather than being compressed: a summary
+    # reads as background, and an instruction read as background is an
+    # instruction the model ignores.
     my @turns = (
-        make_turn(1),
-        make_turn(2),
-        make_incomplete_turn('orphan mid-window'),
-        make_turn(3),
-        make_turn(4),
-    );
-
-    # No budget is passed, so every complete turn is in the recent
-    # window and the orphaned turn necessarily falls inside it.
-    @turns = (
         make_turn(1), make_turn(2), make_turn(3),
         make_turn(4), make_turn(5), make_turn(6),
         make_incomplete_turn('orphan mid-window'),
@@ -232,17 +214,15 @@ subtest 'mid-window incomplete turn moved to dropped' => sub {
         \@turns, undef, [], '',
     );
 
-    # Check that the orphan is not in the recent window
     my $recent_contents = join('|',
         map { $_->[0]{content} // '...' } @$recent
     );
-    unlike($recent_contents, qr/orphan mid-window/, "Mid-window incomplete turn moved out of recent");
+    like($recent_contents, qr/orphan mid-window/, 'Mid-window incomplete turn kept in recent');
 
-    # Check that the orphan IS in the dropped set
     my $dropped_contents = join('|',
         map { $_->[0]{content} // '...' } @$dropped
     );
-    like($dropped_contents, qr/orphan mid-window/, "Mid-window incomplete turn moved to dropped set");
+    unlike($dropped_contents, qr/orphan mid-window/, 'Mid-window incomplete turn not compressed');
 };
 
 done_testing();

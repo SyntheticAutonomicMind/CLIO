@@ -475,6 +475,15 @@ sub compress_messages {
     # Track collaboration tool_call IDs so we can pair them with responses
     my %collab_tool_calls;  # tool_call_id => agent's question text
 
+    # Track state-changing calls until their result arrives, so the summary
+    # can say what was actually DONE rather than only what was asked for.
+    # An agent that resumes after a trim and sees only the user's requests
+    # has no way to tell finished work from pending work, so it repeats
+    # work that already landed. See _classify_work_change.
+    my %pending_changes;    # tool_call_id => { verb => Str, path => Str }
+    my @work_completed;     # [ { verb => Str, path => Str } ]
+    my @verifications;      # [ { command => Str, detail => Str } ]
+
     # Seed buckets from previous summary so accumulated history isn't lost
     # across trim cycles. _parse_previous_summary parses ALL sections
     # (commits, files, decisions, collaboration, discoveries, blockers,
@@ -611,6 +620,19 @@ sub compress_messages {
                             push @files_touched, $1 unless $1 =~ /^\./;
                         }
                     }
+
+                    # Record a state-changing call so its outcome can be
+                    # reported once the result arrives. Nothing is claimed
+                    # here: the call is only a candidate until the tool
+                    # reports success.
+                    if ($tc->{id}) {
+                        if (my $change = _classify_work_change($name, $op_in_args, $args_str)) {
+                            $pending_changes{$tc->{id}} = $change;
+                        }
+                        if (my $verify = _classify_verification($name, $args_str)) {
+                            $pending_changes{$tc->{id}} = $verify;
+                        }
+                    }
                 }
             }
 
@@ -625,6 +647,7 @@ sub compress_messages {
                     next if length($sent) < 20;
                     if ($sent =~ /\b(discovered|found that|conclusion|key finding|important|significant|revealed|shows that|indicates that|turns out|actually)\b/i) {
                         $sent =~ s/\s+/ /g;
+                        next unless _is_informative($sent);
                         push @discoveries, _truncate($sent, $max_discovery_len);
                     }
                 }
@@ -646,6 +669,35 @@ sub compress_messages {
             }
         }
         elsif ($role eq 'tool') {
+            # Resolve a pending state change now that its result is in.
+            # The call alone proves intent; only a successful result
+            # proves the work was done, and claiming otherwise would make
+            # the summary lie about its own state.
+            if ($msg->{tool_call_id} && exists $pending_changes{$msg->{tool_call_id}}) {
+                my $pending = delete $pending_changes{$msg->{tool_call_id}};
+                if (_tool_result_succeeded($msg, $content)) {
+                    if ($pending->{kind} eq 'change') {
+                        for my $item (@{ $pending->{items} }) {
+                            # write_file covers both create and overwrite;
+                            # only its result says which happened. "written"
+                            # stays the answer when the result does not say,
+                            # because it is true either way.
+                            my $verb = $item->{verb};
+                            if ($verb eq 'written'
+                                && $content =~ /\bFile created successfully\b/) {
+                                $verb = 'created';
+                            }
+                            push @work_completed, { verb => $verb, path => $item->{path} };
+                        }
+                    } elsif ($pending->{kind} eq 'verify') {
+                        push @verifications, {
+                            command => $pending->{command},
+                            detail  => _verification_detail($content),
+                        };
+                    }
+                }
+            }
+
             # Pair collaboration responses with their questions
             if ($msg->{tool_call_id} && exists $collab_tool_calls{$msg->{tool_call_id}}) {
                 # Verbatim, like user messages. An interact reply is the
@@ -660,13 +712,24 @@ sub compress_messages {
                 delete $collab_tool_calls{$msg->{tool_call_id}};
             }
 
-            # Git commit results: [abc1234] Commit subject line
-            while ($content =~ /^\[([a-f0-9]{7,12})\]\s+(.{1,100})/mg) {
-                push @commits, "$1: $2";
+            # Git commit results. git emits the hash inside a bracketed
+            # prefix that also names the branch and, for the first commit
+            # in a repo, the (root-commit) marker:
+            #
+            #   [main 756733e9] fix(yarn): ...
+            #   [main (root-commit) 7d3347bd] chore(release): ...
+            #   [detached HEAD a1b2c3d] ...
+            #
+            # The previous pattern required the hash immediately after the
+            # bracket, so none of those matched and the Commits section was
+            # populated only by incidental `git log` output.
+            while ($content =~ /^\[[^\]\n]{0,60}?([0-9a-f]{7,40})\]\s+(.+)$/mg) {
+                my $entry = "$1: " . _clean_commit_subject($2);
+                push @commits, $entry unless grep { $_ eq $entry } @commits;
             }
             # git log --oneline output
-            while ($content =~ /^([a-f0-9]{7,12})\s+(.{1,100})/mg) {
-                my $entry = "$1: $2";
+            while ($content =~ /^([0-9a-f]{7,40})\s+(.+)$/mg) {
+                my $entry = "$1: " . _clean_commit_subject($2);
                 push @commits, $entry unless grep { $_ eq $entry } @commits;
             }
         }
@@ -806,6 +869,71 @@ sub compress_messages {
         @blockers > $max_blockers
             ? @blockers - $max_blockers : 0);
 
+    # Work completed ----------------------------------------------------
+    # Collapse the per-call records to one entry per path. The verb kept is
+    # the most informative one seen, not the most recent: a file that was
+    # created and then edited is still "created", and a file that was
+    # edited and then deleted is "deleted".
+    my $VERB_RANK = { edited => 1, written => 2, moved => 3, created => 4, deleted => 5 };
+
+    my %work_by_path;
+    my @work_order;
+    for my $item (@work_completed) {
+        next unless $item->{path};
+        my $verb = $item->{verb} // 'edited';
+        unless (exists $work_by_path{ $item->{path} }) {
+            push @work_order, $item->{path};
+            $work_by_path{ $item->{path} } = $verb;
+            next;
+        }
+        my $current = $work_by_path{ $item->{path} };
+        $work_by_path{ $item->{path} } = $verb
+            if ($VERB_RANK->{$verb} // 0) > ($VERB_RANK->{$current} // 0);
+    }
+
+    # Group by verb so a run of edits reads as one line rather than N.
+    # A long run is truncated: a refactor touching hundreds of files would
+    # otherwise spend the whole budget listing them.
+    my $MAX_PATHS_PER_VERB = 12;
+    my @work_items;
+    my %verb_group;      # verb => index into @work_items
+    my %verb_count;
+    for my $path (@work_order) {
+        my $verb = $work_by_path{$path};
+        if (exists $verb_group{$verb}) {
+            $verb_count{$verb}++;
+            next if $verb_count{$verb} > $MAX_PATHS_PER_VERB;
+            $work_items[ $verb_group{$verb} ]{text} .= ", $path";
+        } else {
+            $verb_group{$verb} = scalar @work_items;
+            $verb_count{$verb} = 1;
+            push @work_items, { text => "$verb: $path" };
+        }
+    }
+    for my $verb (sort keys %verb_count) {
+        next unless $verb_count{$verb} > $MAX_PATHS_PER_VERB;
+        $work_items[ $verb_group{$verb} ]{text} .=
+            sprintf(' (+%d more)', $verb_count{$verb} - $MAX_PATHS_PER_VERB);
+    }
+
+    # Verification runs: keep the most recent outcome per command so a
+    # suite run twice reports its final state, not both.
+    my %verify_by_cmd;
+    for my $v (@verifications) {
+        next unless defined $v->{command} && length $v->{command};
+        $verify_by_cmd{ $v->{command} } = $v->{detail} // '';
+    }
+    push @work_items, map {
+        { text => 'verified: ' . $_ . (length($verify_by_cmd{$_}) ? " ($verify_by_cmd{$_})" : '') }
+    } sort keys %verify_by_cmd;
+
+    # A path in the completion list is not also "worked on": the model
+    # reads the first as done and the second as context, and repeating it
+    # in both spends budget to say one thing twice.
+    if (%work_by_path) {
+        @files_touched = grep { !exists $work_by_path{$_} } @files_touched;
+    }
+
     # Build the summary from sections. Collaboration exchanges are
     # included in a self-consistent format that _parse_previous_summary
     # can round-trip.
@@ -857,6 +985,14 @@ sub compress_messages {
             label    => 'Recent user requests',
             priority => 10,
             items    => \@request_items,
+        },
+        {
+            # Placed directly after the user's own words: the pair
+            # "what was asked" + "what is already done" is the minimum an
+            # agent needs to avoid repeating finished work.
+            label    => 'Work completed',
+            priority => 15,
+            items    => \@work_items,
         },
         {
             label    => 'Discussion',
@@ -1186,6 +1322,328 @@ sub _next_eviction_candidate {
 
     # Only anchored items remain: the oldest anchor goes last.
     return { section => $si, index => 0 };
+}
+
+=head2 _classify_work_change
+
+Turn a tool call into a list of pending state changes, or return undef when
+the call does not change repository state.
+
+Only calls that write, delete, move, or create something are classified.
+Reads, searches, and queries are not work completed - reporting them would
+drown the signal the section exists to carry.
+
+Arguments:
+- $name: the callable the model emitted (write_file, replace_string, ...)
+  or a grouping name (file_operations) for history predating the split
+- $operation: the C<operation> argument when the call carries one
+- $args_json: the raw arguments string
+
+Returns a hashref C<< { kind => 'change', items => [ { verb, path }, ... ] } >>
+or undef. A patch or a multi-file replace yields one item per path.
+
+=cut
+
+sub _classify_work_change {
+    my ($name, $operation, $args_json) = @_;
+
+    return undef unless defined $name && length $name;
+    my $args = _decode_args($args_json);
+
+    # A patch describes its own intent. The hunk headers name every path it
+    # touches, which a single "path" field would not.
+    if ($name eq 'apply_patch'
+        || (($name eq 'file_operations') && ($operation // '') eq 'apply_patch')) {
+        my $text = ref($args) eq 'HASH' ? ($args->{patch} // '') : '';
+        # Fall back to the raw string when the arguments did not decode.
+        $text = $args_json // '' if !length $text && defined $args_json;
+        my @items;
+        while ($text =~ /\*\*\* (Add|Update|Delete) File:[ \t]*([^\s\\]+)/g) {
+            my $kind = lc $1;
+            my $verb = $kind eq 'add'    ? 'created'
+                     : $kind eq 'delete' ? 'deleted'
+                     :                     'edited';
+            push @items, { verb => $verb, path => _normalize_work_path($2) };
+        }
+        @items = grep { defined $_->{path} } @items;
+        return @items ? { kind => 'change', items => \@items } : undef;
+    }
+
+    my %verbs = (
+        replace_string       => 'edited',
+        multi_replace_string => 'edited',
+        insert_at_line       => 'edited',
+        delete_file          => 'deleted',
+        create_directory     => 'created',
+        rename_file          => 'moved',
+        write_file           => 'written',
+    );
+
+    # Grouping-name form from older history: file_operations + operation.
+    my $resolved = $name eq 'file_operations' ? ($operation // '') : $name;
+    my $verb = $verbs{$resolved};
+    return undef unless defined $verb;
+
+    my @paths;
+    if (ref($args) eq 'HASH') {
+        if ($resolved eq 'multi_replace_string' && ref($args->{replacements}) eq 'ARRAY') {
+            for my $r (@{ $args->{replacements} }) {
+                push @paths, $r->{path} if ref($r) eq 'HASH' && defined $r->{path};
+            }
+        } else {
+            push @paths, $args->{new_path} if defined $args->{new_path};
+            push @paths, $args->{path}     if defined $args->{path};
+        }
+    } elsif (defined $args_json && length $args_json) {
+        # Arguments did not decode. Take the raw path fields; a mangled
+        # call still names the file it meant to touch.
+        if ($resolved eq 'multi_replace_string') {
+            while ($args_json =~ /"path"\s*:\s*"((?:[^"\\]|\\.)*)"/g) {
+                push @paths, $1;
+            }
+        } elsif ($args_json =~ /"(?:new_path|path)"\s*:\s*"((?:[^"\\]|\\.)*)"/) {
+            push @paths, $1;
+        }
+    }
+
+    my @items;
+    for my $path (@paths) {
+        next unless defined $path;
+        $path =~ s/\\"/"/g;
+        $path =~ s/\\\\/\\/g;
+        my $clean = _normalize_work_path($path);
+        push @items, { verb => $verb, path => $clean } if defined $clean;
+    }
+    return @items ? { kind => 'change', items => \@items } : undef;
+}
+
+=head2 _decode_args
+
+Decode a tool call's argument string. Returns the decoded hashref, or undef
+when the string is not a JSON object.
+
+Arguments are JSON, so field values contain escapes - a patch's newlines
+appear as a literal backslash-n. Reading a path or a command out of the raw
+string therefore needs the decoded value; regexing the raw string captures
+the escape along with the path.
+
+=cut
+
+sub _decode_args {
+    my ($args_json) = @_;
+    return undef unless defined $args_json && length $args_json;
+    require CLIO::Util::JSON;
+    my $decoded = eval { CLIO::Util::JSON::decode_json($args_json) };
+    return ref($decoded) eq 'HASH' ? $decoded : undef;
+}
+
+=head2 _normalize_work_path
+
+Normalise a path for the completion record: strip a leading C<./>, and drop
+absolute paths. An absolute path leaks the user's directory layout into the
+transcript without adding any state a relative path would not.
+
+Returns the cleaned path, or undef when the path should not be recorded.
+
+=cut
+
+sub _normalize_work_path {
+    my ($path) = @_;
+    return undef unless defined $path && length $path;
+    $path =~ s{^\./}{};
+    return undef if $path =~ m{^/};
+    return $path;
+}
+
+=head2 _classify_verification
+
+Recognise a command whose result is evidence about the state of the work
+(does it build, do the tests pass) rather than a one-off inspection.
+
+Arguments:
+- $name: the callable name
+- $args_json: the raw arguments string
+
+Returns a hashref C<< { kind => 'verify', command => Str } >> or undef.
+
+=cut
+
+# Command shapes that produce a pass/fail verdict. Anchored on word
+# boundaries so "contest" or "latest" do not match "test".
+my @VERIFICATION_PATTERNS = (
+    qr/\bprove\b/,
+    qr/\bperl\s+\S*tests?\//,
+    qr/\bperl\s+-I\S*\s+\S*tests?\//,
+    qr/\bpytest\b/,
+    qr/\bnpm\s+(?:run\s+)?test\b/,
+    qr/\bcargo\s+(?:test|build|check)\b/,
+    qr/\bgo\s+test\b/,
+    qr/\bmake\s+(?:test|check)\b/,
+    qr/\bnode\s+--test\b/,
+    qr/\b(?:composer|phpunit|rspec|jest|vitest|mocha|tox)\b/,
+    qr/\bswift\s+(?:test|build)\b/,
+    qr/\bxcodebuild\b/,
+    qr/\bperl\s+-c\b/,
+    qr/\brun_all_tests\.pl\b/,
+);
+
+sub _classify_verification {
+    my ($name, $args_json) = @_;
+
+    return undef unless defined $name;
+    return undef unless ($name eq 'terminal_operations' || $name eq 'execute_remote');
+
+    my $args = _decode_args($args_json);
+    my $command = '';
+    if (ref($args) eq 'HASH') {
+        $command = $args->{command} // '';
+    } elsif (defined $args_json && $args_json =~ /"command"\s*:\s*"((?:[^"\\]|\\.)*)"/s) {
+        $command = $1;
+    }
+    return undef unless length $command;
+
+    for my $re (@VERIFICATION_PATTERNS) {
+        next unless $command =~ $re;
+        return {
+            kind    => 'verify',
+            command => _truncate($command, 160),
+        };
+    }
+    return undef;
+}
+
+=head2 _clean_commit_subject
+
+Normalise a commit subject lifted out of git output: collapse whitespace
+and drop the trailing marker git adds to rebased or amended commits.
+
+=cut
+
+sub _clean_commit_subject {
+    my ($subject) = @_;
+    return '' unless defined $subject;
+    my $clean = $subject;
+    $clean =~ s/\s+$//;
+    $clean =~ s/\s*\((?:cherry picked from commit [0-9a-f]+|rebased)\)\s*$//;
+    return $clean;
+}
+
+=head2 _tool_result_succeeded
+
+Decide whether a tool result reports success.
+
+Three signals, in order of authority:
+
+1. C<is_error> metadata. C<WorkflowOrchestrator> stamps it on every tool
+   message it saves, so it is the tool layer's own verdict. History saved
+   before that field existed has to be judged on content.
+2. An explicit C<[exit:N]> footer. C<TerminalOperations> appends one to
+   every captured command, and it is the only reliable failure signal for
+   a command that ran to completion.
+3. Absence of error language, for tools that report success in prose.
+
+Arguments:
+- $msg: the tool message hash
+- $content: its text content
+
+Returns 1 for success, 0 for failure.
+
+=cut
+
+sub _tool_result_succeeded {
+    my ($msg, $content) = @_;
+
+    return 0 if ref($msg) eq 'HASH' && $msg->{is_error};
+
+    my $text = defined $content ? "$content" : '';
+
+    if ($text =~ /\[exit:(\d+)/) {
+        return $1 == 0 ? 1 : 0;
+    }
+
+    # No explicit status. Treat a result that reads as an error report as
+    # one; anything else is the tool's success message.
+    return 0 if $text =~ /\A\s*(?:error|failed|cannot|could not|refused|denied|not found)\b/i;
+    return 1;
+}
+
+=head2 _verification_detail
+
+Extract the pass/fail line from a verification command's output. Returns ''
+when the output carries no recognisable verdict, in which case the caller
+records the command without a detail rather than inventing one.
+
+=cut
+
+sub _verification_detail {
+    my ($content) = @_;
+
+    my $text = defined $content ? "$content" : '';
+
+    # `not ok` / `1..N` is TAP. A run with failures is not a passing run.
+    if ($text =~ /^not ok\b/m) {
+        my $failed = () = $text =~ /^not ok\b/mg;
+        return "$failed test(s) failed";
+    }
+    if ($text =~ /^1\.\.(\d+)\s*$/m) {
+        return "$1 tests, all passed";
+    }
+    if ($text =~ /All tests passed/i) {
+        return 'all tests passed';
+    }
+    if ($text =~ /^OK\b/m) {
+        return 'ok';
+    }
+    if ($text =~ /\[exit:(\d+)/) {
+        return $1 == 0 ? 'exit 0' : "exit $1";
+    }
+    return '';
+}
+
+=head2 _is_informative
+
+Reject a candidate discovery sentence that carries no usable content.
+
+Discovery extraction lifts sentences containing words like "important" or
+"actually" out of assistant prose, and that trigger list also matches
+process narration ("Let me look at what's important here") and remarks
+about the context machinery itself ("the summary budget is important").
+Handing those back as findings teaches the model nothing about the work.
+
+The test is a set of rejections, not a requirement for a citation: a real
+finding is prose, and demanding a file path would discard most of them.
+
+=cut
+
+sub _is_informative {
+    my ($sentence) = @_;
+    return 0 unless defined $sentence;
+
+    my $s = $sentence;
+    $s =~ s/^\s+//;
+    $s =~ s/\s+\z//;
+    return 0 if length($s) < 30;
+
+    # A fragment, not a sentence: too few words to carry a finding.
+    my @words = split /\s+/, $s;
+    return 0 if @words < 5;
+
+    # Process narration about what the assistant is doing.
+    return 0 if $s =~ /\A(?:I(?:'ll| will| need| should| can| am)|Let me|Now (?:I|we)|Next,? (?:I|we)|Then (?:I|we)|First,? I)\b/i;
+
+    # Remarks about the context machinery. The model talking about its own
+    # summary, trimming, or budget is not a discovery about the code.
+    return 0 if $s =~ /\b(?:thread_summary|compressed_tail|compressed tail|summary budget|token budget|context window|trim target|eviction marker)\b/i;
+
+    # Structural fragments: an assertion line, a bullet, or a stray quote
+    # left over from splitting prose that quoted code.
+    return 0 if $s =~ /\A(?:ok \d+|not ok \d+|#|- |\* |> )/;
+    return 0 if $s =~ /\A[`'"]/;
+
+    # Ends in a colon: a heading introducing content that is not here.
+    return 0 if $s =~ /:\z/;
+
+    return 1;
 }
 
 =head2 find_substantive_task

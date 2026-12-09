@@ -167,11 +167,17 @@ practice; see section 7.
 
 ### Incomplete turns
 
-Turns with no assistant or tool response are excluded from the recent
-window: the last one is the current turn (delivered separately), earlier
-ones are orphan messages from interrupted sessions and go to the
-compressed set. This prevents consecutive user messages, which strict
-providers reject.
+A turn holding only user messages is an interrupted exchange. Only the
+last one is removed from the selection: it is the current turn, whose
+input is delivered separately.
+
+Earlier orphans stay in the recent window. Each holds something the user
+typed, and a statement the assistant never answered is the last thing that
+should be demoted into a summary bullet, because a summary reads as
+background rather than as an instruction. Consecutive user messages are
+accepted: `enforce_message_alternation` preserves them and inserts a
+placeholder assistant message for providers whose templates require strict
+alternation.
 
 ### Repeated tool calls
 
@@ -202,7 +208,8 @@ The tail cap scales with what it replaces:
 
 ```text
 cap_tokens = max(0.5% of context_window, 10% of dropped estimate)
-cap_tokens = min(cap_tokens, 4% of prompt_budget)
+free       = prompt_budget - reserved - kept
+cap_tokens = min(cap_tokens, 15% of free)
 cap_chars  = cap_tokens * chars_per_token
 ```
 
@@ -212,8 +219,45 @@ percent is a deliberate trade: the tail is regenerated per turn and sits
 in the last message, so it does not invalidate the cached prefix, but it
 is still prompt tokens on every request.
 
+The ceiling is a fraction of what is actually **free**, not of the whole
+prompt budget. Sizing it against `prompt_budget` ignored how much the
+recent window had left over: a window that stopped well below the
+watermark left its unused budget unspent while the dropped archive
+compressed into a fraction of what it replaced. `kept` is the cost of the
+selected turns, so `free` is the budget the tail can actually use.
+
 YaRN's own summary cap for the trim paths (session and recovery) is 2.5%
 of the context window, bounded to 4,000..60,000 characters.
+
+### What the summary records
+
+| Section | Content | Class |
+|---------|---------|-------|
+| `Current task:` | The live task, protected from eviction | verbatim |
+| `Recent user requests:` | Every user message, oldest marked `[original]` | verbatim |
+| `Work completed:` | Per-path `created` / `written` / `edited` / `moved` / `deleted`, plus `verified` runs with their verdict | derived from tool calls + results |
+| `Discussion:` | Interact Q/A pairs | verbatim |
+| `Next action:`, `Current blockers:` | Extracted from assistant prose | derived |
+| `Commits:`, `Key decisions:`, `Discoveries:` | Extracted from output and prose | derived |
+| `Files worked on:` | Paths read but not changed | derived |
+
+**Work completed exists because intent is not progress.** A summary that
+records only what the user asked for cannot tell a finished task from a
+pending one, so an agent resuming after a trim repeats work that already
+landed. Each state-changing call is paired with its result, and an outcome
+is reported only when the tool confirmed success:
+
+- `is_error` metadata on the tool message is the tool layer's verdict and
+  wins over anything the output text says.
+- an `[exit:N]` footer decides for command runs.
+- a call whose result was trimmed away is not reported; intent without
+  confirmation is not completion.
+
+A path created and then edited is listed once, as `created`: the most
+informative verb wins, not the most recent, and `deleted` outranks
+everything. A long run of paths is truncated per verb at 12 with a
+`(+N more)` suffix. Completed paths are removed from `Files worked on`,
+which then means "read or touched but not changed".
 
 ### Verbatim content is never sliced
 
@@ -234,13 +278,20 @@ lowest-priority section first:
 ```text
 files (80) -> commits (70) -> discoveries (60) -> decisions (50)
   -> blockers (40) -> next action (30) -> discussion (20)
-  -> user requests (10) -> [current task: protected, never evicted]
+  -> work completed (15) -> user requests (10)
+  -> [current task (0): protected, never evicted]
 ```
 
 Every eviction is counted in an omission marker so the model can see
 that material is missing instead of silently reading a truncated
 message. If protected content alone exceeds the cap, the summary is
 returned oversized and a debug line records the overrun.
+
+Discovery candidates are filtered before they reach the section: process
+narration ("Let me look at..."), remarks about the context machinery
+(`thread_summary`, `token budget`), structural fragments, and headings
+ending in a colon are all rejected. Each of those reads to a later reader
+as a finding about the work.
 
 Multi-line values are indented two spaces on continuation lines, so a
 user message containing newlines round-trips through the parser instead
@@ -352,6 +403,7 @@ so it never falls back to an optimistic constant.
 | 2026-11-15 | Strip tool_call bookkeeping from every payload | `_emitted_name` and friends no longer sent |
 | 2026-11-15 | Budget-driven recent window; tail scales with volume; reasoning_content not echoed; `max_tokens` no longer read as a context window; validator ratio default fixed | See below |
 | 2026-12-09 | Verbatim content (user messages, interact Q/A) is never sliced; over-cap eviction replaces tail truncation; current task rendered once | See below |
+| 2026-12-09 | Work completed recorded in the summary; completed todos included in the projection; commit extraction fixed; user-only turns kept in the conversation; summary noise filtered; tail sized against free budget | See below |
 
 ### Defects found in this audit
 
@@ -409,6 +461,43 @@ Measured against real payloads captured from OpenRouter for sessions
    eviction replaces tail truncation, the `[original]` marker round-trips
    without a length bound, and the current task is emitted once with the
    marker folded onto its line when the duplicate bullet is dropped.
+
+9. **The summary recorded intent but not progress, so finished work was
+   redone.** Six defects contributed:
+
+   - **Section terminator ate every request after a multi-line message.**
+     Content was parsed with a block regex ending at any line matching
+     `^[A-Z][\w ]+:`, and multi-line user messages were rendered
+     unindented. A request that pasted a traceback, a config block, or a
+     `Notes:` line ended the section at that line, and every request after
+     it was dropped from the summary. Fixed by indenting continuation
+     lines and reading them back.
+   - **No record of completed work.** The summary captured requests,
+     decisions, paths, and commits, but nothing saying what had been done
+     and verified. Fixed with a `Work completed:` section derived from
+     each state-changing call paired with its result.
+   - **Completed todos were filtered out of the projection**, removing the
+     other durable record of finished work. Fixed: included, sorted last,
+     capped at five.
+   - **Commits were never extracted.** The pattern required the hash
+     immediately after `[`, and git emits `[main 756733e9]`,
+     `[main (root-commit) 7d3347bd]`, and `[detached HEAD abc1234]`.
+     The `Commits:` section was populated only by incidental `git log`
+     output. Fixed.
+   - **User-only turns were demoted into the summary.** An interrupted
+     turn stayed in history but was moved to the compressed set, turning
+     the user's own words into a background bullet. Fixed: only the
+     current turn is removed, earlier orphans stay in the conversation.
+   - **The tail ceiling ignored free budget.** It was 4% of the prompt
+     budget regardless of what the recent window left over, so a small
+     window left most of the budget unspent while 215k tokens of work
+     compressed into ~800 tokens. Fixed: sized against
+     `prompt_budget - reserved - kept`.
+   - **Noise harvested into blockers and discoveries.** A passing test
+     summary matched the failure keywords on its `Failed: 0` line, and
+     discovery extraction lifted process narration and remarks about the
+     context machinery out of assistant prose. Fixed with shape and
+     provenance filters.
 
 Reported symptom that was not a defect: "trims at 300k on a 1M model".
 The billing log records the provider's native prompt count, which includes

@@ -4344,14 +4344,21 @@ sub _active_task_text {
 
 =head2 _read_active_todos_for_projection
 
-Read the active todo list and return it in the shape ContextBuilder
-expects (arrayref of {id, status, content}). Returns [] when no
-session or no todos.
+Read the todo list and return it in the shape ContextBuilder expects
+(arrayref of {id, status, content}). Returns [] when no session or no
+todos.
+
+Completed items are returned too, not filtered out. They are the only
+durable record of what is already finished; an agent that has lost its
+context will otherwise pick up work whose todo was marked complete half
+an hour ago and do it again. They sort after the active items and are
+capped at five, so the renderer's total cap always drops completed
+entries before active ones.
 
 TodoStore stores items as {title, description, status, ...} (see
 CLIO::Session::TodoStore's POD). Earlier this function read
 $todo->{content} (which doesn't exist on TodoStore records) and so
-returned blank content for every todo - the model's "# Active todos"
+returned blank content for every todo - the model's "Active todos"
 section rendered as `- [in-progress]` with no title or description.
 Fixed: prefer `title` (with `description` appended when present) and
 fall back to `content` for backwards compatibility with any
@@ -4387,13 +4394,20 @@ sub _read_active_todos_for_projection {
     my $todos = eval { $store->read() };
     return [] unless $todos && ref($todos) eq 'ARRAY';
 
-    my @out;
+    # Completed items are included, not filtered out. They are the only
+    # durable record of what is finished, and an agent that has lost its
+    # context will otherwise restart work whose todo was already marked
+    # complete. The renderer caps the total, so they cannot crowd out the
+    # active list - they sort last, which makes the cap drop them first.
+    my $MAX_COMPLETED = 5;
+    my (@active, @completed);
     for my $todo (@$todos) {
         next unless ref($todo) eq 'HASH';
+        my $status = $todo->{status} // 'not-started';
         # TodoStore normalizes 'pending' to 'not-started' on write;
         # accept both spellings for forward compatibility.
-        next unless grep { ($todo->{status} // '') eq $_ }
-            ('in-progress', 'pending', 'not-started', 'blocked');
+        next unless grep { $status eq $_ }
+            ('in-progress', 'pending', 'not-started', 'blocked', 'completed');
         # Resolve content: TodoStore uses title + description. Some
         # legacy code paths may have stored under `content`, so honor
         # that too.
@@ -4402,13 +4416,25 @@ sub _read_active_todos_for_projection {
             $content .= ': ' . $todo->{description} if length $content;
             $content .= $todo->{description} unless length $content;
         }
-        push @out, {
+        my $entry = {
             id      => $todo->{id},
-            status  => $todo->{status},
+            status  => $status,
             content => $content,
         };
+        if ($status eq 'completed') {
+            push @completed, $entry;
+        } else {
+            push @active, $entry;
+        }
     }
-    return \@out;
+
+    # Most recently completed first: the last thing finished is the best
+    # evidence of where the work stands.
+    @completed = sort { ($b->{id} // 0) <=> ($a->{id} // 0) } @completed;
+    @completed = @completed[0 .. $MAX_COMPLETED - 1]
+        if @completed > $MAX_COMPLETED;
+
+    return [ @active, @completed ];
 }
 
 =head2 _collect_unresolved_state
@@ -4498,6 +4524,17 @@ sub _collect_unresolved_state {
         next unless ref($msg) eq 'HASH';
         my $role = $msg->{role} // '';
         my $content = $msg->{content} // '';
+
+        if ($role eq 'tool') {
+            # A result the tool layer recorded as successful is not
+            # unresolved state, whatever words its output happens to
+            # contain: a passing test summary says "Failed: 0".
+            next if !$msg->{is_error} && $content =~ /\[exit:0\b/;
+            # Reports, previews, and persisted-result markers are
+            # bookkeeping, not failures.
+            next if _is_report_output($content);
+        }
+
         if ($role eq 'tool' && $content =~ /\b(ERROR|FAILED|FATAL|UNDEFINED|Exception|croak|Died at|stack trace|traceback|status:\s*failed|HTTP\/\S+\s+5\d\d|connection refused|timeout|out of memory)\b/i) {
             # Tool error: include the error text directly. The prose
             # renderer's "- " bullet already structures the list; a
@@ -4505,7 +4542,7 @@ sub _collect_unresolved_state {
             # narration that the model treats as instruction.
             # Sanitize so any internal tool names / LTM references
             # in the error message get cleaned.
-            my $line = $sanitizer->sanitize_narration(substr($content, 0, 200));
+            my $line = $sanitizer->sanitize_narration(_first_meaningful_line($content, 200));
             push @unresolved, $line if length $line;
         }
         # [SYSTEM: ...] user nudges are framework narration. Per the
@@ -4517,6 +4554,62 @@ sub _collect_unresolved_state {
         last if @unresolved >= 10;
     }
     return \@unresolved;
+}
+
+=head2 _is_report_output
+
+Return true for tool output that is a report or a bookkeeping marker rather
+than a failure.
+
+A summary of a test run, a paginated tool-result marker, or a serialized
+result blob all read as narrative about the system. Pulling one into the
+unresolved-state list puts a passing run or a preview header in front of
+the model as a "current blocker".
+
+=cut
+
+sub _is_report_output {
+    my ($content) = @_;
+    return 0 unless defined $content && length $content;
+
+    # Persisted-result previews and chunk markers.
+    return 1 if $content =~ /\[TOOL_RESULT_(?:PREVIEW|STORED)\b/;
+    return 1 if $content =~ /\[CONTENT WARNINGS\]/;
+
+    # A test-run summary. Its "Failed: 0" line is what the failure keyword
+    # search used to trip over.
+    return 1 if $content =~ /^=+\s*$/m && $content =~ /^\s*Total tests:\s*\d+/m;
+    return 1 if $content =~ /^\s*(?:Passed|Failed|Hung|Skipped):\s*\d+\s*$/m;
+
+    # A serialized tool result (apply_patch, commit metadata, ...) rather
+    # than prose output.
+    return 1 if $content =~ /\A\s*\{/ && $content =~ /"(?:results|staged_files|files_created|success)"\s*:/;
+
+    return 0;
+}
+
+=head2 _first_meaningful_line
+
+Return the first line of a tool result that carries content, truncated to
+$max characters. Tool output frequently opens with blank lines or a
+separator rule; taking a fixed-width prefix of the raw text instead yields
+those, and the model reads a line of dashes as a blocker.
+
+=cut
+
+sub _first_meaningful_line {
+    my ($content, $max) = @_;
+    return '' unless defined $content && length $content;
+    $max = 200 unless defined $max && $max > 0;
+
+    for my $line (split /\n/, $content) {
+        $line =~ s/\s+\z//;
+        next unless $line =~ /\S/;
+        # Skip separator rules and box-drawing lines.
+        next if $line =~ /\A[\s=\-*_#~^+<>|]{3,}\z/;
+        return substr($line, 0, $max);
+    }
+    return '';
 }
 
 1;

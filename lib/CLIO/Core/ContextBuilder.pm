@@ -206,8 +206,20 @@ sub build_projection {
     my ($anchor_turn, $recent_turns, $dropped_turns) =
         _select_turns($turns, $session, $history, $active_task, $budget);
 
+    # What the kept window will cost, so the compressed tail is sized
+    # against the budget that is actually free rather than a fixed fraction
+    # of the whole prompt budget. Without this a recent window that stops
+    # well below the watermark leaves its unused budget unspent while a
+    # large dropped archive compresses into a fraction of what it replaced.
+    my @kept_flattened;
+    push @kept_flattened, @$_ for grep { ref($_) eq 'ARRAY' } @$recent_turns;
+    my $kept_estimate = estimate_messages_tokens(\@kept_flattened);
+
     # Build the compressed tail if any turns were dropped
-    my $compressed_tail = _build_compressed_tail($dropped_turns, $active_task, $context_window, $active_todos, $unresolved, $ltm, $prompt_budget);
+    my $compressed_tail = _build_compressed_tail(
+        $dropped_turns, $active_task, $context_window, $active_todos,
+        $unresolved, $ltm, $prompt_budget, $reserved_tokens, $kept_estimate,
+    );
 
     my @deduped_recent = @$recent_turns;
 
@@ -1037,46 +1049,26 @@ sub _select_turns {
     my $total_turns = scalar(@$turns);
     return (undef, [], []) if $total_turns == 0;
 
-    # Exclude ALL trailing incomplete turns, not just the last one.
-    # Session resumes can leave multiple orphaned user messages at the
-    # end of history (from interrupted turns). The last one is the
-    # current turn (delivered separately); the rest are orphan user
-    # messages from prior interrupted sessions that must be excluded
-    # from the recent window to avoid consecutive-user-message
-    # duplication in the @messages array (see enforce_message_alternation).
-    my @trailing_incomplete;
-    while ($total_turns > 0) {
-        my $last_turn = $turns->[-1];
-        last unless ref($last_turn) eq 'ARRAY';
-        my $has_assistant_or_tool = 0;
-        for my $msg (@$last_turn) {
-            if (ref($msg) eq 'HASH'
-                && ($msg->{role} // '') =~ /^(assistant|tool)$/) {
-                $has_assistant_or_tool = 1;
-                last;
-            }
-        }
-        if (!$has_assistant_or_tool) {
-            # Last turn is just a user message with no assistant/tool
-            # response (current turn or prior interrupted session).
-            push @trailing_incomplete, pop @$turns;
-            $total_turns--;
-        } else {
-            last;
-        }
+    # A turn with no assistant or tool response at the end of history is
+    # either the current turn (whose input is delivered separately) or an
+    # interrupted turn from an earlier session resume.
+    #
+    # Only the current turn is popped. Earlier orphans stay in the array:
+    # they hold something the user actually typed, and a turn the user
+    # wrote that the assistant never answered is precisely the statement
+    # that must not vanish. Demoting them into the compressed summary
+    # turned the user's own words into a bullet, so an agent resuming the
+    # session read its instructions as background rather than as the
+    # conversation. Consecutive user messages are acceptable here -
+    # enforce_message_alternation preserves them and inserts a placeholder
+    # for providers whose templates require strict alternation.
+    my $last_turn = $turns->[-1];
+    if (ref($last_turn) eq 'ARRAY' && !_turn_has_response($last_turn)) {
+        pop @$turns;
+        $total_turns--;
     }
 
-    # Discard the current turn (the last popped incomplete turn).
-    # Its user input is delivered separately as the final user message
-    # in _build_turn_context. Prior incomplete turns (if any) are kept
-    # in @trailing_incomplete for compression into the dropped set.
-    shift @trailing_incomplete if @trailing_incomplete;
-
-    # After popping trailing incomplete turns, recompute $total_turns
-    # from the remaining array to ensure consistency (pop already
-    # decremented it, but this is a defensive double-check).
-    $total_turns = scalar(@$turns);
-    return (undef, [], \@trailing_incomplete) if $total_turns == 0;
+    return (undef, [], []) if $total_turns == 0;
 
     # Compute the recent window from the prompt budget: keep as many
     # complete turns as fit, drop from the oldest end when the total
@@ -1129,47 +1121,24 @@ sub _select_turns {
         @dropped = @{$turns}[0 .. ($start_idx - 1)];
     }
 
-    # Add prior incomplete turns (from session resumes) to the dropped
-    # set so YaARN compresses their user message content rather than
-    # silently losing it. @trailing_incomplete is ordered newest-first
-    # (from pop); reverse for oldest-first to match @dropped ordering.
-    if (@trailing_incomplete) {
-        push @dropped, reverse @trailing_incomplete;
-    }
-
-    # Scan the recent window for mid-window incomplete turns (orphan
-    # user messages from corrupted history that aren't at the trailing
-    # edge). Move them to the dropped set for compression rather than
-    # letting them create consecutive user messages in @messages.
-    if (@recent) {
-        my @filtered_recent;
-        my @mid_incomplete;
-        for my $turn (@recent) {
-            my $has_assistant_or_tool = 0;
-            if (ref($turn) eq 'ARRAY') {
-                for my $msg (@$turn) {
-                    if (ref($msg) eq 'HASH'
-                        && ($msg->{role} // '') =~ /^(assistant|tool)$/) {
-                        $has_assistant_or_tool = 1;
-                        last;
-                    }
-                }
-            }
-            if ($has_assistant_or_tool) {
-                push @filtered_recent, $turn;
-            } else {
-                push @mid_incomplete, $turn;
-            }
-        }
-        if (@mid_incomplete) {
-            @recent = @filtered_recent;
-            push @dropped, @mid_incomplete;
-            log_debug('ContextBuilder',
-                "Moved " . scalar(@mid_incomplete) . " mid-window incomplete turn(s) to dropped set");
-        }
-    }
+    # An unanswered user turn inside the recent window stays there. It is
+    # the user's own statement and belongs in the conversation; the
+    # compressed summary is the wrong place for it, because a summary
+    # reads as background rather than as an instruction.
 
     return (undef, \@recent, \@dropped);
+}
+
+# A turn counts as answered when the assistant or a tool replied to it.
+# A turn holding only user messages is an interrupted exchange.
+sub _turn_has_response {
+    my ($turn) = @_;
+    return 0 unless ref($turn) eq 'ARRAY';
+    for my $msg (@$turn) {
+        next unless ref($msg) eq 'HASH';
+        return 1 if ($msg->{role} // '') =~ /^(assistant|tool)$/;
+    }
+    return 0;
 }
 
 =head2 _build_compressed_tail
@@ -1200,7 +1169,7 @@ Returns '' when there are no dropped turns.
 =cut
 
 sub _build_compressed_tail {
-    my ($dropped_turns, $active_task, $context_window, $active_todos, $unresolved, $ltm, $prompt_budget) = @_;
+    my ($dropped_turns, $active_task, $context_window, $active_todos, $unresolved, $ltm, $prompt_budget, $reserved_tokens, $kept_estimate) = @_;
 
     return '' unless $dropped_turns && @$dropped_turns;
 
@@ -1212,7 +1181,10 @@ sub _build_compressed_tail {
             if ref($turn) eq 'ARRAY';
     }
     my $dropped_estimate = estimate_messages_tokens(\@dropped_messages);
-    my $OVERALL_CAP = _compute_compressed_tail_cap($context_window, $dropped_estimate, $prompt_budget);
+    my $OVERALL_CAP = _compute_compressed_tail_cap(
+        $context_window, $dropped_estimate, $prompt_budget,
+        $reserved_tokens, $kept_estimate,
+    );
 
     # Lazy regeneration: cache the compressed tail keyed on a signature
     # of the dropped turns + active_task. If the inputs are unchanged,
@@ -1293,14 +1265,20 @@ sub _compressed_tail_sig {
 # window meant a 130k-token archive could be summarized into 5k tokens
 # while 700k of budget sat unused - a 96% loss performed for no reason.
 #
-#   10% of the dropped tokens, floored at 0.5% of the window (so short
-#   archives still get a usable tail) and capped at 4% of the prompt
-#   budget (so the tail cannot crowd out live context).
+#   max(0.5% of the context window, 10% of the dropped tokens)
+#
+# bounded below by the dropped volume (a big archive earns a big summary)
+# and above by the budget that is actually free for it: available prompt
+# budget minus what the recent window already spends. The previous ceiling
+# was 4% of the prompt budget with no regard for how much of that budget
+# the kept turns had left over, so a small recent window left most of the
+# budget unused while 215k tokens of work compressed into ~800 tokens.
 #
 # The tail sits in the last user message, at the END of the array, so its
-# churn does not invalidate the provider's cached prefix.
+# churn does not invalidate the provider's cached prefix; it is still
+# prompt tokens on every request, which is what the ceiling is for.
 sub _compute_compressed_tail_cap {
-    my ($context_window, $dropped_estimate, $prompt_budget) = @_;
+    my ($context_window, $dropped_estimate, $prompt_budget, $reserved_tokens, $kept_estimate) = @_;
     require CLIO::Core::Defaults;
     $context_window //= CLIO::Core::Defaults::DEFAULT_CONTEXT_WINDOW();
 
@@ -1317,7 +1295,11 @@ sub _compute_compressed_tail_cap {
     }
 
     if ($prompt_budget && $prompt_budget > 0) {
-        my $ceiling = int($prompt_budget * 0.04);
+        my $free = $prompt_budget - ($reserved_tokens // 0) - ($kept_estimate // 0);
+        # A window that already fills the budget earns a tail only when
+        # the floor allows it; there is nothing spare to give.
+        $free = 0 if $free < 0;
+        my $ceiling = int($free * 0.15);
         $ceiling = $floor_tokens if $ceiling < $floor_tokens;
         $cap_tokens = $ceiling if $cap_tokens > $ceiling;
     }

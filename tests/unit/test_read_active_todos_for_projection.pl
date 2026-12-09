@@ -82,23 +82,27 @@ my $session = MockSession->new();
 
 my $todos = $self->_read_active_todos_for_projection($session);
 
-# Bug B2: 3 todos were written; completed is excluded.
-is(scalar(@$todos), 2,
-    'Found 2 active todos (in-progress + pending), not 0 (B3 fix: correct sessions_dir)')
+# Bug B2: 3 todos were written, all reachable. Completed items are
+# included (they are the record of what is already done), sorted after
+# the active ones.
+is(scalar(@$todos), 3,
+    'All 3 todos returned, including the completed one')
     or diag("Got: " . scalar(@$todos) . " todos");
 
 # Bug B2 fix: content must NOT be empty. It should be the title (+ description).
 my @by_status;
 for my $t (@$todos) {
     push @by_status, $t->{status};
-    like($t->{content}, qr/Fix the bug|Add tests/,
+    like($t->{content}, qr/Fix the bug|Add tests|Completed work/,
         "todo '$t->{status}' has title in content (B2 fix) - got: '$t->{content}'");
 }
 
 ok(grep { $_ eq 'in-progress' } @by_status, 'in-progress todo present');
 ok((grep { $_ eq 'pending' || $_ eq 'not-started' } @by_status),
     'pending todo present (TodoStore normalizes pending -> not-started)');
-ok(!grep { $_ eq 'completed' } @by_status, 'completed todo correctly filtered out');
+ok((grep { $_ eq 'completed' } @by_status),
+    'completed todo included: finished work must survive into the projection');
+is($todos->[-1]{status}, 'completed', 'completed items sort last');
 
 # Backwards compat: if a record has 'content' (legacy) instead of title,
 # the reader should still pick it up. TodoStore requires both title and
