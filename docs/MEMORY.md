@@ -639,8 +639,12 @@ The `~/.clio/projects/<uuid>/ltm.json` file contains:
 | `/session show` | Current session info and usage |
 | `/session list` | All saved sessions |
 | `/session switch <id>` | Resume a previous session |
-| `/session trim` | Manually trim context |
+| `/session trim [days]` | Delete sessions older than N days in this project |
 | `/session export <path>` | Export session to self-contained HTML |
+
+Session memory lives inside its session's directory, so pruning a session
+removes its memory with it. Anything that should outlive a session belongs in
+LTM instead.
 
 ---
 

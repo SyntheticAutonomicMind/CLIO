@@ -159,29 +159,65 @@ Returns: true if locked, false otherwise
 
 sub is_locked {
     my ($class, $session_id) = @_;
-    
-    my $lock_file = _get_lock_file($session_id);
-    
+
+    return $class->is_locked_in(CLIO::Util::PathResolver::get_sessions_dir(), $session_id);
+}
+
+=head2 is_locked_in
+
+Check whether a session is in use, in a sessions directory you name.
+
+C<is_locked> answers this for the current project. A maintenance pass that
+visits every project needs the same answer for sessions it does not live
+next to, and it needs it before deleting anything: a session another
+process has open is not expired, whatever its timestamp says.
+
+The flock is the authority. A lock file nobody holds is a leftover, not a
+claim, so it does not count as in use. The recorded pid is checked as well,
+because flock is held per open file description: a second open of a file
+this process already locked takes the lock over rather than failing, so
+flock alone reports "free" for a lock this very process holds.
+
+Arguments:
+- $sessions_dir: Directory holding the session files
+- $session_id: Session identifier to check
+
+Returns: true if a live process holds the session, false otherwise
+
+=cut
+
+sub is_locked_in {
+    my ($class, $sessions_dir, $session_id) = @_;
+
+    return 0 unless defined $sessions_dir && defined $session_id;
+
+    my $lock_file = File::Spec->catfile($sessions_dir, "$session_id.lock");
     return 0 unless -f $lock_file;
-    
-    # Try to read lock file to check if it's valid
-    if (open my $fh, '<', $lock_file) {
-        # Try to get shared lock (will fail if exclusively locked)
-        if (flock($fh, LOCK_SH | LOCK_NB)) {
-            # Not exclusively locked
-            flock($fh, LOCK_UN);
-            close $fh;
-            
-            # Check if lock is stale
-            return !_is_lock_stale($lock_file);
-        } else {
-            # Exclusively locked by another process
-            close $fh;
-            return 1;
-        }
+
+    # The file exists but cannot be opened. Treat it as held rather than
+    # assume the absence of evidence is evidence of absence.
+    open my $fh, '<', $lock_file or return 1;
+
+    unless (flock($fh, LOCK_EX | LOCK_NB)) {
+        # Genuinely held by another open file description.
+        close $fh;
+        return 1;
     }
-    
-    return 0;
+
+    # We now hold it. If the metadata names this process, the lock was ours
+    # and flock just converted it - the session is still in use.
+    local $/;
+    my $content = <$fh>;
+    my $held_by_self = 0;
+    if (defined $content && length $content) {
+        my $info = eval { decode_json($content) };
+        $held_by_self = 1 if ref($info) eq 'HASH' && ($info->{pid} // '') eq $$;
+    }
+
+    flock($fh, LOCK_UN);
+    close $fh;
+
+    return $held_by_self;
 }
 
 =head2 get_lock_info

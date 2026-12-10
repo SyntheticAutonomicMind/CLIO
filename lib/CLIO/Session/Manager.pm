@@ -327,7 +327,7 @@ sub load {
         # Don't fail session load if cleanup fails - just log warning
         log_debug('Manager', "Tool result cleanup failed: $@");
     }
-    
+
     return $self;
 }
 

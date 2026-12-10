@@ -16,7 +16,8 @@ use Exporter 'import';
 
 our @EXPORT_OK = qw(expand_tilde shell_quote strip_path_quotes find_ltm_path
     find_clio_dir get_project_data_dir get_project_data_dir_for
-    get_project_sessions_dir get_project_session_file get_session_memory_dir
+    get_project_sessions_dir get_all_project_sessions_dirs
+    get_project_session_file get_session_memory_dir
     get_project_ltm_file
     get_project_memory_dir get_project_vault_dir get_project_logs_dir);
 
@@ -610,6 +611,41 @@ sub get_project_sessions_dir {
     my $sessions_dir = File::Spec->catdir($data_dir, 'sessions');
     make_path($sessions_dir, { mode => 0700 }) unless -d $sessions_dir;
     return $sessions_dir;
+}
+
+=head2 get_all_project_sessions_dirs
+
+List the sessions directory of every project under the config directory.
+
+Sessions are stored per project, so a pass that maintains them (pruning
+expired sessions, reclaiming orphaned directories) has to visit each
+project rather than only the one the process happens to be running in.
+Disk pressure from session files is global, not per project.
+
+Only existing directories are returned. Nothing is created: a project that
+has never written a session has nothing to maintain.
+
+Returns: List of absolute paths in sorted order (empty list when none exist)
+
+=cut
+
+sub get_all_project_sessions_dirs {
+    init() unless defined $CONFIG_DIR;
+    return () unless defined $CONFIG_DIR && -d $CONFIG_DIR;
+
+    my $projects_dir = File::Spec->catdir($CONFIG_DIR, 'projects');
+    return () unless -d $projects_dir;
+
+    opendir my $dh, $projects_dir or return ();
+    my @uuids = sort grep { !/^\.\.?$/ && -d File::Spec->catdir($projects_dir, $_) } readdir($dh);
+    closedir $dh;
+
+    my @dirs;
+    for my $uuid (@uuids) {
+        my $sessions = File::Spec->catdir($projects_dir, $uuid, 'sessions');
+        push @dirs, $sessions if -d $sessions;
+    }
+    return @dirs;
 }
 
 =head2 get_project_session_file

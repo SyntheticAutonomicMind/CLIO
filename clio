@@ -1325,6 +1325,28 @@ if (!$ENV{CLIO_PROJECT_DIR} && $session && $session->can('working_directory')) {
     }
 }
 
+# Reclaim expired session data. Off by default (session_auto_prune), gated to
+# one pass per session_maintenance_hours because it walks every project's
+# sessions directory, and skipped entirely in the modes that promise not to
+# write: --incognito and --no-session-save. The current session is protected by
+# the pass itself, not by this block.
+if (!$incognito && !$no_session_save && $session_id) {
+    eval {
+        require CLIO::Session::Maintenance;
+        my $maintenance = CLIO::Session::Maintenance::run_if_due(
+            config             => $config,
+            current_session_id => $session_id,
+        );
+        my $summary = CLIO::Session::Maintenance::format_report($maintenance);
+        if ($summary) {
+            log_debug('Main', "Session maintenance: $summary");
+            # --input must not print anything the caller did not ask for.
+            print "[CLIO] Session maintenance: $summary\n" unless $input;
+        }
+    };
+    log_debug('Main', "Session maintenance skipped: $@") if $@;
+}
+
 # Check for broker coordination (sub-agent mode)
 my $broker_client;
 my $broker_session = $ENV{CLIO_BROKER_SESSION} || '';

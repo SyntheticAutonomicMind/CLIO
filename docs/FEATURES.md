@@ -816,6 +816,31 @@ terminal rendering is not useful when output is piped or captured.
 For sessions saved before replay support, CLIO reconstructs the display from
 the raw message data — results may differ slightly from the original rendering.
 
+### Session Retention
+
+Sessions accumulate. Each one is a JSON file plus a directory holding its
+todos, spilled tool results, and session memory, and nothing removes them
+unless you ask.
+
+Automatic pruning is opt-in:
+
+```bash
+/config set session_auto_prune on         # default: off
+/config set session_prune_days 30         # default: 30
+/config set session_maintenance_hours 24  # default: 24
+```
+
+One pass runs at startup, at most once per interval, across every project
+under the config directory. It removes expired sessions with their
+directories, reclaims session directories whose session file is already gone,
+and drops file-undo snapshots older than `session_vault_days` (default: 7).
+The running session and any session another process holds open are never
+removed; the lock is checked with `flock`, so a lock file left behind by a
+dead process does not protect its session.
+
+`/session trim [days]` is the manual equivalent for the current project, with
+a confirmation listing what will go.
+
 ### What's Saved
 
 Sessions persist:

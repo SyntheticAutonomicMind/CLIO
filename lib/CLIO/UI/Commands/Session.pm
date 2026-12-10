@@ -59,70 +59,6 @@ sub new {
     return $self;
 }
 
-=head2 auto_prune_sessions($config, $current_session_id)
-
-Class method to automatically prune old sessions on startup.
-Called from Chat.pm during initialization if auto-prune is enabled.
-
-Arguments:
-- $config - Config object with session_auto_prune and session_prune_days settings
-- $current_session_id - Current session ID to protect from deletion
-
-Returns: Number of sessions deleted (or 0 if disabled/nothing to delete)
-
-=cut
-
-sub auto_prune_sessions {
-    my ($class, $config, $current_session_id) = @_;
-    
-    return 0 unless $config;
-    
-    # Check if auto-prune is enabled
-    my $enabled = $config->get('session_auto_prune');
-    return 0 unless $enabled;
-    
-    my $days = $config->get('session_prune_days') || 30;
-    
-    my $sessions_dir = do { CLIO::Util::PathResolver::get_sessions_dir() };
-    return 0 unless -d $sessions_dir;
-    
-    opendir(my $dh, $sessions_dir) or return 0;
-    my @files = readdir($dh);
-    closedir($dh);
-    
-    my $cutoff = time() - ($days * 86400);
-    my $deleted = 0;
-    
-    for my $file (@files) {
-        next unless $file =~ /^(.+)\.json$/;
-        my $session_id = $1;
-        
-        # Never delete current session
-        next if $current_session_id && $session_id eq $current_session_id;
-        
-        my $filepath = "$sessions_dir/$file";
-        my $mtime = (stat($filepath))[9] || 0;
-        
-        if ($mtime < $cutoff) {
-            if (unlink($filepath)) {
-                $deleted++;
-                # Also remove lock file if exists
-                my $lock_file = "$sessions_dir/$session_id.lock";
-                unlink($lock_file) if -f $lock_file;
-                
-                log_debug('Session', "Auto-pruned old session: $session_id");
-            }
-        }
-    }
-    
-    if ($deleted > 0 && should_log('INFO')) {
-        log_debug('Session', "Auto-pruned $deleted old sessions (older than $days days)");
-    }
-    
-    return $deleted;
-}
-
-
 =head2 handle_session_command($action, @args)
 
 Main dispatcher for /session commands.
@@ -707,6 +643,14 @@ sub _handle_view_command {
 
 Remove sessions older than the specified number of days.
 
+Delegates to CLIO::Session::Maintenance so this command and the automatic
+pass share one implementation: a session is removed with its directory, and
+a session another process holds open is skipped rather than deleted.
+
+The command is scoped to the current project. The automatic pass sweeps
+every project, but deleting sessions belonging to a project you are not
+looking at is not something a command named `/session` should do quietly.
+
 Arguments:
 - $days - Number of days (default: 30)
 
@@ -714,7 +658,7 @@ Arguments:
 
 sub _trim_sessions {
     my ($self, $days_arg) = @_;
-    
+
     # Parse days argument (default: 30)
     my $days = 30;
     if (defined $days_arg && $days_arg =~ /^\d+$/) {
@@ -723,125 +667,80 @@ sub _trim_sessions {
         $self->display_error_message("Invalid days argument: $days_arg (must be a number)");
         return;
     }
-    
+
     my $sessions_dir = do { CLIO::Util::PathResolver::get_sessions_dir() };
     unless (-d $sessions_dir) {
         $self->display_error_message("Sessions directory not found");
         return;
     }
-    
-    opendir(my $dh, $sessions_dir) or do {
-        $self->display_error_message("Cannot read sessions directory: $!");
+
+    my $current_id = $self->{session} ? $self->{session}->{session_id} : undef;
+
+    my $loaded = eval { require CLIO::Session::Maintenance; 1 };
+    unless ($loaded) {
+        $self->display_error_message("Cannot load session maintenance: $@");
         return;
-    };
-    
-    my @all_files = readdir($dh);
-    closedir($dh);
-    
-    # Get current session ID to protect it
-    my $current_id = $self->{session} ? $self->{session}->{session_id} : '';
-    
-    # Find sessions to delete
-    my $cutoff = time() - ($days * 86400);
-    my @to_delete;
-    my @protected;
-    my $total_bytes = 0;
-    
-    for my $file (@all_files) {
-        next unless $file =~ /^(.+)\.json$/;
-        my $session_id = $1;
-        
-        my $filepath = "$sessions_dir/$file";
-        my $mtime = (stat($filepath))[9] || 0;
-        my $size = (stat($filepath))[7] || 0;
-        
-        # Skip current session
-        if ($session_id eq $current_id) {
-            push @protected, { id => $session_id, reason => 'current session' };
-            next;
-        }
-        
-        # Check age
-        if ($mtime < $cutoff) {
-            push @to_delete, {
-                id => $session_id,
-                file => $filepath,
-                lock_file => "$sessions_dir/$session_id.lock",
-                mtime => $mtime,
-                size => $size,
-            };
-            $total_bytes += $size;
-        }
     }
-    
-    if (!@to_delete) {
+
+    # Look before deleting so the confirmation shows what will actually go.
+    my $plan = CLIO::Session::Maintenance::run(
+        days               => $days,
+        current_session_id => $current_id,
+        sessions_dirs      => [$sessions_dir],
+        dry_run            => 1,
+    );
+
+    if (!@{ $plan->{pruned} } && !@{ $plan->{orphan_dirs_removed} }) {
         $self->display_system_message("No sessions older than $days days found.");
-        if (@protected) {
-            $self->display_system_message("  (1 protected: current session)");
-        }
         return;
     }
-    
-    # Show what will be deleted
+
     $self->display_command_header("SESSION CLEANUP");
-    $self->display_key_value("Sessions to remove", scalar(@to_delete));
-    $self->display_key_value("Space to reclaim", _format_bytes($total_bytes));
+    $self->display_key_value("Sessions to remove", scalar(@{ $plan->{pruned} }));
+    $self->display_key_value("Space to reclaim",
+        _format_bytes($plan->{reclaimed_bytes} + $plan->{orphan_bytes}));
     $self->display_key_value("Age threshold", "$days days");
-    
+
+    if (@{ $plan->{orphan_dirs_removed} }) {
+        $self->display_key_value("Orphaned directories",
+            scalar(@{ $plan->{orphan_dirs_removed} }));
+    }
+    if (@{ $plan->{protected_locked} }) {
+        $self->display_key_value("In use (skipped)",
+            scalar(@{ $plan->{protected_locked} }));
+    }
+
     $self->writeline("", markdown => 0);
     $self->display_section_header("SESSIONS TO DELETE");
-    
-    for my $sess (sort { $a->{mtime} <=> $b->{mtime} } @to_delete) {
-        my $age = _format_relative_time($sess->{mtime});
-        my $size = _format_bytes($sess->{size});
-        $self->writeline(sprintf("  %s [%s, %s]", 
-            substr($sess->{id}, 0, 36) . "...",
-            $age, $size), markdown => 0);
+
+    for my $sess (sort { $a->{mtime} <=> $b->{mtime} } @{ $plan->{pruned} }) {
+        $self->writeline(sprintf("  %s... [%s, %s]",
+            substr($sess->{session_id}, 0, 36),
+            _format_relative_time($sess->{mtime}),
+            _format_bytes($sess->{bytes})), markdown => 0);
     }
-    
-    # Confirm
+
     $self->writeline("", markdown => 0);
-    
+
     unless ($self->confirm_yes_no("Delete these sessions?")) {
         $self->display_system_message("Cancelled");
         return;
     }
-    
-    # Delete sessions
-    my $deleted = 0;
-    my $failed = 0;
-    my $bytes_freed = 0;
-    
-    for my $sess (@to_delete) {
-        my $ok = 1;
-        
-        # Delete JSON file
-        if (-f $sess->{file}) {
-            if (unlink($sess->{file})) {
-                $bytes_freed += $sess->{size};
-            } else {
-                log_debug('SessionCmd', "Failed to delete $sess->{file}: $!");
-                $ok = 0;
-            }
-        }
-        
-        # Delete lock file if exists
-        if (-f $sess->{lock_file}) {
-            unlink($sess->{lock_file});  # Best effort
-        }
-        
-        if ($ok) {
-            $deleted++;
-        } else {
-            $failed++;
-        }
-    }
-    
+
+    my $report = CLIO::Session::Maintenance::run(
+        days               => $days,
+        current_session_id => $current_id,
+        sessions_dirs      => [$sessions_dir],
+    );
+
     $self->writeline("", markdown => 0);
-    $self->display_success_message("Deleted $deleted sessions (" . _format_bytes($bytes_freed) . " freed)");
-    
-    if ($failed > 0) {
-        $self->display_error_message("Failed to delete $failed sessions (check permissions)");
+    $self->display_success_message("Deleted " . scalar(@{ $report->{pruned} })
+        . " sessions ("
+        . _format_bytes($report->{reclaimed_bytes} + $report->{orphan_bytes})
+        . " freed)");
+
+    for my $err (@{ $report->{errors} || [] }) {
+        $self->display_error_message($err);
     }
 }
 

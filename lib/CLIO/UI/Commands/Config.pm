@@ -573,6 +573,14 @@ sub _config_key_specs {
             type => 'count', group => 'sessions', label => 'Session prune age',
             desc => 'Delete sessions older than this many days (default 30)',
         },
+        session_maintenance_hours => {
+            type => 'count', group => 'sessions', label => 'Prune interval',
+            desc => 'Run the prune pass at most this often, in hours (default 24)',
+        },
+        session_vault_days => {
+            type => 'count', group => 'sessions', label => 'Undo snapshot age',
+            desc => 'Delete file-undo snapshots older than this many days (default 7)',
+        },
         file_umask => {
             type => 'octal', group => 'sessions', label => 'File umask',
             desc => 'Permissions removed from new files (octal, e.g. 022, 077)',
@@ -856,10 +864,12 @@ sub show_global_config {
     my $umask = $self->{config}->get('file_umask');
     $self->display_key_value("New File Umask", (defined $umask ? sprintf('%04o', $umask) : '[process]'), 18);
     my $prune = $self->{config}->get('session_auto_prune') ? 'enabled' : 'disabled';
-    $self->display_key_value("Session Prune",
-        $prune . ($self->{config}->get('session_auto_prune')
-            ? ' (' . ($self->{config}->get('session_prune_days') || 30) . ' days)'
-            : ''), 18);
+    if ($self->{config}->get('session_auto_prune')) {
+        my $days  = $self->{config}->get('session_prune_days') || 30;
+        my $hours = $self->{config}->get('session_maintenance_hours') || 24;
+        $prune .= " ($days days, checked every ${hours}h)";
+    }
+    $self->display_key_value("Session Prune", $prune, 18);
     require CLIO::Util::PathResolver;
     $self->display_key_value("Sessions Dir", CLIO::Util::PathResolver::get_sessions_dir(), 18);
     $self->display_key_value("Styles Dir", File::Spec->catdir('.', 'styles'), 18);

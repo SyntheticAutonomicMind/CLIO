@@ -106,6 +106,8 @@ use constant DEFAULT_CONFIG => {
     # Session auto-pruning configuration
     session_auto_prune => 0,    # Enable automatic session pruning on startup (default: off)
     session_prune_days => 30,   # Delete sessions older than this many days (default: 30)
+    session_maintenance_hours => 24,  # Run the prune pass at most this often (default: 24)
+    session_vault_days => 7,    # Delete file-undo snapshots older than this many days (default: 7)
     # Session history replay on resume/switch (configurable, auto-disabled in --input mode)
     session_replay => 1,        # Auto-render conversation history when resuming/switching sessions (1=on, 0=off)
     session_replay_max => 100,  # Max messages to replay before pagination (0 = no limit)

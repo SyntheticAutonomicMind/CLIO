@@ -496,7 +496,42 @@ CLIO provides 35+ slash commands. Type `/help` in any session to see the full li
 | `/session switch <id>` | Resume a specific session |
 | `/session view [N|all]` | Replay session history into the terminal |
 | `/session export [path]` | Export session as self-contained HTML |
-| `/session trim [days]` | Remove sessions older than N days (default: 30) |
+| `/session trim [days]` | Delete sessions older than N days in this project (default: 30) |
+
+### Session Retention
+
+A session is a JSON file plus a directory holding its todos, spilled tool
+results, and session memory. Deleting one removes both halves.
+
+Sessions are kept forever by default. To reclaim old ones automatically:
+
+```bash
+/config set session_auto_prune on       # opt in (default: off)
+/config set session_prune_days 30       # keep sessions this long (default: 30)
+/config set session_maintenance_hours 24  # how often to check (default: 24)
+```
+
+The check runs once at startup, at most every `session_maintenance_hours`, and
+covers every project under the config directory - disk use from session files
+is not tied to whichever project you happen to open. It reports what it
+removed. It never removes:
+
+* the session you are running,
+* a session another process has open,
+* anything inside the retention window.
+
+Two settings bound the file-undo vault, which backs `/undo`:
+
+```bash
+/config set session_vault_days 7        # delete snapshots older than this (default: 7)
+```
+
+The vault also caps itself at 20 turns and 50 MB per project.
+
+`/session trim` is the manual equivalent, scoped to the current project and
+confirmed before anything is deleted. A session held open by another process
+is skipped, and any session directory whose session file is already gone is
+reclaimed on the same pass.
 
 ### File & Git Operations
 

@@ -729,6 +729,8 @@ Remove old vault data.
 Arguments:
 - $max_age_days: Remove turns older than this (default: 7)
 
+Returns: Number of turns removed.
+
 =cut
 
 sub cleanup {
@@ -755,6 +757,7 @@ sub cleanup {
     closedir $dh;
 
     log_debug('FileVault', "Cleanup complete: removed $removed old turns") if $removed;
+    return $removed;
 }
 
 =head2 has_turn($turn_id)
@@ -1011,8 +1014,9 @@ sub _next_turn_id {
 
 =head2 _prune_old_turns($current_turn_id) (Internal)
 
-Bound vault growth by removing turns once the count exceeds MAX_TURNS.
-Do not call directly; this is internal to start_turn().
+Bound vault growth by removing turns once the count exceeds MAX_TURNS, or
+once the total size exceeds MAX_VAULT_SIZE. Do not call directly; this is
+internal to start_turn().
 
 Removal order is oldest first, by directory mtime with ID order as the
 tiebreak. Two classes are protected: the turn currently being started, and any
@@ -1024,6 +1028,9 @@ session's undo capability.
 If protecting owned turns still leaves the vault over the limit, the oldest
 owned turns are pruned too (still excluding the current turn) so a long-running
 session cannot grow the vault without bound.
+
+The size limit exists because turn count is a poor proxy for disk use: a
+single turn holding a large file is worth more bytes than twenty small ones.
 
 Arguments:
 - $current_turn_id: Turn ID that must never be removed (optional).
@@ -1040,23 +1047,29 @@ sub _prune_old_turns {
     my @turns = grep { /^turn_\d+$/ } readdir($dh);
     closedir $dh;
 
-    return if @turns <= MAX_TURNS;
+    return unless @turns;
 
     my @ordered = sort {
         ($a->[1] <=> $b->[1]) || ($a->[0] cmp $b->[0])
     } map {
         my $id = $_;
-        my $mtime = (stat(File::Spec->catdir($vault_dir, $id)))[9] // 0;
-        [ $id, $mtime ];
+        my $path = File::Spec->catdir($vault_dir, $id);
+        my $mtime = (stat($path))[9] // 0;
+        [ $id, $mtime, _tree_size($path) ];
     } @turns;
 
     my $count = scalar @ordered;
+    my $bytes = 0;
+    $bytes += $_->[2] for @ordered;
+
+    # Nothing to do in the common case.
+    return if $count <= MAX_TURNS && $bytes <= MAX_VAULT_SIZE;
 
     # Pass 0 removes turns owned by other instances; pass 1 falls back to this
-    # instance's own turns, oldest first, if the limit is still exceeded.
+    # instance's own turns, oldest first, if a limit is still exceeded.
     for my $pass (0, 1) {
         for my $entry (@ordered) {
-            last if $count <= MAX_TURNS;
+            last if $count <= MAX_TURNS && $bytes <= MAX_VAULT_SIZE;
             my $id    = $entry->[0];
             my $owned = $self->{owned_turns}{$id} ? 1 : 0;
             next if defined $current_turn_id && $id eq $current_turn_id;
@@ -1067,9 +1080,34 @@ sub _prune_old_turns {
             delete $self->{_captured}{$id};
             delete $self->{owned_turns}{$id};
             $count--;
-            log_debug('FileVault', "Pruned old turn: $id");
+            $bytes -= $entry->[2];
+            log_debug('FileVault',
+                "Pruned old turn: $id ($count turns, $bytes bytes remain)");
         }
     }
+}
+
+# Total size of a directory tree, used to bound the vault in bytes rather
+# than only in turns.
+sub _tree_size {
+    my ($dir) = @_;
+    return 0 unless -d $dir;
+
+    my $total = 0;
+    opendir my $dh, $dir or return 0;
+    my @entries = grep { !/^\.\.?$/ } readdir($dh);
+    closedir $dh;
+
+    for my $entry (@entries) {
+        my $path = File::Spec->catfile($dir, $entry);
+        if (-d $path && !-l $path) {
+            $total += _tree_size($path);
+        } else {
+            my @stat = stat($path);
+            $total += $stat[7] || 0 if @stat;
+        }
+    }
+    return $total;
 }
 
 # Shell-safe quoting
