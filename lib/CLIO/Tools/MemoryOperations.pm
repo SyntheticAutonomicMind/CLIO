@@ -369,7 +369,8 @@ sub store {
     # step.
     if ($key eq 'session_goals' && $context && $context->{session}) {
         my $session = $context->{session};
-        my $state = $session->can('state') ? $session->state() : undef;
+        my $state = (blessed($session) && $session->can('state'))
+            ? $session->state() : undef;
         if (ref($state) && $state->can('set_session_goals')) {
             require CLIO::Util::JSON;
             my $goals = eval { CLIO::Util::JSON::decode_json($content) };
@@ -388,7 +389,8 @@ sub store {
 
     my $result;
     eval {
-        mkdir $memory_dir unless -d $memory_dir;
+        require File::Path;
+        File::Path::make_path($memory_dir, { mode => 0700 }) unless -d $memory_dir;
 
         my $file_path = File::Spec->catfile($memory_dir, "$safe_key.json");
         open my $fh, '>:utf8', $file_path or croak "Cannot write $file_path: $!";
@@ -441,7 +443,8 @@ sub retrieve {
     # session state holds no goals, and that file belongs to this session.
     if ($key eq 'session_goals' && $context && $context->{session}) {
         my $session = $context->{session};
-        my $state = $session->can('state') ? $session->state() : undef;
+        my $state = (blessed($session) && $session->can('state'))
+            ? $session->state() : undef;
         if (ref($state) && $state->can('get_session_goals')) {
             my $goals = $state->get_session_goals();
             if ($goals && @$goals) {
@@ -605,7 +608,14 @@ sub list_memories {
                 count => $count,
             );
         } else {
-            $result = $self->error_result("Memory directory not found");
+            # No directory means nothing has been stored yet. That is an
+            # empty result, not an error: resolving the path deliberately
+            # does not create it, so a fresh session lists zero keys.
+            $result = $self->success_result(
+                [],
+                action_description => 'listing memories (0 items)',
+                count => 0,
+            );
         }
     };
     

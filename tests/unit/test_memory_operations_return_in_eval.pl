@@ -84,6 +84,10 @@ sub make_mock_session {
 {
     my $session = make_mock_session("retrieve-success");
     my $mem_dir = CLIO::Util::PathResolver::get_session_memory_dir($session->id);
+    # Resolving a path must not write, so the test creates the store
+    # directory the way memory_store does.
+    require File::Path;
+    File::Path::make_path($mem_dir, { mode => 0700 });
     my $file = File::Spec->catfile($mem_dir, 'mykey.json');
     open my $fh, '>:utf8', $file or die "Cannot write $file: $!";
     print $fh encode_json({ key => 'mykey', content => 'hello world', timestamp => time() });

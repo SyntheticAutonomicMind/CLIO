@@ -684,7 +684,9 @@ C<get_project_ltm_file>.
 Arguments:
 - $session_id: Session identifier
 
-Returns: Absolute path to the session's memory directory
+Returns: Absolute path to the session's memory directory. The directory is
+not created: a read that resolves a path must not have a write side effect.
+Callers that write create it with C<make_path>.
 
 =cut
 
@@ -698,7 +700,6 @@ sub get_session_memory_dir {
 
     my $sessions_dir = get_project_sessions_dir();
     my $memory_dir = File::Spec->catdir($sessions_dir, $session_id, 'memory');
-    make_path($memory_dir, { mode => 0700 }) unless -d $memory_dir;
     return $memory_dir;
 }
 

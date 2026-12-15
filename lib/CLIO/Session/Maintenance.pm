@@ -379,9 +379,19 @@ sub _sweep_one_dir {
         my $bytes       = ($stat[7] || 0) + $dir_bytes;
 
         unless ($dry) {
-            my $removed = _remove_session($sessions_dir, $id, $session_dir);
+            my ($removed, $reason) = _remove_session($sessions_dir, $id, $session_dir);
+            if (!$removed && ($reason // '') eq 'locked') {
+                # Another process opened it between the check and the
+                # delete. That is a live session, not an expired one.
+                push @{ $report->{protected_locked} }, {
+                    session_id   => $id,
+                    sessions_dir => $sessions_dir,
+                };
+                next;
+            }
             unless ($removed) {
-                push @{ $report->{errors} }, "Failed to remove session $id in $sessions_dir";
+                push @{ $report->{errors} }, "Failed to remove session $id in $sessions_dir"
+                    . ($reason && $reason ne 'locked' ? " ($reason)" : '');
                 next;
             }
         }
@@ -423,11 +433,25 @@ sub _sweep_one_dir {
 
         my $bytes = _dir_size($path);
         unless ($dry) {
+            # Take the lock before deleting. The check above is a snapshot;
+            # between it and remove_tree a process can start using the
+            # directory.
+            my $lock = CLIO::Session::Lock->acquire(
+                $entry, sessions_dir => $sessions_dir, timeout => 0);
+            unless ($lock) {
+                push @{ $report->{protected_locked} }, {
+                    session_id   => $entry,
+                    sessions_dir => $sessions_dir,
+                };
+                next;
+            }
             remove_tree($path, { error => \my $err });
             if ($err && @$err) {
+                $lock->release();
                 push @{ $report->{errors} }, "Failed to remove orphan $path";
                 next;
             }
+            $lock->release();
         }
 
         push @{ $report->{orphan_dirs_removed} }, { path => $path, bytes => $bytes };
@@ -446,10 +470,16 @@ sub _sweep_one_dir {
         next if CLIO::Session::Lock->is_locked_in($sessions_dir, $id);
 
         unless ($dry) {
-            unless (unlink $path) {
-                push @{ $report->{errors} }, "Failed to remove $path: $!";
+            # Acquire and release rather than unlink directly: a process
+            # may be in the middle of taking this lock, and unlinking the
+            # file under it would let a third process take a second lock
+            # on the same session. release() unlinks while we hold it.
+            my $lock = CLIO::Session::Lock->acquire(
+                $id, sessions_dir => $sessions_dir, timeout => 0);
+            unless ($lock) {
                 next;
             }
+            $lock->release();
         }
         push @{ $report->{stale_locks_removed} }, $path;
     }
@@ -459,27 +489,35 @@ sub _remove_session {
     my ($sessions_dir, $id, $session_dir) = @_;
 
     my $json_path = File::Spec->catfile($sessions_dir, "$id.json");
-    my $lock_path = File::Spec->catfile($sessions_dir, "$id.lock");
+
+    # Hold the lock for the whole removal. A session can be resumed
+    # between the caller's check and this point; deleting the file under
+    # a live process loses its conversation.
+    my $lock = CLIO::Session::Lock->acquire(
+        $id, sessions_dir => $sessions_dir, timeout => 0);
+    return (0, 'locked') unless $lock;
 
     my $ok = 1;
+    my $error = '';
     unless (unlink $json_path) {
         log_debug('Maintenance', "Failed to unlink $json_path: $!");
         $ok = 0;
+        $error = "$!";
     }
-
-    # The lock file is a leftover by now: is_locked_in already established
-    # that no process holds it.
-    unlink $lock_path if -f $lock_path;
 
     if (-d $session_dir) {
         remove_tree($session_dir, { error => \my $err });
         if ($err && @$err) {
             log_debug('Maintenance', "Failed to remove $session_dir");
             $ok = 0;
+            $error = 'could not remove session directory';
         }
     }
 
-    return $ok;
+    # release() unlinks the lock file while we still hold it.
+    $lock->release();
+
+    return ($ok, $error);
 }
 
 sub _dir_size {

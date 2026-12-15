@@ -82,7 +82,8 @@ my $dir_b = CLIO::Util::PathResolver::get_session_memory_dir($id_b);
 isnt($dir_a, $dir_b, 'two sessions resolve to different memory directories');
 like($dir_a, qr{/sessions/\Q$id_a\E/memory\z}, 'directory sits beside the session it belongs to');
 like($dir_b, qr{/sessions/\Q$id_b\E/memory\z}, 'and likewise for the other session');
-ok(-d $dir_a && -d $dir_b, 'both directories exist');
+ok(!-e $dir_a && !-e $dir_b,
+    'resolving a store path has no write side effect');
 ok(!-e File::Spec->catfile($dir_a, $id_b), 'one session directory cannot contain the other');
 
 my $project_memory = CLIO::Util::PathResolver::get_project_memory_dir();
@@ -214,21 +215,51 @@ note 'the progress checkpoint belongs to the session that wrote it';
             undef, $sess_a, [], 7, [],
         );
 
-        my $snapshot = File::Spec->catfile($dir_a, 'session_progress.md');
+        my $snapshot = File::Spec->catfile($dir_a, 'session_progress.json');
         ok(-f $snapshot, 'checkpoint written into session A directory');
 
-        my $content = do {
+        my $raw = do {
             open my $fh, '<:encoding(UTF-8)', $snapshot or die "read snapshot: $!";
             local $/;
             <$fh>;
         };
-        like($content // '', qr/Iteration: 7/, 'snapshot records this session iteration');
+        my $entry = eval { CLIO::Util::JSON::decode_json($raw // '') };
+        is(ref($entry), 'HASH', 'checkpoint is a normal memory entry');
+        is($entry->{key}, 'session_progress', 'checkpoint uses the session_progress key');
+        like($entry->{content} // '', qr/Iteration: 7/, 'snapshot records this session iteration');
 
-        ok(!-e File::Spec->catfile($project_memory, 'session_progress.md'),
+        ok(!-e File::Spec->catfile($project_memory, 'session_progress.json'),
             'no project-level checkpoint is written');
-        ok(!-e File::Spec->catfile($dir_b, 'session_progress.md'),
+        ok(!-e File::Spec->catfile($dir_b, 'session_progress.json'),
             'session B directory is untouched');
+
+        # The checkpoint is a normal memory entry, so the memory tool can
+        # read it. A markdown file beside the store was invisible to both
+        # retrieve and list.
+        my $got = $tool->retrieve({ key => 'session_progress' }, { session => $sess_a });
+        ok($got->{success}, 'memory_retrieve reaches the checkpoint');
+        like($got->{output} // '', qr/Iteration: 7/,
+            'the retrieved checkpoint carries the snapshot');
+
+        my $listed = $tool->list_memories({}, { session => $sess_a });
+        ok($listed->{success}, 'memory_list succeeds');
+        ok(grep { $_ eq 'session_progress' } @{ $listed->{output} || [] },
+            'the checkpoint is listed with the other keys');
     }
+}
+
+# A plain hashref is a valid session carrier in embedded callers. Resolving
+# the store must not die on it, and the session_goals route must fall back
+# to the per-session file instead of calling ->can on an unblessed ref.
+{
+    my $result = eval {
+        $tool->store(
+            { key => 'session_goals', content => '[{"id":1,"title":"goal"}]' },
+            { session => { session_id => $id_a } },
+        );
+    };
+    is($@, '', 'a plain hashref session does not die');
+    ok($result && $result->{success}, 'goals store through the per-session file');
 }
 
 done_testing();

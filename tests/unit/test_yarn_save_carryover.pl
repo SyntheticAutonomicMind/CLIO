@@ -192,7 +192,9 @@ subtest 'user request bullets are line-bounded' => sub {
         { role => 'user', content => 'Second request' },
     );
     my $r = $yarn->compress_for_context_recovery(\@messages,
-        original_task => 'First request'
+        # original_task is the live direction. Pass the latest request,
+        # as every production caller does; the earlier one is history.
+        original_task => 'Second request'
     );
 
     # Both texts must appear. The most recent one is also the current

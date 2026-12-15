@@ -520,13 +520,15 @@ removed. It never removes:
 * a session another process has open,
 * anything inside the retention window.
 
-Two settings bound the file-undo vault, which backs `/undo`:
+The file-undo vault that backs `/undo` is bounded by age and by fixed
+limits:
 
 ```bash
 /config set session_vault_days 7        # delete snapshots older than this (default: 7)
 ```
 
-The vault also caps itself at 20 turns and 50 MB per project.
+The vault also caps itself at 20 turns and 50 MB per project. Both caps are
+constants; only the age is configurable.
 
 `/session trim` is the manual equivalent, scoped to the current project and
 confirmed before anything is deleted. A session held open by another process

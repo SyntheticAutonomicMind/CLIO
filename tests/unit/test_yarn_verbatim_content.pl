@@ -170,7 +170,7 @@ subtest 'over-cap eviction drops whole items and records the count' => sub {
     my @messages;
     for my $i (1 .. 40) {
         push @messages,
-            { role => 'user', content => "User request $i: " . ('detail ' x 30) };
+            { role => 'user', content => "User request $i: " . ('detail ' x 150) };
         push @messages,
             { role => 'assistant', content => 'ok',
               tool_calls => [ { id => "t$i", function => {
@@ -187,8 +187,11 @@ subtest 'over-cap eviction drops whole items and records the count' => sub {
         context_window => 131072,
     );
     my $natural_len = length($uncapped->{content});
-    unlike($uncapped->{content}, qr/omitted to fit/,
-        'no eviction marker when everything fits');
+    # The request list is capped by count (12 at 128K), so 40 requests
+    # produce a count-cap marker even with a generous character budget.
+    # The budget-eviction assertions below are what this test guards.
+    like($uncapped->{content}, qr/omitted to fit the summary budget/,
+        'the request count cap is recorded in an omission marker');
 
     for my $cap (2000, 5000, 12000) {
         my $r = $yarn->compress_messages(\@messages,

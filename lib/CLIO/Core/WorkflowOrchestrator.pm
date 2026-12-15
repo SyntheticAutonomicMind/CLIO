@@ -3876,9 +3876,14 @@ sub _summarize_tool_activity {
 =head2 _checkpoint_session_progress
 
 Saves a lightweight progress snapshot to the session's own memory
-directory (session_progress.md).
+directory under the standard memory key C<session_progress>.
 Called periodically during long sessions and before context trim events.
 This creates a recovery anchor the agent can retrieve after context is trimmed.
+
+The snapshot is written as a normal key-value file (C<session_progress.json>)
+so C<memory_retrieve(key: "session_progress")> and C<memory_list()> reach it
+with the same contract as every other session memory entry. A markdown file
+beside the store would be invisible to both.
 
 Arguments:
 - $session: Session object
@@ -3961,7 +3966,17 @@ sub _checkpoint_session_progress {
 
         my $content = join("\n", @parts);
 
-        atomic_write("$memory_dir/session_progress.md", $content, encoding => 'UTF-8');
+        require File::Path;
+        File::Path::make_path($memory_dir, { mode => 0700 }) unless -d $memory_dir;
+        atomic_write(
+            "$memory_dir/session_progress.json",
+            encode_json({
+                key       => 'session_progress',
+                content   => $content,
+                timestamp => time(),
+            }),
+            encoding => 'UTF-8',
+        );
 
         log_debug('WorkflowOrchestrator', "Session progress checkpoint saved (iteration $iteration, " . length($content) . " chars)");
     };

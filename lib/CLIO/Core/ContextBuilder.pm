@@ -11,7 +11,7 @@ binmode(STDOUT, ':encoding(UTF-8)');
 binmode(STDERR, ':encoding(UTF-8)');
 
 use CLIO::Core::Logger qw(log_debug log_warning log_error);
-use CLIO::Memory::TokenEstimator qw(estimate_messages_tokens message_character_count);
+use CLIO::Memory::TokenEstimator qw(estimate_messages_tokens estimate_tokens message_character_count);
 use CLIO::Memory::LongTerm ();
 use Digest::SHA qw(sha256_hex);
 use Encode qw(encode_utf8);
@@ -63,7 +63,11 @@ index footer that previously lived in the userContext.
 
 =back
 
-The projection is deterministic given the same inputs.
+The projection is deterministic given the same inputs and the same
+session. When a session is supplied, the recent window's start is
+remembered on it so the cache-stable prefix does not move on every
+request; that is rendering state, not conversation state, and it is
+rebuilt on the first turn after a resume.
 
 =head1 SYNOPSIS
 
@@ -195,9 +199,26 @@ sub build_projection {
     # schema). Recent-window selection fills only the remainder.
     my $prompt_budget   = $args{prompt_budget};
     my $reserved_tokens = $args{reserved_tokens} // 0;
+
+    # The dynamic userContext (active task, todos, unresolved state, LTM,
+    # context files) and the user's own input are committed to the same
+    # request as the history. They are not history, so without subtracting
+    # them the window and the compressed tail are sized against budget that
+    # is already spent. A large paste could then push the request over the
+    # limit and trigger a reactive trim that neither selection saw coming.
+    my $dynamic_tokens = _estimate_committed_dynamic(
+        user_input          => $user_input,
+        active_task         => $active_task,
+        active_todos        => $active_todos,
+        ltm                 => $ltm,
+        unresolved          => $unresolved,
+        context_files_block => $context_files_block,
+    );
+    my $committed_tokens = $reserved_tokens + $dynamic_tokens;
+
     my $budget = {
         prompt_budget => $prompt_budget,
-        reserved      => $reserved_tokens,
+        reserved      => $committed_tokens,
     };
 
     my $turns = _split_into_turns($history);
@@ -218,7 +239,7 @@ sub build_projection {
     # Build the compressed tail if any turns were dropped
     my $compressed_tail = _build_compressed_tail(
         $dropped_turns, $active_task, $context_window, $active_todos,
-        $unresolved, $ltm, $prompt_budget, $reserved_tokens, $kept_estimate,
+        $unresolved, $ltm, $prompt_budget, $committed_tokens, $kept_estimate,
     );
 
     my @deduped_recent = @$recent_turns;
@@ -955,6 +976,58 @@ sub _split_into_turns {
     return \@turns;
 }
 
+=head2 _estimate_committed_dynamic
+
+Estimate the tokens the request will spend outside its history turns:
+the user's input, the dynamic userContext block, and the fixed user
+context line.
+
+These are committed before a single turn is selected, so both the recent
+window and the compressed tail have to be sized against the budget they
+leave behind. The estimate is slightly conservative (it sums each rendered
+line plus a small allowance for section chrome): under-sizing the tail is
+recoverable, over-sizing it is an avoidable trim.
+
+Arguments: key/value pairs for user_input, active_task, active_todos,
+ltm, unresolved, context_files_block.
+
+Returns: Integer token estimate.
+
+=cut
+
+sub _estimate_committed_dynamic {
+    my (%args) = @_;
+
+    # Working directory / language / date line plus the dynamic-UC section
+    # headers and separators.
+    my $total = 80;
+
+    for my $scalar (qw(user_input active_task context_files_block)) {
+        my $text = $args{$scalar};
+        $total += estimate_tokens($text) if defined $text && length $text;
+    }
+
+    for my $item (@{ $args{unresolved} || [] }) {
+        $total += estimate_tokens($item) if defined $item && length $item;
+    }
+
+    for my $todo (@{ $args{active_todos} || [] }) {
+        next unless ref($todo) eq 'HASH';
+        my $line = '[' . ($todo->{status} // 'pending') . '] ' . ($todo->{content} // '');
+        $total += estimate_tokens($line);
+    }
+
+    # Only the most relevant entries are rendered (MAX_RELEVANT_MEMORIES).
+    my @ltm = @{ $args{ltm} || [] };
+    splice(@ltm, $MAX_RELEVANT_MEMORIES) if @ltm > $MAX_RELEVANT_MEMORIES;
+    for my $entry (@ltm) {
+        my $content = ref($entry) eq 'HASH' ? ($entry->{content} // '') : $entry;
+        $total += estimate_tokens($content) if defined $content && length $content;
+    }
+
+    return int($total);
+}
+
 =head2 _recent_count_for_budget($turns, $budget)
 
 Choose how many recent turns fit the available prompt budget.
@@ -974,13 +1047,19 @@ Behaviour:
   RECENT_LOW_FRACTION. Filling to the same threshold that triggers a
   drop would make the next turn cross it again, and every request would
   re-prefill the array.
+- The chosen start is remembered on the session. Subsequent turns grow
+  the window in place until it crosses the fill mark, so the first
+  message after the system prompt stays the same and the provider's
+  cached prefix survives. Recomputing the window from the newest end
+  every turn moved the start whenever `keep` did not grow by exactly
+  one, which re-prefilled the whole conversation.
 
 Returns the number of turns to keep.
 
 =cut
 
 sub _recent_count_for_budget {
-    my ($turns, $budget) = @_;
+    my ($turns, $budget, $session) = @_;
 
     my $total = scalar(@$turns);
     return 0 if $total == 0;
@@ -990,13 +1069,21 @@ sub _recent_count_for_budget {
 
     my $prompt_budget = $budget->{prompt_budget};
     my $reserved      = $budget->{reserved} // 0;
-    my $available     = (defined $prompt_budget && $prompt_budget > 0)
-        ? $prompt_budget - $reserved : 0;
 
-    # No usable budget: keep everything. The floor only rejects nonsense
-    # (a caller that passed nothing, or a budget consumed entirely by the
-    # system prompt) - the min-turns floor handles genuinely tiny budgets.
-    return $total unless $available >= 200;
+    # No budget was supplied: keep everything. Guessing a turn count is
+    # worse than keeping the session intact.
+    return $total unless defined $prompt_budget && $prompt_budget > 0;
+
+    my $available = $prompt_budget - $reserved;
+    $available = 0 if $available < 0;
+
+    # A budget was supplied and committed content has consumed it. Keep the
+    # floor rather than everything: a current request large enough to spend
+    # the budget does not make old history free, and keeping all of it
+    # guarantees the overflow this selection exists to prevent. The
+    # distinction matters - "no budget" and "budget exhausted" are
+    # different answers.
+    return $min_turns if $available < 200;
 
     my @cost = map {
         ref($_) eq 'ARRAY' ? estimate_messages_tokens($_) : 0
@@ -1005,9 +1092,46 @@ sub _recent_count_for_budget {
     $total_cost += $_ for @cost;
 
     my $fill = int($available * $RECENT_FILL_FRACTION);
-    return $total if $total_cost <= $fill;
-
     my $low = int($available * $RECENT_LOW_FRACTION);
+
+    # Cache stability: keep the window start fixed until the kept turns
+    # outgrow the fill watermark. Recomputing the window from the newest
+    # end every turn moves the first message as soon as one new turn is
+    # appended, and a moved first message invalidates the provider's
+    # cached prefix - the whole conversation is re-prefilled. Anchoring on
+    # the start is what the fill/low hysteresis is for; without it the
+    # gap only delays one re-prefill by a turn.
+    my $sticky_start = _remembered_window_start($session, $total);
+    if (defined $sticky_start) {
+        my $used = 0;
+        $used += $cost[$_] for $sticky_start .. $total - 1;
+
+        if ($used <= $fill) {
+            my $keep = $total - $sticky_start;
+            log_debug('ContextBuilder',
+                sprintf('recent window: %d/%d turns kept (sticky start=%d, %d of %d available tokens, fill=%d low=%d)',
+                    $keep, $total, $sticky_start, int($used), int($available), $fill, $low));
+            return $keep;
+        }
+
+        # Over the watermark: drop from the old end until the remainder is
+        # under the low watermark, then remember the new start.
+        my $start = $sticky_start;
+        my $acc   = $used;
+        while ($start < $total && $acc > $low) {
+            $acc -= $cost[$start];
+            $start++;
+        }
+        my $floor = $total - $min_turns;
+        $start = $floor if $start > $floor;
+        _remember_window_start($session, $start);
+        log_debug('ContextBuilder',
+            sprintf('recent window: %d/%d turns kept (advanced start=%d, %d of %d available tokens, fill=%d low=%d)',
+                $total - $start, $total, $start, int($acc), int($available), $fill, $low));
+        return $total - $start;
+    }
+
+    return $total if $total_cost <= $fill;
 
     # Accumulate from the newest turn backwards, stopping before the next
     # older turn would take the window past the low watermark.
@@ -1019,11 +1143,32 @@ sub _recent_count_for_budget {
         $keep++;
     }
 
+    _remember_window_start($session, $total - $keep);
     log_debug('ContextBuilder',
         sprintf('recent window: %d/%d turns kept (%d of %d available tokens, fill=%d low=%d)',
             $keep, $total, int($acc), int($available), $fill, $low));
 
     return $keep;
+}
+
+# The window start is remembered on the session so the cache-stable prefix
+# does not move on every request. Stored in memory only: it is a rendering
+# decision, not session state, and a resumed session rebuilds it on its
+# first turn.
+sub _remembered_window_start {
+    my ($session, $total) = @_;
+    return undef unless ref($session);
+    my $start = eval { $session->{_cb_window_start} };
+    return undef unless defined $start && $start =~ /^\d+$/;
+    return undef if $start >= $total;
+    return int($start);
+}
+
+sub _remember_window_start {
+    my ($session, $start) = @_;
+    return unless ref($session) && defined $start && $start =~ /^\d+$/;
+    eval { $session->{_cb_window_start} = int($start); 1 };
+    return;
 }
 
 =head2 _select_turns
@@ -1073,7 +1218,7 @@ sub _select_turns {
     # Compute the recent window from the prompt budget: keep as many
     # complete turns as fit, drop from the oldest end when the total
     # exceeds the fill threshold.
-    my $recent_target = _recent_count_for_budget($turns, $budget);
+    my $recent_target = _recent_count_for_budget($turns, $budget, $session);
     my $recent_count = $recent_target;
 
     # Tool-turn preservation: if the most recent turn (or the 2nd-most
@@ -1204,7 +1349,15 @@ sub _build_compressed_tail {
             next unless ref($msg) eq 'HASH';
             my $role    = $msg->{role}    // '';
             my $content = $msg->{content} // '';
-            next unless length $content;
+
+            # A tool call lives on an assistant message whose content is
+            # usually empty. Dropping it here removes the call, so the
+            # compressor sees the tool result with no call to pair it to
+            # and can record neither the file it changed nor the command
+            # it ran. Keep calls even when there is no prose.
+            my $has_calls = ref($msg->{tool_calls}) eq 'ARRAY'
+                && @{ $msg->{tool_calls} };
+            next unless length $content || $has_calls;
             next if $role eq 'user' && _is_continuation_prompt($content, 1);
             push @flat_msgs, { %$msg };  # shallow copy so we don't mutate source
         }

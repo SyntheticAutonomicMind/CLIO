@@ -208,7 +208,7 @@ The tail cap scales with what it replaces:
 
 ```text
 cap_tokens = max(0.5% of context_window, 10% of dropped estimate)
-free       = prompt_budget - reserved - kept
+free       = prompt_budget - reserved - committed_dynamic - kept
 cap_tokens = min(cap_tokens, 15% of free)
 cap_chars  = cap_tokens * chars_per_token
 ```
@@ -218,6 +218,14 @@ compress into a 5k-token note while most of the budget was unused. Ten
 percent is a deliberate trade: the tail is regenerated per turn and sits
 in the last message, so it does not invalidate the cached prefix, but it
 is still prompt tokens on every request.
+
+`committed_dynamic` covers what the request spends outside its history
+turns: the system prompt and tool schema already counted in `reserved`,
+plus the user's input, the active task, todos, unresolved state, relevant
+LTM, and context files. Subtracting them is what keeps the tail from
+turning a request that would have fitted into one that overflows and
+triggers a reactive trim. The recent window is selected against the same
+figure.
 
 The ceiling is a fraction of what is actually **free**, not of the whole
 prompt budget. Sizing it against `prompt_budget` ignored how much the
@@ -234,8 +242,8 @@ of the context window, bounded to 4,000..60,000 characters.
 | Section | Content | Class |
 |---------|---------|-------|
 | `Current task:` | The live task, protected from eviction | verbatim |
-| `Recent user requests:` | Every user message, oldest marked `[original]` | verbatim |
-| `Work completed:` | Per-path `created` / `written` / `edited` / `moved` / `deleted`, plus `verified` runs with their verdict | derived from tool calls + results |
+| `Recent user requests:` | User messages, oldest marked `[original]`; bounded by count and exact repeats collapsed | verbatim |
+| `Work completed:` | Per-path `created` / `written` / `edited` / `moved` / `deleted`, plus `verified` runs with their verdict. Carried forward from earlier cycles | derived from tool calls + results |
 | `Discussion:` | Interact Q/A pairs | verbatim |
 | `Next action:`, `Current blockers:` | Extracted from assistant prose | derived |
 | `Commits:`, `Key decisions:`, `Discoveries:` | Extracted from output and prose | derived |
@@ -255,9 +263,18 @@ is reported only when the tool confirmed success:
 
 A path created and then edited is listed once, as `created`: the most
 informative verb wins, not the most recent, and `deleted` outranks
-everything. A long run of paths is truncated per verb at 12 with a
-`(+N more)` suffix. Completed paths are removed from `Files worked on`,
+everything. A long run of paths is truncated per verb at 8 with a
+`(+N more)` suffix, and verification runs are capped at the five most
+recent commands. Completed paths are removed from `Files worked on`,
 which then means "read or touched but not changed".
+
+**The section is carried across cycles.** Each compression batch can only
+see the tool calls inside it, and an earlier call's result was dropped in
+the cycle before. `_parse_previous_summary` therefore reads `Work
+completed:` back into the work and verification buckets before rendering,
+appending it after the batch's own records so the freshest paths win a
+per-verb slot. Without that read-back the record lived for exactly one
+compression cycle and the agent repeated work it had already finished.
 
 ### Verbatim content is never sliced
 
@@ -277,8 +294,8 @@ lowest-priority section first:
 
 ```text
 files (80) -> commits (70) -> discoveries (60) -> decisions (50)
-  -> blockers (40) -> next action (30) -> discussion (20)
-  -> work completed (15) -> user requests (10)
+  -> work completed (45) -> blockers (40) -> next action (30)
+  -> discussion (20) -> user requests (10)
   -> [current task (0): protected, never evicted]
 ```
 

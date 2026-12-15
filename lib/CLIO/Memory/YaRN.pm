@@ -355,6 +355,7 @@ sub _compute_limits {
     $context_window = _default_context_window() unless $context_window && $context_window > 0;
 
     my %limits = (
+        requests           => 12,
         decisions          => $DEFAULT_MAX_DECISIONS,
         collaboration      => $DEFAULT_MAX_COLLABORATION,
         files              => $DEFAULT_MAX_FILES,
@@ -368,9 +369,10 @@ sub _compute_limits {
 
     if ($context_window < 131072) {
         my $scale = $context_window / 131072;
-        for my $k (qw(decisions collaboration files commits discoveries)) {
+        for my $k (qw(requests decisions collaboration files commits discoveries)) {
             $limits{$k} = int($limits{$k} * $scale);
         }
+        $limits{requests}        = 4  if $limits{requests}        < 4;
         $limits{decisions}       = 2  if $limits{decisions}       < 2;
         $limits{collaboration}   = 2  if $limits{collaboration}   < 2;
         $limits{files}           = 10 if $limits{files}           < 10;
@@ -382,7 +384,7 @@ sub _compute_limits {
         my $scale = 1.5;  # 256K and above: start at 1.5x
         $scale = 2.0 if $context_window >= 524288;
         $scale = 4.0 if $context_window >= 1048576;
-        for my $k (qw(decisions collaboration files commits
+        for my $k (qw(requests decisions collaboration files commits
                       decision_len discovery_len next_action_len)) {
             $limits{$k} = int($limits{$k} * $scale);
         }
@@ -438,6 +440,7 @@ sub compress_messages {
 
     my $max_decisions      = $limits->{decisions};
     my $max_collaboration  = $limits->{collaboration};
+    my $max_requests       = $limits->{requests};
     my $max_files          = $limits->{files};
     my $max_commits        = $limits->{commits};
     my $max_decision_len   = $limits->{decision_len};
@@ -483,12 +486,15 @@ sub compress_messages {
     my %pending_changes;    # tool_call_id => { verb => Str, path => Str }
     my @work_completed;     # [ { verb => Str, path => Str } ]
     my @verifications;      # [ { command => Str, detail => Str } ]
+    my @carried_work;       # work recorded by an earlier cycle
+    my @carried_verify;     # verification runs recorded by an earlier cycle
 
     # Seed buckets from previous summary so accumulated history isn't lost
     # across trim cycles. _parse_previous_summary parses ALL sections
     # (commits, files, decisions, collaboration, discoveries, blockers,
-    # next_action) — not just user requests — so no historical
-    # information is silently dropped between compression cycles.
+    # work completed, verifications, next_action) — not just user
+    # requests — so no historical information is silently dropped
+    # between compression cycles.
     if ($previous_summary) {
         _parse_previous_summary($previous_summary, {
             commits                 => \@commits,
@@ -498,6 +504,8 @@ sub compress_messages {
             collaboration_exchanges => \@collaboration_exchanges,
             discoveries             => \@discoveries,
             blockers                => \@blockers,
+            work_completed          => \@carried_work,
+            verifications           => \@carried_verify,
         });
         # Extract carried forward next_action. Read through the same
         # continuation-aware field reader the writer produces, so a
@@ -528,7 +536,14 @@ sub compress_messages {
             # intact across cycles instead of letting the label drift to
             # whichever request happens to be oldest.
             my $prev = _extract_indented_field($previous_summary, 'Current task');
-            $opts{_carried_original} = $prev if defined $prev && length $prev;
+            if (defined $prev && length $prev) {
+                # The rendered line carries the [original] marker. Strip it
+                # here: carried text is re-rendered with a marker of its
+                # own, and leaving it on produced "[original] [original]"
+                # plus a duplicate of the whole request on every cycle.
+                $prev =~ s/^\[original\]\s*//;
+                $opts{_carried_original} = $prev if length $prev;
+            }
         }
     }
 
@@ -549,6 +564,17 @@ sub compress_messages {
             my $legacy = _extract_indented_field($previous_summary, 'Original task');
             $opts{_carried_task} = $legacy if defined $legacy && length $legacy;
         }
+    }
+
+    # A carried task is the accumulated direction, not a frozen one. A new
+    # user message replaces it unless the message is only an acknowledgement
+    # ("continue", "yes"). A short instruction ("rename the helper") is
+    # still direction; the old rule required 50 characters, so a concise
+    # request never updated the task line and the summary kept describing
+    # work the user had already moved past.
+    if (defined $original_task && length $original_task
+        && !_is_acknowledgement($original_task)) {
+        $opts{_carried_task} = $original_task;
     }
 
     for my $msg (@$messages) {
@@ -869,6 +895,17 @@ sub compress_messages {
         @blockers > $max_blockers
             ? @blockers - $max_blockers : 0);
 
+    # Work recorded by an earlier cycle describes calls that have already
+    # been dropped from history, so this batch cannot rebuild it. Append it
+    # after this batch's records: the per-verb path cap then keeps the
+    # freshest paths and lets carried ones fill the remaining slots.
+    push @work_completed, @carried_work;
+
+    # A verification carried from an earlier cycle is older than any run in
+    # this batch. Put it first so the last-wins map below keeps the newest
+    # verdict for a command that was run again.
+    unshift @verifications, @carried_verify;
+
     # Work completed ----------------------------------------------------
     # Collapse the per-call records to one entry per path. The verb kept is
     # the most informative one seen, not the most recent: a file that was
@@ -894,7 +931,7 @@ sub compress_messages {
     # Group by verb so a run of edits reads as one line rather than N.
     # A long run is truncated: a refactor touching hundreds of files would
     # otherwise spend the whole budget listing them.
-    my $MAX_PATHS_PER_VERB = 12;
+    my $MAX_PATHS_PER_VERB = 8;
     my @work_items;
     my %verb_group;      # verb => index into @work_items
     my %verb_count;
@@ -917,15 +954,27 @@ sub compress_messages {
     }
 
     # Verification runs: keep the most recent outcome per command so a
-    # suite run twice reports its final state, not both.
+    # suite run twice reports its final state, not both. Order is
+    # chronological (oldest first) so the newest runs survive the cap.
     my %verify_by_cmd;
+    my @verify_order;
     for my $v (@verifications) {
         next unless defined $v->{command} && length $v->{command};
+        push @verify_order, $v->{command}
+            unless exists $verify_by_cmd{ $v->{command} };
         $verify_by_cmd{ $v->{command} } = $v->{detail} // '';
     }
+    my $MAX_VERIFICATIONS = 5;
+    splice(@verify_order, 0, @verify_order - $MAX_VERIFICATIONS)
+        if @verify_order > $MAX_VERIFICATIONS;
+    my $verify_omitted = @verify_order
+        ? scalar(keys %verify_by_cmd) - scalar(@verify_order) : 0;
     push @work_items, map {
         { text => 'verified: ' . $_ . (length($verify_by_cmd{$_}) ? " ($verify_by_cmd{$_})" : '') }
-    } sort keys %verify_by_cmd;
+    } @verify_order;
+    push @work_items, {
+        text => "[$verify_omitted earlier verification(s) omitted]"
+    } if $verify_omitted > 0;
 
     # A path in the completion list is not also "worked on": the model
     # reads the first as done and the second as context, and repeating it
@@ -962,6 +1011,42 @@ sub compress_messages {
         @request_items = @kept;
     }
 
+    # Recent user requests: collapse exact duplicates and cap the number
+    # carried forward. Requests are verbatim by contract, but an uncapped
+    # list grows without bound: in a long session it saturates the summary
+    # and every other section is evicted to make room for it. The anchor is
+    # always kept, the most recent requests are kept, and the drop is
+    # reported in the section's omission marker.
+    my $requests_omitted = 0;
+    {
+        my %seen_idx;
+        my @deduped;
+        for my $item (reverse @request_items) {
+            my $key = _normalize_for_dedupe($item->{text});
+            if (length $key && exists $seen_idx{$key}) {
+                # An exact repeat says nothing new. Keep the anchor flag
+                # when the repeat is the occurrence that carried it.
+                $deduped[ $seen_idx{$key} ]{anchor} ||= $item->{anchor};
+                next;
+            }
+            $seen_idx{$key} = scalar @deduped if length $key;
+            push @deduped, { %$item };
+        }
+        @request_items = reverse @deduped;
+    }
+    if (@request_items > $max_requests) {
+        my @anchored   = grep { $_->{anchor} } @request_items;
+        my @unanchored = grep { !$_->{anchor} } @request_items;
+        my $room = $max_requests - scalar(@anchored);
+        $room = 0 if $room < 0;
+        if (@unanchored > $room) {
+            $requests_omitted = @unanchored - $room;
+            @unanchored = $room ? @unanchored[-$room .. -1] : ();
+        }
+        # The anchor leads; the kept requests stay in chronological order.
+        @request_items = (@anchored, @unanchored);
+    }
+
     # Section order and priority. Priority decides what is evicted when
     # the summary exceeds its cap: the larger the number, the sooner the
     # section gives up items. Verbatim human content (user requests,
@@ -984,6 +1069,7 @@ sub compress_messages {
         {
             label    => 'Recent user requests',
             priority => 10,
+            omitted  => $requests_omitted,
             items    => \@request_items,
         },
         {
@@ -991,7 +1077,7 @@ sub compress_messages {
             # "what was asked" + "what is already done" is the minimum an
             # agent needs to avoid repeating finished work.
             label    => 'Work completed',
-            priority => 15,
+            priority => 45,
             items    => \@work_items,
         },
         {
@@ -1159,7 +1245,9 @@ sub _render_sections {
         my @items = grep { defined $_->{text} && length $_->{text} }
                     map { { %$_ } } @{ $sec->{items} || [] };
         next unless @items;
-        push @work, { %$sec, items => \@items, omitted => 0 };
+        # Keep a count the caller already established (a count cap applied
+        # before rendering), then add budget evictions to it below.
+        push @work, { %$sec, items => \@items, omitted => ($sec->{omitted} || 0) };
     }
     return "<thread_summary>\n\n</thread_summary>" unless @work;
 
@@ -1702,6 +1790,52 @@ sub find_substantive_task {
     return $candidate || '';
 }
 
+=head2 _is_acknowledgement
+
+Decide whether a user message is an acknowledgement or a short follow-up
+rather than a new direction.
+
+The compressed summary's C<Current task:> line should follow the live
+conversation. Treating every message under 50 characters as noise froze
+the line on an old request, so a concise instruction ("rename the helper")
+never replaced the task it superseded. This returns true only for an exact
+acknowledgement phrase or a short question, which are the shapes that do
+not carry a new task.
+
+Arguments:
+- $text: the user message
+
+Returns: 1 for an acknowledgement or short question, 0 for direction
+
+=cut
+
+sub _is_acknowledgement {
+    my ($text) = @_;
+    return 0 unless defined $text;
+
+    my $t = "$text";
+    $t =~ s/^\s+//;
+    $t =~ s/\s+\z//;
+    $t =~ s/[.!]+\z//;
+    return 1 unless length $t;
+    return 0 if length $t >= 80;
+
+    # A short question is a follow-up to the current task, not a new one.
+    return 1 if length($t) < 40 && $t =~ /\?\z/;
+
+    my $lc = lc $t;
+    $lc =~ s/\s+/ /g;
+    return 1 if $lc =~ /\A(?:y|yes|yeah|yep|yup|sure|ok|okay|k|go|go ahead|go on|continue|proceed|do it|please do|sounds good|perfect|thanks|thank you|great|cool|next|next step|carry on|keep going|yes please|no|nope|stop|wait)\z/;
+
+    # A short message that opens with a continuation verb is a
+    # continuation, not a new direction ("continue doing the thing
+    # please"). Leave the carried task in place.
+    return 1 if length($t) < 60
+        && $lc =~ /\A(?:continue|proceed|go ahead|go on|carry on|keep going|next|ok|okay|yes|yeah|sure)\b/;
+
+    return 0;
+}
+
 =head2 recover_substantive_task
 
 Class method. Anchor-recovery fallback for CLIO::Core::ContextBuilder
@@ -1793,6 +1927,8 @@ sub _parse_previous_summary {
     my $collaboration_exchanges = $buckets->{collaboration_exchanges} || [];
     my $discoveries            = $buckets->{discoveries}            || [];
     my $blockers               = $buckets->{blockers}               || [];
+    my $work_completed         = $buckets->{work_completed}         || [];
+    my $verifications          = $buckets->{verifications}          || [];
 
     # Parse a bulleted section: lines starting with "- " begin an item,
     # two-space indented lines continue it, and the block ends at the next
@@ -1922,6 +2058,34 @@ sub _parse_previous_summary {
     # --- Current blockers ---
     @items = $parse_bullets->($summary_text, qr/Current blockers/i);
     push @$blockers, @items if @items;
+
+    # --- Work completed + verification runs ---
+    # These are the only record of calls whose messages have already been
+    # dropped. Without reading them back here the section lives for exactly
+    # one compression cycle, and completed paths - removed from "Files
+    # worked on" at render time - disappear from the summary entirely.
+    @items = $parse_bullets->($summary_text, qr/Work completed/i);
+    for my $item (@items) {
+        for my $line (split /\n/, $item) {
+            $line =~ s/^\s+//;
+            $line =~ s/\s+\z//;
+            if ($line =~ /\Averified:\s*(.*?)\s*\((all tests passed|ok|exit \d+|\d+ tests?,? all passed|\d+ test\(s\) failed)\)\s*\z/) {
+                push @$verifications, { command => $1, detail => $2 };
+            }
+            elsif ($line =~ /\Averified:\s*(.+?)\s*\z/) {
+                push @$verifications, { command => $1, detail => '' };
+            }
+            elsif ($line =~ /\A(created|written|edited|moved|deleted):\s*(.+)\z/) {
+                my $verb  = $1;
+                my $paths = $2;
+                $paths =~ s/\s*\(\+\d+ more\)\s*\z//;
+                for my $path (split /,\s*/, $paths) {
+                    push @$work_completed, { verb => $verb, path => $path }
+                        if length $path;
+                }
+            }
+        }
+    }
 
     # --- Next action ---
     my $na = _extract_indented_field($summary_text, 'Next action');
@@ -2148,8 +2312,10 @@ compression paths:
 
 All paths produce a single C<< <thread_summary> >> message (the
 compression format marker) that preserves:
-- User requests, verbatim and uncapped (the first/original request is
-  marked C<<- [original] >>)
+- User requests, verbatim and bounded by count (the first/original
+  request is marked C<<- [original] >> and is always kept)
+- Work completed (per-path outcomes and verification verdicts carried
+  forward from earlier cycles, plus this batch's confirmed calls)
 - Key decisions (collaboration exchanges; capped at 8 for 128K+)
 - Files worked on (path-only, deduplicated; capped at 50 for 128K+)
 - Commits (deduped, most recent kept; capped at 30 for 128K+)
@@ -2161,9 +2327,10 @@ character count. An item is rendered whole or dropped whole, and every
 drop is counted in an omission marker. See L</_render_sections>.
 
 The current task line ("Current task:") reflects the most recent
-substantive direction. Short acknowledgements ("yes", "go ahead")
-do not replace a meaningful current task — they are filtered or
-outvoted by longer substantive requests.
+direction. A new instruction replaces it, including a short one
+("rename the helper"). Exact acknowledgements and short continuation
+phrases ("yes", "go ahead", "continue doing the thing please") leave
+the carried task in place.
 
 =head2 Context-Aware Budgeting
 
@@ -2186,11 +2353,12 @@ Extraction limits (C<_compute_limits>): 128K is the baseline
 for contexts below 128K
 (local models, 64K and smaller) and UP for 256K+ contexts.
 
-User requests carry no count or length limit. They are bounded by the
-summary budget alone: C<_render_sections> evicts the oldest one only
-when the rendered summary would otherwise exceed the cap, and records
-the eviction. A count cap used to drop requests that would have fitted,
-without saying so.
+User requests are bounded by count (12 at 128K, scaling with the
+context window) as well as by the summary budget. An uncapped list
+grew without bound across cycles and saturated the summary, evicting
+every other section; the count cap keeps the anchor and the most
+recent requests, collapses exact duplicates, and records the drop in
+the section's omission marker.
 
 Callers that know the model's context window should pass it:
 C<ContextBuilder> (via C<build_projection>), C<MessageValidator>
@@ -2225,9 +2393,11 @@ from the prior cycle (extracted from the C<< <thread_summary> >> block
 in the message array via C<_extract_thread_summary_from_messages>),
 so accumulated summaries survive successive trim cycles instead of
 being reset each time. C<_parse_previous_summary> parses ALL sections
-(user requests, decisions, files, commits, discussion) — not just
-user requests — so no historical information is silently dropped
-between cycles.
+(user requests, work completed, verification runs, decisions, files,
+commits, discussion) — not just user requests — so no historical
+information is silently dropped between cycles. Work completed is the
+section that most needs this: its tool calls have already been dropped,
+so the previous summary is the only place the record can come from.
 
 C<YaRN> is the durable, lossless record. C<State::add_message> stores
 every message in both C<$self->{history}> (active window) and

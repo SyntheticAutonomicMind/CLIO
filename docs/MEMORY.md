@@ -78,9 +78,9 @@ When the context window needs trimming, `compress_messages()` takes the messages
 
 | Category | What's Extracted | 128K default | Scales with context |
 |----------|-----------------|-------------|---------------------|
-| **User requests** | Every user message, **verbatim and uncapped**. The oldest surviving request is marked `[original]`. No count limit: the summary budget decides, and evictions are recorded. | budget-bound | Budget only |
+| **User requests** | User messages, verbatim. The oldest surviving request is marked `[original]` and is always kept. Exact repeats collapse to one. | 12 at 128K | Yes (4 at 32K, up to 48 at 1M) |
 | **Current task** | Most recent substantive user message (>= 50 chars) | — | Short acks (yes, go ahead) are filtered |
-| **Work completed** | Per-path outcome of state-changing calls: `created` / `written` / `edited` / `moved` / `deleted`, plus `verified` test runs with their verdict. Derived from the tool call paired with its result. | 12 paths per verb | Yes |
+| **Work completed** | Per-path outcome of state-changing calls: `created` / `written` / `edited` / `moved` / `deleted`, plus `verified` test runs with their verdict. Carried forward from earlier cycles, because the calls that produced it have already been dropped. | 8 paths per verb, 5 verifications | Yes |
 | **Git commits** | Commit hashes and subjects, from `[branch hash] subject`, `[branch (root-commit) hash] subject`, and `git log --oneline` | 30 | Yes (down to 5 at 32K, up to 120 at 1M) |
 | **Files touched** | File paths that were read or otherwise touched but not changed; paths already listed under Work completed are excluded | 50 | Yes (down to 10 at 32K, up to 200 at 1M) |
 | **Key decisions** | Collaboration exchanges with metadata or [COLLABORATION] prefix | 8 | Yes (down to 2 at 32K, up to 32 at 1M) |
@@ -94,7 +94,7 @@ When the context window needs trimming, `compress_messages()` takes the messages
 
 **Derived excerpts** (decisions, discoveries, blockers, next action) are sentences picked out of assistant prose. Those are cut at a word boundary, with the caps in the table above. Discovery candidates are filtered: process narration ("Let me check...") and remarks about the context machinery itself are rejected, because either one reads to a later reader as a finding about the work.
 
-**Eviction priority.** When the assembled summary exceeds its cap, whole items are evicted lowest-priority section first: files, commits, discoveries, decisions, blockers, next action, discussion, work completed, user requests. The `Current task` line is protected and is never evicted. If protected content alone exceeds the cap, the summary is returned oversized and a debug line records the overrun - an oversized summary is recoverable, a sliced requirement is not.
+**Eviction priority.** When the assembled summary exceeds its cap, whole items are evicted lowest-priority section first: files, commits, discoveries, decisions, work completed, blockers, next action, discussion, user requests. Verbatim collaboration Q/A and the next action outlast the derived work list. The `Current task` line is protected and is never evicted. If protected content alone exceeds the cap, the summary is returned oversized and a debug line records the overrun - an oversized summary is recoverable, a sliced requirement is not.
 
 **Context-aware budgeting:** The trim-path summary cap scales with the model's context window at ~2.5% of the context window in tokens (converted to characters via the TokenEstimator ratio). For 128K contexts this produces ~12,800 chars (up from the previous hardcoded 4,000). For 256K it is ~25,600 chars; for 1M it is capped at 60,000 chars. The per-turn compressed tail is sized by what it replaces rather than by the window alone: max(0.5% of the context window, 10% of the dropped tokens), bounded above by 15% of the budget that is actually free (available prompt budget minus what the recent window spends). Sizing that ceiling against the whole prompt budget instead let a small recent window leave most of the budget unspent while a large archive compressed into a fraction of what it replaced. See [Context Management](CONTEXT_MANAGEMENT.md).
 
@@ -102,7 +102,7 @@ When the context window needs trimming, `compress_messages()` takes the messages
 
 **Token estimation** uses `CLIO::Memory::TokenEstimator` (learned ratio from API feedback, default 4.0 chars/token) rather than a hardcoded 2.5 ratio.
 
-The result is a `<thread_summary>` block folded into the last user message (for all providers) at the end of the message array. Critically, the `<thread_summary>` is **preserved across multiple trim cycles** - each new compression merges with the previous summary, building an accumulating record of the entire session. Cross-cycle carryover preserves ALL sections (user requests, decisions, files, commits, discussion), not just user requests.
+The result is a `<thread_summary>` block folded into the last user message (for all providers) at the end of the message array. Critically, the `<thread_summary>` is **preserved across multiple trim cycles** - each new compression merges with the previous summary, building an accumulating record of the entire session. Cross-cycle carryover preserves ALL sections (user requests, work completed, verification runs, decisions, files, commits, discussion), not just user requests. Work completed is the section that most depends on it: its tool calls have already been dropped, so the previous summary is the only place the record can come from.
 
 ### Lossless Durable History
 
@@ -376,7 +376,7 @@ memory_list()
 | `list` | List all stored memory keys |
 | `delete` | Remove a stored memory |
 
-The session-level store is also used for automatic checkpoints. Before context trimming events, CLIO writes a `session_progress.md` checkpoint into the same per-session directory, covering the current task state, recent tool calls, and iteration count. After recovery, the agent retrieves that checkpoint to understand where it was. The checkpoint is per-session for the same reason the store is: concurrent sessions would otherwise overwrite each other's snapshot.
+The session-level store is also used for automatic checkpoints. Before context trimming events, CLIO writes a `session_progress.json` entry into the same per-session memory store, covering the current task state, recent tool calls, and iteration count. It is a normal memory entry, so `memory_retrieve(key: "session_progress")` and `memory_list()` reach it. After recovery, the agent retrieves that checkpoint to understand where it was. The checkpoint is per-session for the same reason the store is: concurrent sessions would otherwise overwrite each other's snapshot.
 
 ---
 
@@ -562,14 +562,16 @@ All memory data is stored in `~/.clio/projects/<uuid>/` (where `<uuid>` is read 
 ```text
 ~/.clio/projects/<uuid>/
   ltm.json                          # Long-Term Memory (project knowledge)
-  memory/                           # Legacy shared store; no longer written by
-                                    # memory_* tools - session memory moved
-                                    # under each session (see below)
+  memory/                           # Legacy shared store; no longer read or
+                                    # written by memory_* tools and not
+                                    # migrated - session memory lives under
+                                    # each session (see below). Move a note you
+                                    # still need by hand.
   sessions/
     <session-id>.json               # Full session state (history, STM, YaRN, billing)
     <session-id>/
       memory/
-        session_progress.md         # Checkpoint written before trim events
+        session_progress.json       # Checkpoint written before trim events
         <key>.json                  # Session-level key-value pairs (private)
       tool_results/                 # Large tool results spilled to disk
 
@@ -695,14 +697,14 @@ The memory system isn't just infrastructure - it's actively used by agents throu
 2. The walk drops oldest messages until the array reaches `CONTEXT_TRIM_TARGET` of that budget - see [Trim Target](#trim-target)
 3. Dropped messages are compressed via YaRN into a summary
 4. The summary is folded into the last user message so the AI knows what was dropped
-5. A progress checkpoint is written to the session's own memory directory (`sessions/<session-id>/memory/session_progress.md`)
+5. A progress checkpoint is written to the session's own memory store (`sessions/<session-id>/memory/session_progress.json`)
 
 ### After Context Recovery
 
 The recovery injection tells the agent:
 1. Check LTM entries already in the dynamic userContext
 2. Use `recall_sessions` to search past sessions for specific information
-3. Retrieve the `session_progress` checkpoint for task state
+3. Retrieve the `session_progress` checkpoint with `memory_retrieve` for task state
 4. Use git log and todo state to understand current progress
 5. **Do NOT** read handoff documentation (which would waste the newly freed context space)
 

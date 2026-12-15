@@ -10,7 +10,7 @@ use Carp qw(croak);
 use CLIO::Core::Logger qw(log_debug);
 use CLIO::Util::PathResolver;
 use File::Spec;
-use Fcntl qw(:flock SEEK_SET);
+use Fcntl qw(:flock :DEFAULT SEEK_SET);
 use Time::HiRes qw(time);
 use CLIO::Util::JSON qw(encode_json decode_json encode_json_pretty);
 
@@ -46,6 +46,9 @@ Arguments:
 - %options: Optional parameters
   - timeout: Maximum seconds to wait for lock (default: 0 = no wait)
   - force: Force remove stale locks (default: false)
+  - sessions_dir: Directory holding the lock file. Defaults to the current
+    project's sessions directory. Maintenance passes the directory it is
+    sweeping so a lock is acquired where the session actually lives.
 
 Returns: Lock object on success, undef on failure
 
@@ -56,7 +59,9 @@ sub acquire {
     
     croak "Session ID required for locking" unless $session_id;
     
-    my $lock_file = _get_lock_file($session_id);
+    my $lock_file = $options{sessions_dir}
+        ? File::Spec->catfile($options{sessions_dir}, "$session_id.lock")
+        : _get_lock_file($session_id);
     my $timeout = $options{timeout} // 0;
     my $force = $options{force} // 0;
     
@@ -76,10 +81,17 @@ sub acquire {
     
     while (1) {
         # Try to open lock file exclusively
-        if (open $fh, '>', $lock_file) {
+        # Open without truncating. Opening with '>' clears the previous
+        # owner's metadata before the flock attempt, so a concurrent reader
+        # can see an empty file and conclude nobody holds the lock. The
+        # file is reset only after the lock is ours.
+        if (sysopen($fh, $lock_file, O_RDWR | O_CREAT, 0600)) {
             # Try to get exclusive lock
             if (flock($fh, LOCK_EX | LOCK_NB)) {
                 log_debug('SessionLock', "Lock acquired successfully");
+
+                truncate($fh, 0);
+                seek($fh, 0, SEEK_SET);
                 
                 # Write lock metadata
                 my $lock_info = {
