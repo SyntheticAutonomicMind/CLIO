@@ -25,7 +25,7 @@ use lib "$FindBin::Bin/../../lib";
 # 1. Exact match (fast path, no normalization)
 # 2. Case-insensitive match with optional leading org/ segment strip
 #
-# This is the same normalization pattern used in _lookup_static_model.
+# This is the same normalization pattern the capability lookup uses.
 
 use Test::More;
 

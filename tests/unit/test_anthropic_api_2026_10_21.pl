@@ -205,7 +205,7 @@ sub build_body {
 
 {
     my $def = CLIO::Providers::get_provider('anthropic');
-    is($def->{default_model}, 'claude-sonnet-5-5',
+    is($def->{model}, 'claude-sonnet-5-5',
         'Anthropic provider default model is the current Sonnet');
 }
 

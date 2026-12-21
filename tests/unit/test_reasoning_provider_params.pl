@@ -1,7 +1,7 @@
 #!/usr/bin/env perl
 # SPDX-License-Identifier: GPL-3.0-only
 # Regression test for reasoning parameter injection across all providers.
-# Uses the data-driven reasoning_schema from provider-defaults.json
+# Uses the data-driven reasoning_schema from the provider registry
 # (propagated via build_endpoint_config) to verify that each provider
 # receives the correct param format and value mapping.
 
@@ -38,7 +38,7 @@ my $am = bless {
 
 # Stub _get_reasoning_mode to return the correct mode per model family.
 # This mirrors what ModelCapabilitiesManager would return from
-# provider-defaults.json / models.json.
+# the provider registry.
 no warnings 'redefine';
 *CLIO::Core::APIManager::_get_reasoning_mode = sub {
     my ($self, $model) = @_;

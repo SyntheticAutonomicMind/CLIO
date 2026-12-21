@@ -1832,7 +1832,7 @@ sub adapt_request_for_endpoint {
     # Handles all provider-specific thinking formats (OpenAI/DeepSeek/NVIDIA
     # effort, OpenRouter nested, MiniMax think_object, Z.AI mixed) without
     # per-provider if-blocks. The reasoning_schema is propagated from
-    # provider-defaults.json by build_endpoint_config(). See
+    # the provider registry by build_endpoint_config(). See
     # _inject_reasoning_params() for the full dispatch.
     $self->_inject_reasoning_params($payload, $endpoint_config);
 
@@ -1870,7 +1870,7 @@ sub adapt_request_for_endpoint {
     # servers: the field is dropped when the chat template declares no
     # thinking tags, and the reasoning-budget sampler stays IDLE (pure
     # passthrough) when reasoning never starts. LM Studio has no control
-    # endpoint, so the provider-defaults.json reasoning_control flag
+    # endpoint, so the registry's reasoning_control flag
     # gates this alongside exposes_props.
     if ($endpoint_config->{exposes_props} && $endpoint_config->{reasoning_control}
         && !$payload->{reasoning_control}
@@ -1911,7 +1911,7 @@ sub adapt_request_for_endpoint {
 Data-driven reasoning parameter injection.
 
 Reads reasoning_schema from endpoint_config (propagated from
-provider-defaults.json via build_endpoint_config) and injects the
+the provider registry via build_endpoint_config) and injects the
 appropriate thinking/reasoning parameters into $payload.
 
 Schema modes:
@@ -2382,17 +2382,17 @@ sub get_model_capabilities {
         eval {
             require CLIO::Providers;
             my $pdef = CLIO::Providers::get_provider($mcm_provider);
-            # Use MCM for: static maps, native APIs, custom capability
-            # fetchers, OR any apikey-based provider (the latter covers
-            # OpenAI, OpenRouter, Vercel, Ollama Cloud, OrcaRouter, and
-            # KiloCode — all of which expose an OpenAI-compatible /v1/models
-            # endpoint that MCM's _fetch_openai_compatible_capabilities
-            # queries for per-model context windows). Without this, these
-            # providers skip MCM entirely and fall back to the generic
-            # provider-level default (e.g. 128K), causing premature trimming
-            # on models with larger windows (e.g. Vercel poolside/laguna-s-2.1
-            # at 262K).
-            $use_mcm = ($pdef && ($pdef->{capability_map} || $pdef->{native_api} || $pdef->{capability_fetcher} || ($pdef->{requires_auth} && $pdef->{requires_auth} eq 'apikey'))) ? 1 : 0;
+            # Use MCM for: native APIs, providers with a dedicated
+            # capability fetcher, local inference servers, OR any
+            # apikey-based provider (the latter covers OpenAI, OpenRouter,
+            # Vercel, Ollama Cloud, OrcaRouter, and KiloCode — all of
+            # which expose an OpenAI-compatible /v1/models endpoint that
+            # MCM's _fetch_openai_compatible_capabilities queries for
+            # per-model context windows). Without this, these providers
+            # skip MCM entirely and fall back to the generic provider-level
+            # default (e.g. 128K), causing premature trimming on models
+            # with larger windows (e.g. Vercel poolside/laguna-s-2.1 at 262K).
+            $use_mcm = ($pdef && ($pdef->{native_api} || $pdef->{capability_fetcher} || $pdef->{local_inference} || ($pdef->{requires_auth} && $pdef->{requires_auth} eq 'apikey'))) ? 1 : 0;
         };
     }
 

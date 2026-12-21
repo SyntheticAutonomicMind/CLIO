@@ -84,7 +84,7 @@ authority - read them, do not infer from the module name.
 | `lib/CLIO/Compat/` | Compatibility layers (Terminal, HTTP) |
 | `lib/CLIO/Util/` | Utilities (PathResolver, TextSanitizer, JSON, JSONRepair, YAML, ImageAttachment, ImageDisplay, ConfigPath, AtomicWrite, DisplayWidth, RateLimit, GitIgnore, AnthropicXMLParser, CABundle, Curl, InputHelpers, Proxy, UUID) |
 | `lib/CLIO/Spec/` | OpenSpec integration (Manager) |
-| `lib/CLIO/Core/model-data/` | Unified model capability JSON files (models.json, provider-defaults.json, heuristics.json, provider-mapping.json) |
+| `lib/CLIO/Core/model-data/` | `heuristics.json` - model-family patterns, the only collected model data |
 | `docs/` | User/dev documentation |
 | `skills/templates/` | AGENTS.md / instructions.md templates used by `/init` (also mirrored in `docs/templates/`) |
 | `skills/` | Shipped system-install skills (init, design, explain, etc.) loaded at runtime |
@@ -125,12 +125,9 @@ authority - read them, do not infer from the module name.
 - `lib/CLIO/Core/MessageHistory.pm` - Prose renderer for the dynamic user context block
 - `lib/CLIO/Core/ConversationManager.pm` - History loading + role-based tail walk + reasoning-content stripping
 - `lib/CLIO/Core/API/MessageValidator.pm` - `_role_based_tail_walk` (proactive/reactive trim); protects system_prompt, dynamic userContext, current user_input, tool_call/tool_result pairs
-- `lib/CLIO/Core/ModelDataLoader.pm` - Unified model capability data loader
-- `lib/CLIO/Core/ModelCapabilitiesManager.pm` - Model capability discovery + static maps
-- `lib/CLIO/Core/model-data/models.json` - Primary model capability database
-- `lib/CLIO/Core/model-data/provider-defaults.json` - Provider fallback defaults
-- `lib/CLIO/Core/model-data/heuristics.json` - Pattern-based fallback rules
-- `lib/CLIO/Core/model-data/provider-mapping.json` - Provider-to-model ID mappings
+- `lib/CLIO/Core/ModelDataLoader.pm` - Loads the family heuristics
+- `lib/CLIO/Core/ModelCapabilitiesManager.pm` - Model capability discovery (API first, family heuristics fill gaps)
+- `lib/CLIO/Core/model-data/heuristics.json` - Model-family patterns (the only collected model data)
 
 ## Image Support
 
@@ -487,23 +484,24 @@ If a fallback is genuinely unavoidable, fix at the source (normalize the respons
 
 Check these periodically when starting a session:
 
-### Model Capability Maps
+### Model Capability Data
 
-Static maps in `ModelCapabilitiesManager.pm` drift as providers add/remove models.
+The provider API is the source of truth. `ModelCapabilitiesManager` queries it
+first; the model-family heuristics in `lib/CLIO/Core/model-data/heuristics.json`
+fill only the fields the API did not report (an IDs-only listing, a network
+failure). There is no model database and no per-Model table.
 
-| Provider | Method | Last Updated |
-|----------|--------|-------------|
-| NVIDIA NIM | `_fetch_nvidia_capabilities` | 2026-09-09 |
-| Z.A.I | `_fetch_zai_capabilities` | 2026-09-09 |
-| MiniMax | `_fetch_minimax_capabilities` | 2026-09-09 |
-| DeepSeek | `_fetch_deepseek_capabilities` | 2026-09-09 |
+Two providers have no listing endpoint, so their documented lineup lives in the
+registry (`documented_models`): Z.AI and, for the offline fallback, Anthropic
+(`@ANTHROPIC_DOCUMENTED_MODELS`). IDs only - capabilities come from the
+heuristics / generation rules.
 
-**Update procedure:** Check provider model listing. Cross-reference with OpenRouter's `/api/v1/models`. Add new models with accurate `context_window` + `max_output_tokens`. Remove removed models. Update heuristic patterns. Verify all entries resolve:
-```bash
-perl -I./lib -e 'use CLIO::Core::ModelCapabilitiesManager; my $mcm = CLIO::Core::ModelCapabilitiesManager->new(); my $caps = $mcm->get_capabilities("nvidia", "deepseek-ai/deepseek-v4-flash"); print "ctx=$caps->{context_window} out=$caps->{max_output_tokens}\n";'
-```
+**When to update heuristics:** a user reports "-" for context/output on a model
+whose family no pattern covers, or a new model family appears. Add one
+family-level pattern, not a per-model row.
 
-**When to update:** User reports model showing "-" for context/output, new model family appears, or periodically (monthly).
+**When to check the documented lineups:** when the provider announces a new
+generation and `/api models` for it looks stale.
 
 ### Provider Defaults
 

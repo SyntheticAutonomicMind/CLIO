@@ -138,9 +138,8 @@ data path, not as adding a row to a table.
    `chat/completions` request themselves. PR-description claims are not evidence.
 2. **Capability metadata is real.** The feed must report context and output
    limits in fields CLIO reads. A provider that publishes its context length in
-   the output field produces a collapsed prompt budget, and a test that only
-   checks `provider-defaults.json` will not catch it - assert against resolved
-   capabilities, not the fallback file.
+   the output field produces a collapsed prompt budget, and asserting on a
+   registry field will not catch it - assert against resolved capabilities.
 3. **Published retention policy.** The provider states what it keeps and for how
    long. If it cannot say, that goes in the docs so users can decide with their
    eyes open.
@@ -161,9 +160,10 @@ not a problem; undisclosed affiliation is a reason to close.
 The registry lives in `lib/CLIO/Providers.pm` (not `lib/CLIO/Core/Providers.pm`).
 
 1. Add the entry to `%PROVIDERS` with `third_party_gateway` set explicitly
-2. Add `reasoning_schema` and context/output limits to
-   `lib/CLIO/Core/model-data/provider-defaults.json`
-3. Add a `model_id_format` entry to `lib/CLIO/Core/model-data/provider-mapping.json`
+2. Set `reasoning_schema` on the entry (one of the `$REASONING_*` schemas
+   defined above `%PROVIDERS`) and `max_context_tokens` for the fallback window
+3. If the provider has no model-listing endpoint, set `documented_models` to the
+   documented lineup (IDs only)
 4. Set `route_timeout => 1` if requests traverse an intermediate hop
 5. Set `url_detection_patterns` so a pasted base URL auto-detects the provider
 6. Update the provider count in README.md (2 places), AGENTS.md,

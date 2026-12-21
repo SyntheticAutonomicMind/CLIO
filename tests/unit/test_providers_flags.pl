@@ -83,20 +83,23 @@ for my $name (@LOCAL_NAMES) {
         "default_context_window($name) == DEFAULT_LOCAL_CONTEXT_WINDOW");
 }
 for my $name (@CLOUD_NAMES) {
-    # anthropic (200000), minimax (1000000), openrouter (200000),
-    # cheaperinference (400000), cheapaimodel (500000),
-    # standardcompute (200000), synap (65536) and uberllm (200000) ship explicit
-    # max_context_tokens in provider-defaults.json, which override the
-    # DEFAULT_CONTEXT_WINDOW (128000) fallback. Every other cloud provider
-    # falls back to the constant.
+    # Providers that declare max_context_tokens in the registry use it;
+    # every other cloud provider falls back to DEFAULT_CONTEXT_WINDOW
+    # (128000). The registry is the only source - there is no JSON overlay.
     my $expected = ($name eq 'anthropic')        ? 1000000
                 : ($name eq 'minimax')          ? 1000000
+                : ($name eq 'minimax_token')    ? 1000000
                 : ($name eq 'openrouter')       ? 200000
                 : ($name eq 'cheaperinference') ? 400000
                 : ($name eq 'cheapaimodel')     ? 500000
                 : ($name eq 'standardcompute')  ? 200000
                 : ($name eq 'synap')            ? 65536
                 : ($name eq 'uberllm')          ? 200000
+                : ($name eq 'vercel')           ? 256000
+                : ($name eq 'zai')              ? 200000
+                : ($name eq 'zai_coding')       ? 200000
+                : ($name eq 'deepseek')         ? 1048576
+                : ($name eq 'google')           ? 1048576
                 :                                 DEFAULT_CONTEXT_WINDOW();
     is(default_context_window($name), $expected,
         "default_context_window($name) == $expected");
@@ -184,18 +187,12 @@ for my $name (@CLOUD_NAMES) {
     my %EXPECTED_FETCHER = (
         'anthropic'      => 'anthropic',
         'google'         => 'google',
-        'nvidia'         => 'nvidia',
-        'zai'            => 'zai',
-        'zai_coding'     => 'zai',
-        'minimax'        => 'minimax',
-        'minimax_token'  => 'minimax',
-        'deepseek'       => 'deepseek',
         'github_copilot' => 'github_copilot',
         # Local llama.cpp-compatible servers share the llama_cpp fetcher:
-        # SAM is a llama.cpp fork, LM Studio exposes /props.
-        'llama.cpp'            => 'llama_cpp',
-        'lmstudio'       => 'llama_cpp',
+        # LM Studio exposes /props, gufo reports /props in llama.cpp shape.
         'llama.cpp'      => 'llama_cpp',
+        'lmstudio'       => 'llama_cpp',
+        'gufo'           => 'llama_cpp',
     );
     for my $name (sort keys %EXPECTED_FETCHER) {
         is(capability_fetcher($name), $EXPECTED_FETCHER{$name},
@@ -203,8 +200,9 @@ for my $name (@CLOUD_NAMES) {
     }
 
     # Providers without a dedicated fetcher return undef so the caller
-    # can fall back to the generic OpenAI-compatible path.
-    for my $name (qw(openai ollama_cloud openrouter orca kilo hyper opper cheaperinference cheapaimodel standardcompute synap uberllm)) {
+    # falls back to the generic OpenAI-compatible path (and the family
+    # heuristics fill whatever the listing leaves out).
+    for my $name (qw(openai ollama_cloud openrouter orca kilo hyper opper cheaperinference cheapaimodel standardcompute synap uberllm deepseek nvidia zai zai_coding minimax minimax_token)) {
         is(capability_fetcher($name), undef,
             "$name has no dedicated fetcher -> undef (caller falls back)");
     }

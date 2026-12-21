@@ -114,10 +114,91 @@ without updating the documentation fails the suite.
 #   - chat_endpoint_suffix: Path to append to api_base for chat (if not already in api_base)
 #   - slow_api: Flag for local inference providers requiring longer HTTP timeouts (cloud: 300s, route-based: 300s, slow_api: 900s)
 #   - third_party_gateway: Flag for providers that route to models authored by other labs; CLIO discloses the data path to the user
+#
+# Reasoning control schemas. How a provider receives thinking/effort
+# control; APIManager::_inject_reasoning_params dispatches on {mode}:
+#   disabled     - never send reasoning params
+#   native       - handled by the provider's native API module
+#   effort       - top-level string (reasoning_effort)
+#   nested       - nested object (OpenRouter reasoning:{enabled,effort})
+#   think_object - thinking:{type,...} object (MiniMax)
+#   mixed        - thinking:{type} plus a top-level effort (Z.AI)
+# These were in lib/CLIO/Core/model-data/provider-defaults.json before that
+# file was removed; they are endpoint configuration, so they live with the
+# endpoint definition.
+
+my $REASONING_DISABLED = { mode => 'disabled' };
+
+my $REASONING_NATIVE = { mode => 'native' };
+
+my $REASONING_EFFORT = {
+    mode => 'effort',
+    param => 'reasoning_effort',
+    values => [qw(low medium high)],
+    default_effort => 'medium',
+};
+
+my $REASONING_EFFORT_DEEPSEEK = {
+    %$REASONING_EFFORT,
+    delete_stream_options => 1,
+};
+
+# gufo accepts one provider-neutral scale and clamps per model. off_value
+# is the value that turns thinking off; without it "thinking off" would
+# leave the server's own default (on) in place.
+my $REASONING_EFFORT_GUFO = {
+    mode => 'effort',
+    param => 'reasoning_effort',
+    values => [qw(none minimal low medium high xhigh max)],
+    default_effort => 'medium',
+    off_value => 'none',
+};
+
+my $REASONING_NESTED = {
+    mode => 'nested',
+    param => 'reasoning',
+    effort_field => 'effort',
+    enabled_field => 'enabled',
+    values => [qw(low medium high max)],
+    default_effort => 'medium',
+    invalid_effort_default => 'high',
+};
+
+my $REASONING_NESTED_VERCEL = {
+    %$REASONING_NESTED,
+    values => [qw(low medium high xhigh)],
+    default_effort => 'high',
+};
+
+my $REASONING_THINK_OBJECT = {
+    mode => 'think_object',
+    think_param => 'thinking',
+    budget_param => 'budget_tokens',
+    budget_map => { low => 2000, medium => 4000, high => 8000 },
+    default_effort => 'high',
+    default_budget => 8000,
+    disabled_type => 'disabled',
+    max_tokens_rename => 'max_completion_tokens',
+    reasoning_split => 1,
+    message_transform => 'minimax',
+};
+
+my $REASONING_MIXED_ZAI = {
+    mode => 'mixed',
+    think_param => 'thinking',
+    think_value => { type => 'enabled' },
+    effort_param => 'reasoning_effort',
+    values => [qw(max xhigh high medium low minimal none)],
+    value_map => { xhigh => 'max', turbo => 'high' },
+    default_effort => 'high',
+    delete_stream_options => 1,
+    coding_plan_peak => 1,
+};
 
 my %PROVIDERS = (
     github_copilot => {
         name => 'GitHub Copilot',
+        reasoning_schema => $REASONING_EFFORT,
         api_base => 'https://api.githubcopilot.com',
         model => 'claude-sonnet-4.6',  # Default fallback - copilot_models fetches dynamic list at startup
         requires_auth => 'copilot',
@@ -151,6 +232,7 @@ my %PROVIDERS = (
     
     openai => {
         name => 'OpenAI',
+        reasoning_schema => $REASONING_EFFORT,
         api_base => 'https://api.openai.com/v1/chat/completions',
         model => 'gpt-4.1',
         requires_auth => 'apikey',
@@ -173,6 +255,7 @@ my %PROVIDERS = (
     
     deepseek => {
         name => 'DeepSeek',
+        reasoning_schema => $REASONING_EFFORT_DEEPSEEK,
         api_base => 'https://api.deepseek.com/v1',
         model => 'deepseek-v4-pro',
         requires_auth => 'apikey',
@@ -182,13 +265,6 @@ my %PROVIDERS = (
         supports_reasoning => 1,
         max_context_tokens => 1048576,
         max_output_tokens => 32768,
-        capability_map => 1,
-        static_models => 1,
-        # DeepSeek's /v1/models endpoint doesn't return full capability
-        # metadata; the MCM static map is authoritative. Flagged so
-        # /api models display can pull from MCM instead.
-        lacks_models_metadata => 1,
-        capability_fetcher => 'deepseek',
         # DeepSeek's on-disk KV cache is automatic; the supports_cache_control
         # flag tells APIManager not to strip cache_control fields.
         supports_cache_control => 1,
@@ -219,6 +295,10 @@ my %PROVIDERS = (
         third_party_gateway => 0,
         supports_tools => 1,
         supports_streaming => 1,
+        reasoning_schema => $REASONING_DISABLED,
+        # Arm CLIO's in-flight reasoning abort (POST
+        # /v1/chat/completions/control). See exposes_props below.
+        reasoning_control => 1,
         slow_api => 1,  # Local inference is significantly slower than cloud APIs
         # CachyLLama SSD cache (which required llama_user_id for per-session
         # isolation) has been deprecated; the server now handles prompt cache
@@ -250,6 +330,7 @@ my %PROVIDERS = (
 
     lmstudio => {
         name => 'LM Studio',
+        reasoning_schema => $REASONING_DISABLED,
         api_base => 'http://localhost:1234/v1/chat/completions',
         model => 'local-model',
         requires_auth => 'none',
@@ -272,6 +353,7 @@ my %PROVIDERS = (
     
     gufo => {
         name => 'gufo (Local)',
+        reasoning_schema => $REASONING_EFFORT_GUFO,
         api_base => 'http://localhost:8080/v1/chat/completions',
         model => 'local-model',
         requires_auth => 'none',
@@ -296,13 +378,14 @@ my %PROVIDERS = (
             # presets when a request omits sampling values, and an explicit
             # CLIO value would override them. gufo maps reasoning_effort
             # natively, so requires_no_reasoning (a llama.cpp workaround) must
-            # stay off here and the reasoning_schema in provider-defaults.json
+            # stay off here and the reasoning_schema on the provider entry
             # drives injection.
         },
     },
 
     ollama_cloud => {
         name => 'Ollama Cloud',
+        reasoning_schema => $REASONING_DISABLED,
         api_base => 'https://ollama.com/v1/chat/completions',
         model => 'gemma4:31b',
         requires_auth => 'apikey',
@@ -320,8 +403,10 @@ my %PROVIDERS = (
     
     openrouter => {
         name => 'OpenRouter',
+        reasoning_schema => $REASONING_NESTED,
         api_base => 'https://openrouter.ai/api/v1/chat/completions',
         model => 'meta-llama/llama-3.1-405b-instruct',
+        max_context_tokens => 200000,
         requires_auth => 'apikey',
         third_party_gateway => 1,
         supports_tools => 1,
@@ -338,14 +423,16 @@ my %PROVIDERS = (
             openrouter => 1,
             # OpenRouter uses its own `reasoning: {enabled, effort}` param,
             # not OpenAI's `reasoning_effort`. The reasoning_schema
-            # (mode=nested) in provider-defaults.json drives injection.
+            # (mode=nested) on the provider entry drives injection.
         },
     },
     
     vercel => {
         name => 'Vercel AI Gateway',
+        reasoning_schema => $REASONING_NESTED_VERCEL,
         api_base => 'https://ai-gateway.vercel.sh/v1',
         model => 'poolside/laguna-s-2.1',
+        max_context_tokens => 256000,
         requires_auth => 'apikey',
         third_party_gateway => 1,
         supports_tools => 1,
@@ -360,12 +447,13 @@ my %PROVIDERS = (
             supports_tools => 1,
             # Vercel AI Gateway uses OpenAI Responses API-style reasoning object
             # (reasoning: {effort, max_tokens, enabled, exclude}) for Chat Completions.
-            # The nested reasoning_schema in provider-defaults.json drives param injection.
+            # The nested reasoning_schema on the provider entry drives param injection.
         },
     },
 
     orca => {
         name => 'OrcaRouter',
+        reasoning_schema => $REASONING_EFFORT,
         api_base => 'https://api.orcarouter.ai/v1/chat/completions',
         model => 'orcarouter/free',  # Auto-routing free model
         requires_auth => 'apikey',
@@ -382,12 +470,13 @@ my %PROVIDERS = (
             supports_tools => 1,
             # OrcaRouter is OpenAI-compatible but routes to upstreams
             # with different reasoning formats. The reasoning_schema
-            # (mode=effort) in provider-defaults.json governs injection.
+            # (mode=effort) in reasoning_schema governs injection.
         },
     },
 
     kilo => {
         name => 'KiloCode',
+        reasoning_schema => $REASONING_EFFORT,
         api_base => 'https://api.kilo.ai/api/gateway/chat/completions',
         model => 'kilo-auto/free',  # Auto-rotating free model
         requires_auth => 'apikey',
@@ -406,6 +495,7 @@ my %PROVIDERS = (
 
     opper => {
         name => 'Opper',
+        reasoning_schema => $REASONING_DISABLED,
         api_base => 'https://api.opper.ai/v3/compat/chat/completions',
         model => 'claude-sonnet-4-6',
         requires_auth => 'apikey',
@@ -427,8 +517,10 @@ my %PROVIDERS = (
 
     cheaperinference => {
         name => 'Cheaper Inference',
+        reasoning_schema => $REASONING_DISABLED,
         api_base => 'https://api.cheaperinference.com/v1/chat/completions',
         model => 'gpt-5.4-mini',
+        max_context_tokens => 400000,
         requires_auth => 'apikey',
         third_party_gateway => 1,
         supports_tools => 1,
@@ -447,8 +539,10 @@ my %PROVIDERS = (
 
     cheapaimodel => {
         name => 'cheapaimodel',
+        reasoning_schema => $REASONING_DISABLED,
         api_base => 'https://api.cheapaimodel.ai/v1/chat/completions',
         model => 'deepseek-v4-1-flash',
+        max_context_tokens => 500000,
         requires_auth => 'apikey',
         third_party_gateway => 1,
         supports_tools => 1,
@@ -467,8 +561,10 @@ my %PROVIDERS = (
 
     standardcompute => {
         name => 'Standard Compute',
+        reasoning_schema => $REASONING_DISABLED,
         api_base => 'https://api.stdcmpt.com/v1/chat/completions',
         model => 'StandardCompute',
+        max_context_tokens => 200000,
         requires_auth => 'apikey',
         third_party_gateway => 1,
         supports_tools => 1,
@@ -490,8 +586,10 @@ my %PROVIDERS = (
     # MartLLM (formerly UberLLM): the id stays 'uberllm' because it is the saved config value and the model-id prefix.
     uberllm => {
         name => 'MartLLM',
+        reasoning_schema => $REASONING_DISABLED,
         api_base => 'https://api.martllm.com/v1/chat/completions',
         model => 'deepseek/deepseek-v4-flash',
+        max_context_tokens => 200000,
         requires_auth => 'apikey',
         third_party_gateway => 1,
         supports_tools => 1,
@@ -510,8 +608,10 @@ my %PROVIDERS = (
 
     synap => {
         name => 'Synap by Linkrra',
+        reasoning_schema => $REASONING_DISABLED,
         api_base => 'https://synap402.com/v1/chat/completions',
         model => 'gpt-oss-20b',
+        max_context_tokens => 65536,
         requires_auth => 'apikey',
         third_party_gateway => 1,
         public_models => 1,  # Discovery is public; inference still requires auth/payment.
@@ -539,6 +639,7 @@ my %PROVIDERS = (
 
     google => {
         name => 'Google Gemini',
+        reasoning_schema => $REASONING_NATIVE,
         api_base => 'https://generativelanguage.googleapis.com/v1beta',
         model => 'gemini-2.5-flash',
         requires_auth => 'apikey',
@@ -562,12 +663,13 @@ my %PROVIDERS = (
             # Google's Gemini handles thinking via its own native API
             # (temperature settings + thought tokens), not via OpenAI's
             # `reasoning_effort`. The reasoning_schema (mode=native) in
-            # provider-defaults.json skips OpenAI-compat injection.
+            # schema (mode=disabled) skips OpenAI-compat injection.
         },
     },
     
     hyper => {
         name => 'Charm Hyper',
+        reasoning_schema => $REASONING_EFFORT,
         api_base => 'https://hyper.charm.land/v1/chat/completions',
         model => 'deepseek-v4-pro',
         requires_auth => 'apikey',
@@ -588,6 +690,7 @@ my %PROVIDERS = (
 
     minimax => {
         name => 'MiniMax',
+        reasoning_schema => $REASONING_THINK_OBJECT,
         api_base => 'https://api.minimax.io/v1/chat/completions',
         model => 'MiniMax-M3',
         requires_auth => 'apikey',
@@ -598,7 +701,6 @@ my %PROVIDERS = (
         supports_vision => 1,
         max_context_tokens => 1000000,
         max_output_tokens => 131072,
-        capability_map => 1,
         # MiniMax exposes a /v1/token_plan/quota endpoint for the
         # Token Plan variant. /billing surfaces a hint to use it.
         has_quota_api => 1,
@@ -607,11 +709,10 @@ my %PROVIDERS = (
         # class. Centralising here removes the old
         # `provider =~ /^minimax/i` check.
         quota_handler => 'minimax',
-        # MiniMax's /v1/models response lacks capability metadata.
-        # The MCM static map is authoritative. Flagged so /api models
-        # display can pull from MCM instead.
+        # MiniMax's /v1/models response lists IDs only - no context, no
+        # output limit - so /api models asks MCM (family heuristics) for
+        # the missing columns.
         lacks_models_metadata => 1,
-        capability_fetcher => 'minimax',
         # MiniMax reasoning_mode is decided per-model by the M3 vs M2.x
         # name pattern (M3 adaptive, M2.x enabled). The M3 vs M2.x split
         # is a model-family property, not a provider-level default.
@@ -631,6 +732,7 @@ my %PROVIDERS = (
 
     minimax_token => {
         name => 'MiniMax Token Plan',
+        reasoning_schema => $REASONING_THINK_OBJECT,
         api_base => 'https://api.minimax.io/v1/chat/completions',
         model => 'MiniMax-M3',
         requires_auth => 'apikey',
@@ -641,14 +743,12 @@ my %PROVIDERS = (
         supports_vision => 1,
         max_context_tokens => 1000000,
         max_output_tokens => 131072,
-        capability_map => 1,
         has_quota_api => 1,
         # Token Plan shares the minimax quota handler (same /v1/token_plan/usage
         # endpoint). The dispatch field on this entry points at the same
         # handler so the UI doesn't need a second method.
         quota_handler => 'minimax',
         lacks_models_metadata => 1,
-        capability_fetcher => 'minimax',  # Token Plan uses the same fetcher as the standard provider
         endpoint => {
             path_suffix => '',
             temperature_range => [0.0, 2.0],
@@ -660,6 +760,7 @@ my %PROVIDERS = (
     
     zai => {
         name => 'Z.AI (Chat)',
+        reasoning_schema => $REASONING_MIXED_ZAI,
         api_base => 'https://api.z.ai/api/paas/v4',
         model => 'glm-5.1',
         requires_auth => 'apikey',
@@ -670,9 +771,19 @@ my %PROVIDERS = (
         supports_vision => 1,
         max_context_tokens => 200000,
         max_output_tokens => 131072,
-        capability_map => 1,
-        static_models => 1,
-        capability_fetcher => 'zai',
+        # Z.AI publishes no model-listing endpoint: docs.z.ai and their
+        # OpenAPI spec (docs.z.ai/openapi.json) define /chat/completions
+        # and the other APIs but no /models path. This is the documented
+        # lineup for /api models; capabilities come from the glm-*
+        # family heuristics in heuristics.json.
+        documented_models => [qw(
+            glm-5.4 glm-5.3 glm-5.3-flash glm-5.3-flashx glm-5.3-flashx-legal
+            glm-5.2 glm-5-turbo glm-5.1 glm-5 glm-4.7 glm-4.7-flash
+            glm-4.7-flashx glm-4.6 glm-4.5 glm-4.5-x glm-4.5-air glm-4.5-airx
+            glm-4.5-flash glm-4-32b-0414-128k glm-5v-turbo glm-4.6v
+            glm-4.6v-flash glm-4.6v-flashx glm-4.5v glm-ocr
+        )],
+        lacks_models_metadata => 1,
         default_reasoning_mode => 'enabled',  # GLM uses thinking: {type} thinking mode (enabled by default)
         endpoint => {
             path_suffix => '/chat/completions',
@@ -689,6 +800,7 @@ my %PROVIDERS = (
 
     zai_coding => {
         name => 'Z.AI (Coding)',
+        reasoning_schema => $REASONING_MIXED_ZAI,
         api_base => 'https://api.z.ai/api/coding/paas/v4',
         model => 'glm-5.1',
         requires_auth => 'apikey',
@@ -699,9 +811,14 @@ my %PROVIDERS = (
         supports_vision => 1,
         max_context_tokens => 200000,
         max_output_tokens => 131072,
-        capability_map => 1,
-        static_models => 1,
-        capability_fetcher => 'zai',  # Coding plan uses same fetcher
+        documented_models => [qw(
+            glm-5.4 glm-5.3 glm-5.3-flash glm-5.3-flashx glm-5.3-flashx-legal
+            glm-5.2 glm-5-turbo glm-5.1 glm-5 glm-4.7 glm-4.7-flash
+            glm-4.7-flashx glm-4.6 glm-4.5 glm-4.5-x glm-4.5-air glm-4.5-airx
+            glm-4.5-flash glm-4-32b-0414-128k glm-5v-turbo glm-4.6v
+            glm-4.6v-flash glm-4.6v-flashx glm-4.5v glm-ocr
+        )],
+        lacks_models_metadata => 1,
         endpoint => {
             path_suffix => '/chat/completions',
             temperature_range => [0.0, 1.0],
@@ -716,6 +833,7 @@ my %PROVIDERS = (
 
     anthropic => {
         name => 'Anthropic',
+        reasoning_schema => $REASONING_NATIVE,
         api_base => 'https://api.anthropic.com/v1/messages',
         model => 'claude-sonnet-5-5',
         requires_auth => 'apikey',
@@ -748,7 +866,7 @@ my %PROVIDERS = (
             anthropic => 1,
             # Anthropic handles thinking via its own `thinking: {type}`
             # param (native API). The reasoning_schema (mode=native) in
-            # provider-defaults.json governs this.
+            # the reasoning_schema on the provider entry governs this.
             auth_header => 'x-api-key',
             auth_value_format => '{api_key}',
             # No static 'anthropic-version' here. The version depends on
@@ -763,6 +881,7 @@ my %PROVIDERS = (
     
     nvidia => {
         name => 'NVIDIA NIM',
+        reasoning_schema => $REASONING_EFFORT,
         api_base => 'https://integrate.api.nvidia.com/v1',
         model => 'nvidia/nemotron-3-ultra-550b-a55b',
         requires_auth => 'apikey',
@@ -777,7 +896,6 @@ my %PROVIDERS = (
         # ModelCapabilitiesManager is the source of truth. Flagged so
         # /api models display can pull from MCM.
         lacks_models_metadata => 1,
-        capability_fetcher => 'nvidia',
         endpoint => {
             path_suffix => '/chat/completions',
             temperature_range => [0.0, 2.0],
@@ -811,69 +929,7 @@ sub get_provider {
     # Return copy so caller can't modify the registry
     my %provider = %{$PROVIDERS{$name}};
     
-    # Merge JSON defaults if available
-    my $json_defaults = _get_json_provider_defaults($name);
-    if ($json_defaults) {
-        # JSON defaults take precedence for overlapping keys
-        %provider = (%provider, %$json_defaults);
-    }
-    
     return \%provider;
-}
-
-=head2 _get_json_provider_defaults
-
-Load provider defaults from JSON file (cached).
-
-Reads provider-defaults.json (which contains reasoning_schema and other
-defaults for each provider) without requiring ModelDataLoader. This
-is a lightweight loader for the specific file we need.
-
-Arguments:
-  $name - Provider key
-
-Returns: Hashref of provider defaults, or undef if not found.
-
-=cut
-
-my $_json_provider_defaults_cache;
-sub _get_json_provider_defaults {
-    my ($name) = @_;
-    return unless $name;
-
-    unless ($_json_provider_defaults_cache) {
-        eval {
-            require File::Spec;
-
-            # The model-data directory sits next to Providers.pm in lib/CLIO/Core/.
-            # $INC{'CLIO/Providers.pm'} may be relative (in dev) or absolute
-            # (in production). Use Cwd::abs_path to canonicalize.
-            require Cwd;
-            my $this_file = $INC{'CLIO/Providers.pm'};
-            $this_file = Cwd::abs_path($this_file) if $this_file && !File::Spec->file_name_is_absolute($this_file);
-            $this_file //= 'CLIO/Providers.pm';
-            # After s{...$}{}, $module_dir is the directory containing
-            # Providers.pm - i.e. lib/CLIO/. Append Core/model-data directly.
-            my $module_dir = $this_file;
-            $module_dir =~ s{/Providers\.pm$}{};
-            my $json_file = File::Spec->catfile($module_dir, 'Core', 'model-data', 'provider-defaults.json');
-            return unless -f $json_file;
-
-            require CLIO::Util::JSON;
-            open my $jf, '<:encoding(UTF-8)', $json_file or return;
-            local $/;
-            my $raw = <$jf>;
-            close $jf;
-
-            my $data = CLIO::Util::JSON::decode_json($raw);
-            $_json_provider_defaults_cache = $data->{providers} || {};
-        };
-        if ($@) {
-            $_json_provider_defaults_cache = {};
-        }
-    }
-
-    return $_json_provider_defaults_cache->{$name};
 }
 
 =head2 list_providers
@@ -1043,30 +1099,14 @@ sub build_endpoint_config {
         $endpoint->{supports_cache_control} = 1;
     }
 
-    # JSON provider defaults (provider-defaults.json) propagate the
-    # data-driven knobs APIManager consumes:
-    #   reasoning_schema  - reasoning parameter injection dispatch
-    #   exposes_props     - llama.cpp/LM Studio family flag; gates
-    #                       reasoning_control arming
-    #   reasoning_control - arm in-flight reasoning budget control
-    # Endpoint config wins for keys it already defines; JSON fills gaps.
-    # Look up by the resolved name: custom aliases (e.g. 'nimo' ->
-    # 'llama.cpp') are not keys in provider-defaults.json, so querying
-    # the alias silently returned nothing and the alias lost the
-    # reasoning schema, exposes_props, sampling defaults and
-    # reasoning_control the base provider defines.
-    my $json_defaults = _get_json_provider_defaults($resolved_name);
-    if (!$endpoint->{reasoning_schema} && $json_defaults && $json_defaults->{reasoning_schema}) {
-        $endpoint->{reasoning_schema} = $json_defaults->{reasoning_schema};
+    # Reasoning schema, /props flag, and in-flight reasoning control are
+    # endpoint configuration declared on the provider entry. Propagate
+    # them into the endpoint config APIManager consumes.
+    if ($provider) {
+        $endpoint->{reasoning_schema}   //= $provider->{reasoning_schema};
+        $endpoint->{exposes_props}      //= $provider->{exposes_props};
+        $endpoint->{reasoning_control}  //= $provider->{reasoning_control};
     }
-    $endpoint->{exposes_props} = 1
-        if !$endpoint->{exposes_props}
-        && (($provider && $provider->{exposes_props}) || ($json_defaults && $json_defaults->{exposes_props}));
-    if (!$endpoint->{sampling_defaults} && $json_defaults && $json_defaults->{sampling_defaults}) {
-        $endpoint->{sampling_defaults} = $json_defaults->{sampling_defaults};
-    }
-    $endpoint->{reasoning_control} = 1
-        if !$endpoint->{reasoning_control} && $json_defaults && $json_defaults->{reasoning_control};
 
     # Add dynamic auth
     $endpoint->{auth_header} = 'Authorization';
@@ -1270,7 +1310,7 @@ is bounded by host RAM. Everything else gets DEFAULT_CONTEXT_WINDOW.
 Previously implemented as a ternary on a hardcoded regex list in
 MessageValidator.pm and APIManager.pm's _extract_model_capabilities.
 
-Now uses the unified JSON model data via ModelDataLoader, with
+Now reads the provider's C<max_context_tokens> from the registry, with
 CLIO::Core::Defaults constants as fallback.
 
 Arguments:
@@ -1282,13 +1322,17 @@ Returns: integer token count
 
 sub default_context_window {
     my ($provider_name) = @_;
-    
-    # Try JSON defaults first
-    my $json_defaults = _get_json_provider_defaults($provider_name);
-    if ($json_defaults && $json_defaults->{max_context_tokens}) {
-        return $json_defaults->{max_context_tokens};
+
+    # The registry declares the fallback window for every built-in
+    # provider. Resolve custom aliases first so an alias over a provider
+    # with an explicit window inherits it.
+    my $p = get_provider($provider_name);
+    if (!$p) {
+        my $base = resolve_custom_provider($provider_name);
+        $p = get_provider($base) if defined $base;
     }
-    
+    return $p->{max_context_tokens} if $p && $p->{max_context_tokens};
+
     # Fallback to constants
     require CLIO::Core::Defaults;
     if (is_local_inference($provider_name)) {

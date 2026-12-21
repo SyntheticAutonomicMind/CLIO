@@ -135,45 +135,36 @@ ok(
 );
 
 # ============================================================================
-# Defaults match the registry (no drift between Providers.pm and the
-# provider-defaults.json fallback used when the live feed is unavailable)
+# Defaults come from the provider registry (the only source of provider
+# configuration - there is no provider-defaults.json overlay)
 # ============================================================================
-SKIP: {
-    my $defaults_path = "$FindBin::Bin/../../lib/CLIO/Core/model-data/provider-defaults.json";
-    skip 'provider-defaults.json not found', 5 unless -f $defaults_path;
+{
+    require CLIO::Providers;
+    my $synap = CLIO::Providers::get_provider('synap');
 
-    require CLIO::Util::JSON;
-    my $raw = do {
-        open my $fh, '<:encoding(UTF-8)', $defaults_path
-            or die "Cannot read $defaults_path: $!";
-        local $/;
-        <$fh>;
-    };
-    my $data = CLIO::Util::JSON::decode_json($raw);
-    my $root = $data->{providers} || $data;
-    my $synap = $root->{synap};
+    ok($synap, 'synap is in the provider registry');
+    is($synap->{model}, 'gpt-oss-20b',
+       'registry default model is gpt-oss-20b');
+    is($synap->{max_context_tokens}, 65536,
+       'registry context matches the published gpt-oss-20b context');
 
-    ok($synap, 'provider-defaults.json has a synap entry');
-    is($synap && $synap->{default_model}, 'gpt-oss-20b',
-       'provider-defaults default_model matches the registry default');
-    is($synap && $synap->{max_context_tokens}, 65536,
-       'provider-defaults context matches the published gpt-oss-20b context');
-
-    # The output reserve must leave room for the prompt. When
-    # max_output_tokens equals the context window, compute_prompt_budget()
-    # floors at 1000 tokens, which is smaller than the system prompt, so
-    # proactive trimming stops working for every session on this provider.
-    ok($synap && defined $synap->{max_output_tokens}
-              && $synap->{max_output_tokens} < $synap->{max_context_tokens},
-       'provider-defaults output limit is strictly below the context window');
-
+    # The output reserve must leave room for the prompt. When the registry
+    # declares a reserve it must be below the context window; when it does
+    # not, the resolved capability falls back to DEFAULT_MAX_OUTPUT_TOKENS.
+    # Either way compute_prompt_budget() must not floor at 1000 tokens,
+    # which is smaller than the system prompt and stops proactive trimming.
+    require CLIO::Core::Defaults;
     require CLIO::Memory::TokenEstimator;
+    my $out = $synap->{max_output_tokens}
+        // CLIO::Core::Defaults::DEFAULT_MAX_OUTPUT_TOKENS();
+    cmp_ok($out, '<', $synap->{max_context_tokens},
+       'output reserve is strictly below the context window');
     my $budget = CLIO::Memory::TokenEstimator::compute_prompt_budget({
         max_context_window_tokens => $synap->{max_context_tokens},
-        max_output_tokens         => $synap->{max_output_tokens},
+        max_output_tokens         => $out,
     });
     cmp_ok($budget, '>', 1000,
-       'provider-defaults leave a prompt budget above the 1000-token floor');
+       'registry defaults leave a prompt budget above the 1000-token floor');
 }
 
 # ============================================================================
@@ -225,7 +216,7 @@ require CLIO::Core::ModelCapabilitiesManager;
     ok(!exists $captured_headers->{Authorization}, 'Public MCM omits the Authorization header');
 
     # The live feed publishes max_completion_tokens == context_length. This
-    # is the value that reaches the runtime for synap (provider-defaults.json
+    # is the value that reaches the runtime for synap (the registry
     # is not consulted on this path), so assert on the resolved capabilities
     # after the same sanitizer get_capabilities() applies on every return.
     is($caps->{max_output_tokens}, 65536,

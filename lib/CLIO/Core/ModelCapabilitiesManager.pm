@@ -186,12 +186,53 @@ sub get_capabilities {
     my $capabilities = $self->_fetch_provider_capabilities($provider, $model, $api_base);
     
     if ($capabilities) {
-        # Post-process: ensure reasoning_mode is populated
+        # Post-process: fill what the API did not report from the family
+        # heuristics, then resolve the reasoning mode and clamp limits.
+        $self->_fill_caps_from_heuristics($capabilities, $provider, $model);
         $self->_ensure_reasoning_mode($capabilities, $provider, $model);
         $self->_sanitize_token_limits($capabilities);
         $self->_set_cached($cache_key, $capabilities);
     }
     
+    return $capabilities;
+}
+
+=head2 _fill_caps_from_heuristics($capabilities, $provider, $model)
+
+Fill capability fields the provider API did not report from the family
+heuristics (heuristics.json).
+
+The API is the source of truth. A field the API reported - including an
+explicit 0 - is never touched. Only fields the API left unknown (undef or
+missing) are filled, so an IDs-only listing (NVIDIA NIM, MiniMax) still
+gets sane limits from the model family, and an API that reports a field
+keeps winning.
+
+=cut
+
+sub _fill_caps_from_heuristics {
+    my ($self, $capabilities, $provider, $model) = @_;
+    return $capabilities unless ref($capabilities) eq 'HASH' && $model;
+
+    my $loader = $self->_model_data_loader();
+    return $capabilities unless $loader;
+    my $h = $loader->match_heuristics($model);
+    return $capabilities unless $h;
+
+    my @filled;
+    for my $field (qw(context_window max_output_tokens supports_tools
+                      supports_vision supports_reasoning)) {
+        next if defined $capabilities->{$field};
+        next unless defined $h->{$field};
+        $capabilities->{$field} = $h->{$field};
+        push @filled, $field;
+    }
+    if (@filled) {
+        $capabilities->{max_prompt_tokens} //= $capabilities->{context_window};
+        log_debug('ModelCapabilitiesManager', sprintf(
+            "Heuristics filled %s for %s:%s", join(', ', @filled), $provider, $model));
+    }
+
     return $capabilities;
 }
 
@@ -765,15 +806,14 @@ sub _fetch_provider_capabilities {
     # custom aliases based on them): the live server is the primary source
     # for the runtime context window and for what the loaded model can do.
     # /props reports the context the server was started with (n_ctx),
-    # modalities.vision and chat_template_caps.supports_tools. The static
-    # model database (JSON family entry, then heuristics) fills in the
-    # model-family facts neither endpoint reports: supports_reasoning,
-    # architecture, max_output_tokens.
+    # modalities.vision and chat_template_caps.supports_tools. The family
+    # heuristics fill in the model-family facts neither endpoint reports:
+    # supports_reasoning, architecture, max_output_tokens.
     #
-    # The two sources are merged, not chosen between: a model missing from
-    # the database still gets the server's vision/tools/context, and a
-    # database hit still gets the server's vision/tools/context (the JSON
-    # entry describes the model family, not this server's configuration).
+    # The two sources are merged, not chosen between: a model the heuristics
+    # do not recognize still gets the server's vision/tools/context, and a
+    # heuristic hit still gets the server's vision/tools/context (the
+    # pattern describes the model family, not this server's configuration).
     if ($is_local) {
         my $props_data = $effective_api_base
             ? $self->_query_llama_props_data($effective_api_base)
@@ -784,15 +824,11 @@ sub _fetch_provider_capabilities {
                       || $props_data->{n_ctx};
         }
 
-        my $model_caps;
-        if ($loader) {
-            $model_caps = $loader->get_model_capabilities_by_provider($base_provider, $model)
-                || $loader->match_heuristics($model);
-        }
+        my $model_caps = $loader ? $loader->match_heuristics($model) : undef;
 
         if ($props_data || $model_caps) {
             my $caps = $model_caps
-                ? $self->_build_caps_from_json($model_caps, $base_provider, $model)
+                ? $self->_build_caps_from_heuristics($model_caps, $base_provider, $model)
                 : {
                     provider             => $base_provider,
                     model                => $model,
@@ -849,14 +885,11 @@ sub _fetch_provider_capabilities {
     }
 
     # For all other providers: the API is the source of truth. Try the
-    # live API first, fall back to the static JSON database only if the
-    # API is unavailable or doesn't know the model. This ensures we get
-    # live context windows, supported_parameters, and tool/vision support
-    # that may differ from the static JSON (e.g. OpenRouter laguna-s-2.1
-    # has 1M context at runtime, not the 128K in the JSON database).
-    # Static JSON data may be stale or provider-specific (e.g. a model
-    # family entry lists providers: ["llama.cpp"] but the same model may
-    # be available via OpenRouter with a different context window).
+    # live API first and fall back to the family heuristics only when the
+    # API is unavailable or leaves fields out. This ensures we get live
+    # context windows, supported_parameters, and tool/vision support that
+    # may differ from the model family (e.g. OpenRouter laguna-s-2.1 has
+    # 1M context at runtime, not the 128K the family pattern carries).
 
     # 1. Dedicated provider fetcher (Anthropic, Google, DeepSeek, NVIDIA,
     #    MiniMax, Z.A.I, GitHub Copilot). These have native API endpoints
@@ -885,15 +918,16 @@ sub _fetch_provider_capabilities {
         }
     }
 
-    # 1b. Anthropic static table. The live /v1/models fetch fails in two
-    # common situations - no credential available yet (fresh config, WIF
-    # not exchanged) and Anthropic-compatible proxies that don't implement
-    # /v1/models. The docs table beats the JSON fallback because it knows
-    # the current lineup (1M context / 128K output on 4.6+).
+    # 1b. Anthropic generation rules. The live /v1/models fetch fails in
+    # two common situations - no credential available yet (fresh config,
+    # WIF not exchanged) and Anthropic-compatible proxies that don't
+    # implement /v1/models. The generation rules know the current lineup
+    # (1M context / 128K output on 4.6+) and the effort/sampling rules the
+    # list endpoint does not report.
     if ($base_provider eq 'anthropic') {
         my $profile = $self->anthropic_model_profile($model);
         if ($profile) {
-            log_debug('ModelCapabilitiesManager', "Anthropic static table hit for ${model}");
+            log_debug('ModelCapabilitiesManager', "Anthropic generation rules hit for ${model}");
             my $caps = {
                 provider                   => $base_provider,
                 model                      => $model,
@@ -919,7 +953,7 @@ sub _fetch_provider_capabilities {
                 parameters                 => undef,
                 capabilities               => [],
                 size_bytes                 => undef,
-                raw                        => { source => 'static_table' },
+                raw                        => { source => 'generation_rules' },
             };
             # Fable/Mythos 5 cannot disable adaptive thinking. The profile
             # carries the mode; the requires flag lives in its own helper so
@@ -950,24 +984,15 @@ sub _fetch_provider_capabilities {
         }
     }
 
-    # 3. JSON loader fallback (static database). Used when the API fetch
-    #    failed (network error, no auth, model not on the API) to provide
-    #    a best-effort guess so the session can still proceed.
-    if ($loader) {
-        my $json_caps = $loader->get_model_capabilities_by_provider($base_provider, $model);
-        if ($json_caps) {
-            log_debug('ModelCapabilitiesManager', "JSON loader fallback hit for ${provider}:${model}");
-            return $self->_build_caps_from_json($json_caps, $base_provider, $model);
-        }
-    }
-
-    # 4. Heuristics (last resort). Pattern-based inference for model
-    #    names that aren't in any database or API response.
+    # 3. Family heuristics. The only collected model data CLIO keeps: used
+    #    when the API fetch failed (network error, no auth, model not in the
+    #    listing) or the listing is IDs only, so the session still has sane
+    #    limits to plan against.
     if ($loader) {
         my $heuristic_caps = $loader->match_heuristics($model);
         if ($heuristic_caps) {
             log_debug('ModelCapabilitiesManager', "Heuristic fallback for ${provider}:${model}");
-            return $self->_build_caps_from_json($heuristic_caps, $provider, $model);
+            return $self->_build_caps_from_heuristics($heuristic_caps, $provider, $model);
         }
     }
 
@@ -975,12 +1000,12 @@ sub _fetch_provider_capabilities {
     return undef;
 }
 
-=head2 _build_caps_from_json
+=head2 _build_caps_from_heuristics
 
-Build full capabilities hash from JSON loader data.
+Build full capabilities hash from a family heuristics match.
 
 Arguments:
-- $json_caps: Capabilities hash from ModelDataLoader
+- $heuristic_caps: Capabilities hash from ModelDataLoader::match_heuristics
 - $provider: Provider name
 - $model: Original model ID
 
@@ -989,27 +1014,27 @@ Returns:
 
 =cut
 
-sub _build_caps_from_json {
-    my ($self, $json_caps, $provider, $model) = @_;
+sub _build_caps_from_heuristics {
+    my ($self, $heuristic_caps, $provider, $model) = @_;
     
     return {
         provider              => $provider,
         model                 => $model,
-        context_window        => $json_caps->{context_window},
-        max_prompt_tokens     => $json_caps->{max_prompt_tokens} || $json_caps->{context_window},
-        max_output_tokens     => $json_caps->{max_output_tokens},
-        supports_tools        => $json_caps->{supports_tools} ? 1 : 0,
-        supports_streaming    => $json_caps->{supports_streaming} ? 1 : 0,
-        supports_vision       => $json_caps->{supports_vision} ? 1 : 0,
-        supports_reasoning    => $json_caps->{supports_reasoning} ? 1 : 0,
-        reasoning_mode        => $json_caps->{reasoning_mode},
+        context_window        => $heuristic_caps->{context_window},
+        max_prompt_tokens     => $heuristic_caps->{max_prompt_tokens} || $heuristic_caps->{context_window},
+        max_output_tokens     => $heuristic_caps->{max_output_tokens},
+        supports_tools        => $heuristic_caps->{supports_tools} ? 1 : 0,
+        supports_streaming    => $heuristic_caps->{supports_streaming} ? 1 : 0,
+        supports_vision       => $heuristic_caps->{supports_vision} ? 1 : 0,
+        supports_reasoning    => $heuristic_caps->{supports_reasoning} ? 1 : 0,
+        reasoning_mode        => $heuristic_caps->{reasoning_mode},
         embeddings_dimension  => undef,
-        architecture          => $json_caps->{architecture},
+        architecture          => $heuristic_caps->{architecture},
         quantization          => undef,
         parameters            => undef,
         capabilities          => [],
         size_bytes            => undef,
-        raw                   => $json_caps,
+        raw                   => $heuristic_caps,
     };
 }
 
@@ -1110,7 +1135,7 @@ Arguments:
 
 Returns:
 - Hashref with capability data, or undef when no credential resolves
-  (in which case the caller falls back to the static table)
+  (in which case the caller falls back to the generation rules)
 
 =cut
 
@@ -1438,9 +1463,9 @@ sub _anthropic_model_reasoning_mode {
     my ($self, $model) = @_;
     return undef unless defined $model && length $model;
 
-    # Exact/static table first: it carries the documented mode for every
-    # current model and survives aliases that don't contain a family token
-    # (for example a proxy deployment named after a project).
+    # The generation rules know the documented mode for every current
+    # model and survive aliases that don't contain a family token (for
+    # example a proxy deployment named after a project).
     my $profile = $self->anthropic_model_profile($model);
     return $profile->{reasoning_mode} if $profile && $profile->{reasoning_mode};
 
@@ -1500,53 +1525,51 @@ sub _anthropic_requires_adaptive {
     return 0;
 }
 
-# Static capability table for the Claude API lineup. Used when the live
-# /v1/models fetch is unavailable (no key yet, proxy without the endpoint,
-# offline) and as the authority for parameters the list endpoint does not
-# report - sampling support, effort range and the default effort level.
+# Claude profiles. The generation rules in anthropic_model_profile() cover
+# the lineup: they infer context window, output ceiling, thinking mode,
+# sampling support and effort range from the model name, so a newly shipped
+# snapshot gets sane limits without a table entry. Only deltas that the
+# rules cannot express live here.
 #
 # Sources: platform.claude.com models overview (context/output), effort
 # levels table, and the 2026-10-21 migration guide (sampling removal).
-# Keep this table in sync when Anthropic ships a new generation.
 #
-# sampling    - 1: temperature/top_p/top_k accepted on 2023-06-01
-#               0: model only accepts defaults (Claude 4.7 and later)
-# efforts     - output_config.effort levels the model accepts, lowest to
-#               highest; undef when the model predates the parameter.
-#               The sets differ: Opus 4.6 and Sonnet 4.6 take max but not
-#               xhigh, while 4.7+ take both.
+# sampling       - 1: temperature/top_p/top_k accepted on 2023-06-01
+#                  0: model only accepts defaults (Claude 4.7 and later)
+# efforts        - output_config.effort levels the model accepts, lowest to
+#                  highest; undef when the model predates the parameter.
+#                  The sets differ: Opus 4.6 and Sonnet 4.6 take max but
+#                  not xhigh, while 4.7+ take both.
 # default_effort - the API default when effort is omitted
 my $EFFORTS_FULL = [qw(low medium high xhigh max)];
 my $EFFORTS_NO_XHIGH = [qw(low medium high max)];
 
-my %ANTHROPIC_MODEL_TABLE = (
-    'claude-fable-5-2'  => { context_window => 1_000_000, max_output_tokens => 131_072, reasoning_mode => 'adaptive', sampling => 0, efforts => $EFFORTS_FULL, default_effort => 'high' },
-    'claude-fable-5-1'  => { context_window => 1_000_000, max_output_tokens => 131_072, reasoning_mode => 'adaptive', sampling => 0, efforts => $EFFORTS_FULL, default_effort => 'high' },
-    'claude-fable-5'    => { context_window => 1_000_000, max_output_tokens => 131_072, reasoning_mode => 'adaptive', sampling => 0, efforts => $EFFORTS_FULL, default_effort => 'high' },
-    'claude-mythos-5-2' => { context_window => 1_000_000, max_output_tokens => 131_072, reasoning_mode => 'adaptive', sampling => 0, efforts => $EFFORTS_FULL, default_effort => 'high' },
-    'claude-mythos-5-1' => { context_window => 1_000_000, max_output_tokens => 131_072, reasoning_mode => 'adaptive', sampling => 0, efforts => $EFFORTS_FULL, default_effort => 'high' },
-    'claude-mythos-5'   => { context_window => 1_000_000, max_output_tokens => 131_072, reasoning_mode => 'adaptive', sampling => 0, efforts => $EFFORTS_FULL, default_effort => 'high' },
-    'claude-opus-5-5'   => { context_window => 1_000_000, max_output_tokens => 131_072, reasoning_mode => 'adaptive', sampling => 0, efforts => $EFFORTS_FULL, default_effort => 'medium' },
-    'claude-opus-5'     => { context_window => 1_000_000, max_output_tokens => 131_072, reasoning_mode => 'adaptive', sampling => 0, efforts => $EFFORTS_FULL, default_effort => 'high' },
-    'claude-opus-4-8'   => { context_window => 1_000_000, max_output_tokens => 131_072, reasoning_mode => 'adaptive', sampling => 0, efforts => $EFFORTS_FULL, default_effort => 'high' },
-    'claude-opus-4-7'   => { context_window => 1_000_000, max_output_tokens => 131_072, reasoning_mode => 'adaptive', sampling => 0, efforts => $EFFORTS_FULL, default_effort => 'high' },
-    'claude-opus-4-6'   => { context_window => 1_000_000, max_output_tokens => 131_072, reasoning_mode => 'adaptive', sampling => 1, efforts => $EFFORTS_NO_XHIGH, default_effort => 'high' },
-    'claude-opus-4-5'   => { context_window =>   200_000, max_output_tokens =>  64_000, reasoning_mode => 'enabled',  sampling => 1, efforts => undef, default_effort => undef },
-    'claude-opus-4-1'   => { context_window =>   200_000, max_output_tokens =>  32_000, reasoning_mode => 'enabled',  sampling => 1, efforts => undef, default_effort => undef },
-    'claude-opus-4'     => { context_window =>   200_000, max_output_tokens =>  32_000, reasoning_mode => 'enabled',  sampling => 1, efforts => undef, default_effort => undef },
-    'claude-sonnet-5-5' => { context_window => 1_000_000, max_output_tokens => 131_072, reasoning_mode => 'adaptive', sampling => 0, efforts => $EFFORTS_FULL, default_effort => 'high' },
-    'claude-sonnet-5'   => { context_window => 1_000_000, max_output_tokens => 131_072, reasoning_mode => 'adaptive', sampling => 0, efforts => $EFFORTS_FULL, default_effort => 'high' },
-    'claude-sonnet-4-6' => { context_window => 1_000_000, max_output_tokens => 131_072, reasoning_mode => 'adaptive', sampling => 1, efforts => $EFFORTS_NO_XHIGH, default_effort => 'high' },
-    'claude-sonnet-4-5' => { context_window =>   200_000, max_output_tokens =>  64_000, reasoning_mode => 'enabled',  sampling => 1, efforts => undef, default_effort => undef },
-    'claude-haiku-5-5'  => { context_window => 1_000_000, max_output_tokens => 131_072, reasoning_mode => 'adaptive', sampling => 0, efforts => $EFFORTS_FULL, default_effort => 'medium' },
-    'claude-haiku-4-5'  => { context_window =>   200_000, max_output_tokens =>  64_000, reasoning_mode => 'enabled',  sampling => 1, efforts => undef, default_effort => undef },
-    'claude-3-7-sonnet' => { context_window =>   200_000, max_output_tokens =>  64_000, reasoning_mode => 'enabled',  sampling => 1, efforts => undef, default_effort => undef },
+# Per-model deltas from the generation rules. Keep this list tiny: a row
+# here is a fact the rules get wrong.
+my %ANTHROPIC_PROFILE_OVERRIDES = (
+    # Both report a "medium" default effort instead of the 5-series "high".
+    'claude-opus-5-5'  => { default_effort => 'medium' },
+    'claude-haiku-5-5' => { default_effort => 'medium' },
+);
+
+# Documented Claude model IDs, newest first, grouped by family, for the
+# offline /api models fallback (no credential, proxy without /v1/models,
+# network failure). IDs only - the profile for each comes from the
+# generation rules, so a model added to this list needs no capability row.
+my @ANTHROPIC_DOCUMENTED_MODELS = qw(
+    claude-fable-5-2 claude-fable-5-1 claude-fable-5
+    claude-mythos-5-2 claude-mythos-5-1 claude-mythos-5
+    claude-opus-5-5 claude-opus-5 claude-opus-4-8 claude-opus-4-7
+    claude-opus-4-6 claude-opus-4-5 claude-opus-4-1 claude-opus-4
+    claude-sonnet-5-5 claude-sonnet-5 claude-sonnet-4-6 claude-sonnet-4-5
+    claude-haiku-5-5 claude-haiku-4-5
+    claude-3-7-sonnet
 );
 
 =head2 _normalize_anthropic_model (Internal)
 
-Reduce a model identifier to the bare Claude API name so the static table
-and the generation heuristics can match it.
+Reduce a model identifier to the bare Claude API name so the generation
+rules can match it.
 
 Handles:
   anthropic/claude-sonnet-5-5          (OpenRouter-style prefix)
@@ -1582,66 +1605,22 @@ sub _normalize_anthropic_model {
 
 =head2 anthropic_model_ids
 
-Return the static Claude model IDs, newest first, grouped by family in
-lineup order (fable, mythos, opus, sonnet, haiku). Used as the offline
+Return the documented Claude model IDs, newest first, grouped by family
+in lineup order (fable, mythos, opus, sonnet, haiku). Used as the offline
 fallback for C</api models> when the live C</v1/models> call is
 unavailable - no credential yet, a proxy without the endpoint, or a
-network failure - so the user still sees the current lineup.
+network failure - so the user still sees the current lineup. IDs only:
+each model's capabilities come from anthropic_model_profile.
 
 =cut
 
 sub anthropic_model_ids {
-    my ($self) = @_;
-
-    my @family_order = qw(fable mythos opus sonnet haiku);
-    my %family_rank  = map { $family_order[$_] => $_ } 0 .. $#family_order;
-
-    my @ids = keys %ANTHROPIC_MODEL_TABLE;
-    my %key = map { $_ => [ _anthropic_sort_key($_) ] } @ids;
-
-    return sort {
-        my ($ra, $pa) = @{ $key{$a} };
-        my ($rb, $pb) = @{ $key{$b} };
-        $ra <=> $rb
-            || _anthropic_version_desc($pa, $pb)
-            || $a cmp $b;
-    } @ids;
-}
-
-# Sort key for a static-table ID: family rank plus the numeric version
-# components, so "5-5" sorts above "5", which sorts above "4-8".
-sub _anthropic_sort_key {
-    my ($id) = @_;
-
-    my @family_order = qw(fable mythos opus sonnet haiku);
-    my %family_rank  = map { $family_order[$_] => $_ } 0 .. $#family_order;
-
-    if ($id =~ /^claude-([a-z]+)((?:-\d+)*)$/ && exists $family_rank{$1}) {
-        my ($family, $version) = ($1, $2);
-        my @parts = grep { length } split /-/, $version;
-        return ($family_rank{$family}, \@parts);
-    }
-
-    # Legacy names (claude-3-7-sonnet) sort after the modern families.
-    return (scalar(@family_order), []);
-}
-
-# Newest first: compare version components numerically, treating a
-# missing component as 0 so "5-5" precedes "5".
-sub _anthropic_version_desc {
-    my ($pa, $pb) = @_;
-
-    my $n = @$pa > @$pb ? scalar @$pa : scalar @$pb;
-    for my $i (0 .. $n - 1) {
-        my $delta = ($pb->[$i] // 0) <=> ($pa->[$i] // 0);
-        return $delta if $delta;
-    }
-    return 0;
+    return @ANTHROPIC_DOCUMENTED_MODELS;
 }
 
 =head2 anthropic_model_profile($model)
 
-Return the static profile for a Claude model:
+Return the generation profile for a Claude model:
 
   { context_window, max_output_tokens, reasoning_mode,
     sampling, efforts, default_effort }
@@ -1664,17 +1643,33 @@ sub anthropic_model_profile {
 
     my $m = $self->_normalize_anthropic_model($model);
     return undef unless defined $m;
-    return { %{ $ANTHROPIC_MODEL_TABLE{$m} } } if $ANTHROPIC_MODEL_TABLE{$m};
 
     # claude-mythos and any 5-series family are adaptive-only, 1M/128K.
     if ($m =~ /^claude-mythos/ || $m =~ /-(?:opus|sonnet|haiku|fable|mythos)-5(?:-|$)/) {
-        return {
+        my $profile = {
             context_window    => 1_000_000,
             max_output_tokens => 131_072,
             reasoning_mode    => 'adaptive',
             sampling          => 0,
             efforts           => $EFFORTS_FULL,
             default_effort    => 'high',
+        };
+        if (my $o = $ANTHROPIC_PROFILE_OVERRIDES{$m}) {
+            @{$profile}{keys %$o} = values %$o;
+        }
+        return $profile;
+    }
+
+    # Claude 3.7 Sonnet: the last pre-4 generation, 200K/64K, manual
+    # thinking, sampling accepted.
+    if ($m =~ /^claude-3-7-sonnet(?:-|$)/) {
+        return {
+            context_window    => 200_000,
+            max_output_tokens => 64_000,
+            reasoning_mode    => 'enabled',
+            sampling          => 1,
+            efforts           => undef,
+            default_effort    => undef,
         };
     }
 
@@ -1922,791 +1917,12 @@ sub _fetch_google_capabilities {
     return undef;
 }
 
-=head2 _fetch_nvidia_capabilities
-
-Fetch capabilities from NVIDIA NIM API.
-
-Arguments:
-- $model: Model identifier
-
-Returns:
-- Hashref with capability data
-
-=cut
-
-sub _fetch_nvidia_capabilities {
-    my ($self, $provider, $model) = @_;
-    
-    # NVIDIA NIM /v1/models returns only model IDs with no metadata.
-    # This static capability map provides context windows and output limits
-    # sourced from OpenRouter, build.nvidia.com specs, and model documentation.
-    # Keys use the full model ID as returned by the NIM API (e.g., "deepseek-ai/deepseek-v4-flash").
-    my %nvidia_models = (
-        # --- DeepSeek ---
-        'deepseek-ai/deepseek-v4-flash' => {
-            context_window => 1048576, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 1,
-        },
-        'deepseek-ai/deepseek-v4-pro' => {
-            context_window => 1048576, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 1,
-        },
-        'deepseek-ai/deepseek-coder-6.7b-instruct' => {
-            context_window => 16384, max_output_tokens => 8192,
-            supports_tools => 0, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        
-        # --- Google ---
-        'google/gemma-2-2b-it' => {
-            context_window => 8192, max_output_tokens => 8192,
-            supports_tools => 0, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        'google/gemma-3-4b-it' => {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 1, supports_reasoning => 0,
-        },
-        'google/gemma-3-12b-it' => {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 1, supports_reasoning => 0,
-        },
-        'google/gemma-3n-e2b-it' => {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 1, supports_reasoning => 0,
-        },
-        'google/gemma-4-31b-it' => {
-            context_window => 262144, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 1, supports_reasoning => 0,
-        },
-        'google/codegemma-7b' => {
-            context_window => 8192, max_output_tokens => 8192,
-            supports_tools => 0, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        'google/codegemma-1.1-7b' => {
-            context_window => 8192, max_output_tokens => 8192,
-            supports_tools => 0, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        
-        # --- IBM ---
-        'ibm/granite-3.0-8b-instruct' => {
-            context_window => 131072, max_output_tokens => 8192,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        'ibm/granite-34b-code-instruct' => {
-            context_window => 131072, max_output_tokens => 8192,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        
-        # --- Meta Llama ---
-        'meta/llama-3.1-8b-instruct' => {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        'meta/llama-3.1-70b-instruct' => {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        'meta/llama-3.2-1b-instruct' => {
-            context_window => 131072, max_output_tokens => 8192,
-            supports_tools => 0, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        'meta/llama-3.2-3b-instruct' => {
-            context_window => 131072, max_output_tokens => 8192,
-            supports_tools => 0, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        'meta/llama-3.2-11b-vision-instruct' => {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 1, supports_reasoning => 0,
-        },
-        'meta/llama-3.2-90b-vision-instruct' => {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 1, supports_reasoning => 0,
-        },
-        'meta/llama-3.3-70b-instruct' => {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        'meta/llama-4-maverick-17b-128e-instruct' => {
-            context_window => 1048576, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 1, supports_reasoning => 0,
-        },
-        'meta/codellama-70b' => {
-            context_window => 16384, max_output_tokens => 8192,
-            supports_tools => 0, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        
-        # --- Microsoft ---
-        'microsoft/phi-4-mini-instruct' => {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        'microsoft/phi-4-multimodal-instruct' => {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 1, supports_reasoning => 0,
-        },
-        'microsoft/phi-3.5-moe-instruct' => {
-            context_window => 32768, max_output_tokens => 8192,
-            supports_tools => 0, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        'microsoft/phi-3-vision-128k-instruct' => {
-            context_window => 131072, max_output_tokens => 8192,
-            supports_tools => 0, supports_streaming => 1, supports_vision => 1, supports_reasoning => 0,
-        },
-        
-        # --- MiniMax ---
-        'minimaxai/minimax-m2.7' => {
-            context_window => 1048576, max_output_tokens => 131072,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 1,
-        },
-        
-        # --- Mistral ---
-        'mistralai/mistral-large-3-675b-instruct-2512' => {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        'mistralai/mistral-small-4-119b-2603' => {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        'mistralai/mistral-medium-3.5-128b' => {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        'mistralai/mistral-nemotron' => {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        'mistralai/codestral-22b-instruct-v0.1' => {
-            context_window => 32768, max_output_tokens => 8192,
-            supports_tools => 0, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        'mistralai/ministral-14b-instruct-2512' => {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        'mistralai/mistral-7b-instruct-v0.3' => {
-            context_window => 32768, max_output_tokens => 8192,
-            supports_tools => 0, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        'mistralai/mixtral-8x22b-v0.1' => {
-            context_window => 65536, max_output_tokens => 8192,
-            supports_tools => 0, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        'mistralai/mixtral-8x7b-instruct-v0.1' => {
-            context_window => 32768, max_output_tokens => 8192,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        'nv-mistralai/mistral-nemo-12b-instruct' => {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        
-        # --- Moonshot ---
-        # Kimi K2.6: 256K context, 32K default output per platform.kimi.ai
-        # K2.6 quickstart docs (verified 2026-07-31). The docs explicitly
-        # state: "max_tokens - optional - The maximum number of tokens to
-        # generate for the chat completion. - int - Default to be 32k
-        # aka 32768". Kimi K3 (not in our static map yet) defaults to
-        # 131072 per platform.kimi.ai/docs/api/chat.
-        'moonshotai/kimi-k2.6' => {
-            context_window => 262144, max_output_tokens => 32768,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 1, supports_reasoning => 1,
-        },
-
-        # --- NVIDIA Nemotron ---
-        # Nemotron 3 Ultra/Super: 1M context, 32K output per docs.api.nvidia.com
-        # NIM API reference (verified 2026-07-31 via the OpenCode example
-        # config embedded in the docs, which sets "limit":{"output":32768}
-        # for both Ultra and Super). The modelcard itself only states the
-        # 1M context length for both input and output sections - the
-        # 32K value is the practical NIM service default.
-        'nvidia/nemotron-3-ultra-550b-a55b' => {
-            context_window => 1048576, max_output_tokens => 32768,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 1,
-        },
-        'nvidia/nemotron-3-super-120b-a12b' => {
-            context_window => 1048576, max_output_tokens => 32768,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 1,
-        },
-        'nvidia/nemotron-3-nano-30b-a3b' => {
-            context_window => 262144, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning' => {
-            context_window => 256000, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 1, supports_reasoning => 1,
-        },
-        'nvidia/nemotron-4-340b-instruct' => {
-            context_window => 131072, max_output_tokens => 8192,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        'nvidia/nemotron-mini-4b-instruct' => {
-            context_window => 131072, max_output_tokens => 8192,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        'nvidia/nemotron-nano-12b-v2-vl' => {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 1, supports_reasoning => 0,
-        },
-        'nvidia/nvidia-nemotron-nano-9b-v2' => {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 1,
-        },
-        
-        # --- NVIDIA Nemotron (Llama-derived) ---
-        'nvidia/llama-3.1-nemotron-ultra-253b-v1' => {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 1,
-        },
-        'nvidia/llama-3.3-nemotron-super-49b-v1.5' => {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 1,
-        },
-        'nvidia/llama-3.3-nemotron-super-49b-v1' => {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 1,
-        },
-        'nvidia/llama-3.1-nemotron-70b-instruct' => {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        'nvidia/llama-3.1-nemotron-51b-instruct' => {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        'nvidia/llama-3.1-nemotron-nano-8b-v1' => {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 1,
-        },
-        'nvidia/llama-3.1-nemotron-nano-vl-8b-v1' => {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 1, supports_reasoning => 1,
-        },
-        'nvidia/llama3-chatqa-1.5-70b' => {
-            context_window => 131072, max_output_tokens => 8192,
-            supports_tools => 0, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        'nvidia/mistral-nemo-minitron-8b-8k-instruct' => {
-            context_window => 8192, max_output_tokens => 8192,
-            supports_tools => 0, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        'nvidia/nemotron-nano-3-30b-a3b' => {
-            context_window => 262144, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        'nvidia/cosmos-reason2-8b' => {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 0, supports_streaming => 1, supports_vision => 1, supports_reasoning => 0,
-        },
-        
-        # --- OpenAI ---
-        'openai/gpt-oss-120b' => {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        'openai/gpt-oss-20b' => {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        
-        # --- Qwen ---
-        'qwen/qwen3-next-80b-a3b-instruct' => {
-            context_window => 262144, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 1,
-        },
-        'qwen/qwen3.5-122b-a10b' => {
-            context_window => 262144, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 1, supports_reasoning => 1,
-        },
-        'qwen/qwen3.5-397b-a17b' => {
-            context_window => 262144, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 1, supports_reasoning => 1,
-        },
-        
-        # --- Z.AI ---
-        'z-ai/glm-5.1' => {
-            context_window => 200000, max_output_tokens => 131072,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 1,
-        },
-        
-        # --- Bytedance ---
-        'bytedance/seed-oss-36b-instruct' => {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        
-        # --- StepFun ---
-        'stepfun-ai/step-3.5-flash' => {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        'stepfun-ai/step-3.7-flash' => {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        
-        # --- Writer ---
-        'writer/palmyra-creative-122b' => {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        'writer/palmyra-fin-70b-32k' => {
-            context_window => 32768, max_output_tokens => 8192,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        'writer/palmyra-med-70b' => {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        'writer/palmyra-med-70b-32k' => {
-            context_window => 32768, max_output_tokens => 8192,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        
-        # --- SarvamAI ---
-        'sarvamai/sarvam-m' => {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        
-        # --- 01.AI ---
-        '01-ai/yi-large' => {
-            context_window => 32768, max_output_tokens => 8192,
-            supports_tools => 0, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        
-        # --- Stockmark ---
-        'stockmark/stockmark-2-100b-instruct' => {
-            context_window => 32768, max_output_tokens => 8192,
-            supports_tools => 0, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-        
-        # --- Upstage ---
-        'upstage/solar-10.7b-instruct' => {
-            context_window => 32768, max_output_tokens => 8192,
-            supports_tools => 0, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        },
-    );
-    
-    # Case-insensitive lookup (handles "minimax/MiniMax-M3", casing
-    # differences between OpenRouter slugs and provider canonical ids,
-    # and org/ prefix stripping).
-    my $model_data = $self->_lookup_static_model(\%nvidia_models, $model, 'nvidia');
-
-    # If no exact match, try pattern-based heuristics for model families
-    if (!$model_data) {
-        $model_data = $self->_nvidia_model_heuristics($model);
-    }
-    
-    return undef unless $model_data;
-    
-    return {
-        provider              => 'nvidia',
-        model                 => $model,
-        context_window        => $model_data->{context_window},
-        max_prompt_tokens     => $model_data->{context_window},
-        max_output_tokens     => $model_data->{max_output_tokens},
-        supports_tools        => $model_data->{supports_tools},
-        supports_streaming    => $model_data->{supports_streaming},
-        supports_vision       => $model_data->{supports_vision},
-        supports_reasoning    => $model_data->{supports_reasoning},
-        embeddings_dimension  => undef,
-        architecture          => 'nvidia',
-        quantization          => undef,
-        parameters            => undef,
-        capabilities          => [],
-        size_bytes            => undef,
-        raw                   => $model_data,
-    };
-}
-
-=head2 _nvidia_model_heuristics (Internal)
-
-Pattern-based heuristics for NIM models not in the static map.
-Infers capabilities from model ID naming conventions.
-
-Arguments:
-- $model: Model identifier (may or may not have nvidia/ prefix)
-
-Returns:
-- Hashref with capability data, or undef if no pattern matches
-
-=cut
-
-sub _nvidia_model_heuristics {
-    my ($self, $model) = @_;
-    
-    # Strip nvidia/ prefix for pattern matching
-    my $base = $model;
-    $base =~ s{^nvidia/}{};
-    $base =~ s{^nv-}{};
-    
-    # --- Model family patterns (ordered by specificity) ---
-    
-    # DeepSeek V4: 1M context, reasoning
-    if ($base =~ m{deepseek.*v4}i) {
-        return {
-            context_window => 1048576, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 1,
-        };
-    }
-    
-    # DeepSeek V3.x: 128K context, reasoning
-    if ($base =~ m{deepseek.*v3}i) {
-        return {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 1,
-        };
-    }
-    
-    # DeepSeek R1: 128K context, reasoning
-    if ($base =~ m{deepseek.*r1}i) {
-        return {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 1,
-        };
-    }
-    
-    # Llama 4 Maverick: 1M context, vision
-    if ($base =~ m{llama-?4.*maverick}i) {
-        return {
-            context_window => 1048576, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 1, supports_reasoning => 0,
-        };
-    }
-    
-    # Llama 3.3: 128K context
-    if ($base =~ m{llama-?3[._]3}i) {
-        return {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        };
-    }
-    
-    # Llama 3.2 vision: 128K context, vision
-    if ($base =~ m{llama-?3[._]2.*vision}i) {
-        return {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 1, supports_reasoning => 0,
-        };
-    }
-    
-    # Llama 3.2 text: 128K context
-    if ($base =~ m{llama-?3[._]2}i) {
-        return {
-            context_window => 131072, max_output_tokens => 8192,
-            supports_tools => 0, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        };
-    }
-    
-    # Llama 3.1: 128K context
-    if ($base =~ m{llama-?3[._]1}i) {
-        return {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        };
-    }
-    
-    # Nemotron 3 Ultra/Super: 1M context, 32K output, reasoning
-    # (Updated 2026-07-31 from 16K to 32K per docs.api.nvidia.com NIM
-    # API reference - same source as the static map entries above.)
-    if ($base =~ m{nemotron-?3.*(ultra|super)}i) {
-        return {
-            context_window => 1048576, max_output_tokens => 32768,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 1,
-        };
-    }
-    
-    # Nemotron 3 Nano: 256K context
-    if ($base =~ m{nemotron-?3.*nano}i) {
-        return {
-            context_window => 262144, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        };
-    }
-    
-    # Nemotron Nano VL: 128K context, vision
-    if ($base =~ m{nemotron.*nano.*vl}i) {
-        return {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 1, supports_reasoning => 0,
-        };
-    }
-    
-    # Nemotron Nano: 128K context
-    if ($base =~ m{nemotron.*nano}i) {
-        return {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 1,
-        };
-    }
-    
-    # Nemotron 4: 128K context
-    if ($base =~ m{nemotron-?4}i) {
-        return {
-            context_window => 131072, max_output_tokens => 8192,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        };
-    }
-    
-    # Nemotron (generic): 128K context
-    if ($base =~ m{nemotron}i) {
-        return {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        };
-    }
-    
-    # Qwen 3.5: 256K context, reasoning
-    if ($base =~ m{qwen.*3[._]5}i) {
-        return {
-            context_window => 262144, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 1, supports_reasoning => 1,
-        };
-    }
-    
-    # Qwen 3: 256K context, reasoning
-    if ($base =~ m{qwen.*3}i) {
-        return {
-            context_window => 262144, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 1,
-        };
-    }
-    
-    # Mistral Large: 128K context
-    if ($base =~ m{mistral.*large}i) {
-        return {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        };
-    }
-    
-    # Mistral Small/Medium: 128K context
-    if ($base =~ m{mistral.*(small|medium)}i) {
-        return {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        };
-    }
-    
-    # Mixtral 8x22B: 64K context
-    if ($base =~ m{mixtral.*8x22}i) {
-        return {
-            context_window => 65536, max_output_tokens => 8192,
-            supports_tools => 0, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        };
-    }
-    
-    # Mixtral 8x7B: 32K context
-    if ($base =~ m{mixtral.*8x7}i) {
-        return {
-            context_window => 32768, max_output_tokens => 8192,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        };
-    }
-    
-    # Mistral 7B: 32K context
-    if ($base =~ m{mistral.*7b}i) {
-        return {
-            context_window => 32768, max_output_tokens => 8192,
-            supports_tools => 0, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        };
-    }
-    
-    # Gemma 4: 256K context, vision
-    if ($base =~ m{gemma-?4}i) {
-        return {
-            context_window => 262144, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 1, supports_reasoning => 0,
-        };
-    }
-    
-    # Gemma 3/3n: 128K context, vision
-    if ($base =~ m{gemma-?3}i) {
-        return {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 1, supports_reasoning => 0,
-        };
-    }
-    
-    # Gemma 2: 8K context
-    if ($base =~ m{gemma-?2}i) {
-        return {
-            context_window => 8192, max_output_tokens => 8192,
-            supports_tools => 0, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        };
-    }
-    
-    # Phi-4: 128K context
-    if ($base =~ m{phi-?4}i) {
-        return {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        };
-    }
-    
-    # Phi-3: 128K context
-    if ($base =~ m{phi-?3}i) {
-        return {
-            context_window => 131072, max_output_tokens => 8192,
-            supports_tools => 0, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        };
-    }
-    
-    # Granite: 128K context
-    if ($base =~ m{granite}i) {
-        return {
-            context_window => 131072, max_output_tokens => 8192,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        };
-    }
-    
-    # GLM-5: 200K context, reasoning
-    if ($base =~ m{glm-?5}i) {
-        return {
-            context_window => 200000, max_output_tokens => 131072,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 1,
-        };
-    }
-    
-    # GLM-4.x: 128K context
-    if ($base =~ m{glm-?4}i) {
-        return {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        };
-    }
-    
-    # Kimi K2: 256K context, 32K output, reasoning, vision
-    # quickstart docs, which state: "max_tokens - optional - ... -
-    # Default to be 32k aka 32768". (K2.6 is the model covered by our
-    # static map entry; the heuristic catches K2 family variants.)
-    if ($base =~ m{kimi.*k2}i) {
-        return {
-            context_window => 262144, max_output_tokens => 32768,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 1, supports_reasoning => 1,
-        };
-    }
-    
-    # MiniMax M2: 1M context, reasoning
-    if ($base =~ m{minimax.*m2}i) {
-        return {
-            context_window => 1048576, max_output_tokens => 131072,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 1,
-        };
-    }
-    
-    # Codestral: 32K context
-    if ($base =~ m{codestral}i) {
-        return {
-            context_window => 32768, max_output_tokens => 8192,
-            supports_tools => 0, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        };
-    }
-    
-    # NVIDIA Cosmos (vision models): 128K context, vision
-    if ($base =~ m{cosmos}i) {
-        return {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 0, supports_streaming => 1, supports_vision => 1, supports_reasoning => 0,
-        };
-    }
-    
-    # ChatQA: 128K context
-    if ($base =~ m{chatqa}i) {
-        return {
-            context_window => 131072, max_output_tokens => 8192,
-            supports_tools => 0, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        };
-    }
-    
-    # Mistral Nemo: 128K context
-    if ($base =~ m{mistral.*nemo}i) {
-        return {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        };
-    }
-    
-    # Ministral: 128K context
-    if ($base =~ m{ministral}i) {
-        return {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        };
-    }
-    
-    # StepFun: 128K context
-    if ($base =~ m{stepfun|step-}i) {
-        return {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        };
-    }
-    
-    # Writer Palmyra: 128K context (except 32k variants)
-    if ($base =~ m{palmyra.*32k}i) {
-        return {
-            context_window => 32768, max_output_tokens => 8192,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        };
-    }
-    if ($base =~ m{palmyra}i) {
-        return {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        };
-    }
-    
-    # Seed/Bytedance: 128K context
-    if ($base =~ m{seed-oss|bytedance}i) {
-        return {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        };
-    }
-    
-    # Sarvam: 128K context
-    if ($base =~ m{sarvam}i) {
-        return {
-            context_window => 131072, max_output_tokens => 16384,
-            supports_tools => 1, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        };
-    }
-    
-    # Yi: 32K context
-    if ($base =~ m{/yi-}i) {
-        return {
-            context_window => 32768, max_output_tokens => 8192,
-            supports_tools => 0, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        };
-    }
-    
-    # Solar/Upstage: 32K context
-    if ($base =~ m{solar|upstage}i) {
-        return {
-            context_window => 32768, max_output_tokens => 8192,
-            supports_tools => 0, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        };
-    }
-    
-    # Stockmark: 32K context
-    if ($base =~ m{stockmark}i) {
-        return {
-            context_window => 32768, max_output_tokens => 8192,
-            supports_tools => 0, supports_streaming => 1, supports_vision => 0, supports_reasoning => 0,
-        };
-    }
-    
-    # No pattern matched - return undef to use system defaults
-    return undef;
-}
-
 =head2 _find_model_in_list (Internal)
 
 Locate a model entry in a list of model hashes returned by an external
 API (e.g. /v1/models). Returns the matching hashref or undef.
 
-The match handles the same normalization cases as _lookup_static_model:
+The match handles the same normalization cases the capability lookup uses:
 exact, prefix-stripped, and case-insensitive. Server-returned model IDs
 may be canonical mixed-case ("MiniMax-M3") or include an org prefix
 ("minimax/MiniMax-M3"); the caller's model may be lowercase without
@@ -2788,351 +2004,6 @@ sub _find_model_in_list {
     }
 
     return undef;
-}
-
-=head2 _lookup_static_model (Internal)
-
-Case-insensitive lookup against a static capability map.
-
-Handles the common miss cases for model id strings pulled from
-providers: (1) the input may already include an org/ prefix that
-the static map strips (e.g. "minimax/MiniMax-M3"), (2) casing may
-differ because OpenRouter-style slugs are lowercase while some
-providers advertise canonical mixed-case ids.
-
-Arguments:
-    $map_ref  - Hashref of model data keyed by canonical model id.
-    $model    - Model identifier supplied by the caller.
-    @prefixes - Zero or more org/ prefixes to strip on retry
-                (e.g. "minimax", "minimaxai", "deepseek").
-
-Returns:
-    The matching hashref entry, or undef if no match is found.
-
-=cut
-
-sub _lookup_static_model {
-    my ($self, $map_ref, $model, @prefixes) = @_;
-
-    # Exact match first.
-    my $model_data = $map_ref->{$model};
-
-    # Strip any of the configured org/ prefixes and retry.
-    if (!$model_data && @prefixes) {
-        my $bare = $model;
-        for my $prefix (@prefixes) {
-            $bare =~ s{^\Q$prefix\E/}{};
-            last if $bare ne $model;
-        }
-        $model_data = $map_ref->{$bare} if $bare ne $model;
-    }
-
-    # Final fallback: case-insensitive match (with prefix stripped).
-    if (!$model_data) {
-        my $bare = $model;
-        for my $prefix (@prefixes) {
-            $bare =~ s{^\Q$prefix\E/}{};
-        }
-        my $lc_target = lc($bare);
-        for my $key (keys %$map_ref) {
-            if (lc($key) eq $lc_target) {
-                $model_data = $map_ref->{$key};
-                last;
-            }
-        }
-    }
-
-    return $model_data;
-}
-
-=head2 _fetch_zai_capabilities
-
-Fetch capabilities from Z.AI API.
-
-Arguments:
-- $model: Model identifier
-
-Returns:
-- Hashref with capability data
-
-=cut
-
-sub _fetch_zai_capabilities {
-    my ($self, $provider, $model) = @_;
-    
-    # Z.AI models static capability map (derived from their API docs)
-    # This could be extended to use their API endpoint if available
-    my %zai_models = (
-        # GLM-5 Series
-        'glm-5.1' => {
-            context_window => 200000,
-            max_output_tokens => 131072,
-            supports_tools => 1,
-            supports_streaming => 1,
-            supports_vision => 1,
-            supports_reasoning => 1,
-        },
-        'glm-5' => {
-            context_window => 200000,
-            max_output_tokens => 131072,
-            supports_tools => 1,
-            supports_streaming => 1,
-            supports_vision => 1,
-            supports_reasoning => 1,
-        },
-        'glm-5-turbo' => {
-            context_window => 200000,
-            max_output_tokens => 131072,
-            supports_tools => 1,
-            supports_streaming => 1,
-            supports_vision => 1,
-            supports_reasoning => 1,
-        },
-        # GLM-4.7 Series
-        'glm-4.7' => {
-            context_window => 200000,
-            max_output_tokens => 131072,
-            supports_tools => 1,
-            supports_streaming => 1,
-            supports_vision => 0,
-            supports_reasoning => 1,
-        },
-        'glm-4.7-flashx' => {
-            context_window => 200000,
-            max_output_tokens => 131072,
-            supports_tools => 1,
-            supports_streaming => 1,
-            supports_vision => 0,
-            supports_reasoning => 1,
-        },
-        'glm-4.7-flash' => {
-            context_window => 200000,
-            max_output_tokens => 131072,
-            supports_tools => 1,
-            supports_streaming => 1,
-            supports_vision => 0,
-            supports_reasoning => 1,
-        },
-        # Vision models
-        'glm-5v-turbo' => {
-            context_window => 200000,
-            max_output_tokens => 131072,
-            supports_tools => 1,
-            supports_streaming => 1,
-            supports_vision => 1,
-            supports_reasoning => 1,
-        },
-        'glm-4.6v' => {
-            context_window => 128000,
-            max_output_tokens => 8192,
-            supports_tools => 1,
-            supports_streaming => 1,
-            supports_vision => 1,
-            supports_reasoning => 0,
-        },
-        # OCR
-        'glm-ocr' => {
-            context_window => 128000,
-            max_output_tokens => 4096,
-            supports_tools => 0,
-            supports_streaming => 1,
-            supports_vision => 0,
-            supports_reasoning => 0,
-        },
-    );
-    
-    my $model_data = $self->_lookup_static_model(\%zai_models, $model, 'zai');
-    return undef unless $model_data;
-
-    return {
-        provider              => 'zai',
-        model                 => $model,
-        context_window        => $model_data->{context_window},
-        max_prompt_tokens     => $model_data->{context_window},
-        max_output_tokens     => $model_data->{max_output_tokens},
-        supports_tools        => $model_data->{supports_tools},
-        supports_streaming    => $model_data->{supports_streaming},
-        supports_vision       => $model_data->{supports_vision},
-        supports_reasoning    => $model_data->{supports_reasoning},
-        embeddings_dimension  => undef,
-        architecture          => 'glm',
-        quantization          => undef,
-        parameters            => undef,
-        capabilities          => [],
-        size_bytes            => undef,
-        raw                   => $model_data,
-    };
-}
-
-=head2 _fetch_minimax_capabilities
-
-Fetch capabilities from MiniMax API.
-
-Arguments:
-- $model: Model identifier
-
-Returns:
-- Hashref with capability data
-
-=cut
-
-sub _fetch_minimax_capabilities {
-    my ($self, $provider, $model) = @_;
-    
-    # MiniMax models static capability map
-    my %minimax_models = (
-        'MiniMax-M3' => {
-            context_window => 1000000,
-            max_output_tokens => 131072,
-            supports_tools => 1,
-            supports_streaming => 1,
-            supports_vision => 1,
-            supports_reasoning => 1,
-            supports_adaptive_thinking => 1,  # M3 uses adaptive thinking
-        },
-        'MiniMax-M2.7' => {
-            context_window => 204800,
-            max_output_tokens => 131072,
-            supports_tools => 1,
-            supports_streaming => 1,
-            supports_vision => 0,
-            supports_reasoning => 1,
-            supports_enabled_thinking => 1,   # M2.x uses enabled thinking
-        },
-        'MiniMax-M2.7-highspeed' => {
-            context_window => 204800,
-            max_output_tokens => 131072,
-            supports_tools => 1,
-            supports_streaming => 1,
-            supports_vision => 0,
-            supports_reasoning => 1,
-            supports_enabled_thinking => 1,
-        },
-        'MiniMax-M2.5' => {
-            context_window => 204800,
-            max_output_tokens => 131072,
-            supports_tools => 1,
-            supports_streaming => 1,
-            supports_vision => 0,
-            supports_reasoning => 1,
-            supports_enabled_thinking => 1,
-        },
-        'MiniMax-M2.5-highspeed' => {
-            context_window => 204800,
-            max_output_tokens => 131072,
-            supports_tools => 1,
-            supports_streaming => 1,
-            supports_vision => 0,
-            supports_reasoning => 1,
-            supports_enabled_thinking => 1,
-        },
-        'MiniMax-M2.1' => {
-            context_window => 204800,
-            max_output_tokens => 131072,
-            supports_tools => 1,
-            supports_streaming => 1,
-            supports_vision => 0,
-            supports_reasoning => 1,
-            supports_enabled_thinking => 1,
-        },
-        'MiniMax-M2.1-highspeed' => {
-            context_window => 204800,
-            max_output_tokens => 131072,
-            supports_tools => 1,
-            supports_streaming => 1,
-            supports_vision => 0,
-            supports_reasoning => 1,
-            supports_enabled_thinking => 1,
-        },
-        'MiniMax-M2' => {
-            context_window => 204800,
-            max_output_tokens => 131072,
-            supports_tools => 1,
-            supports_streaming => 1,
-            supports_vision => 0,
-            supports_reasoning => 1,
-            supports_enabled_thinking => 1,
-        },
-    );
-    
-    my $model_data = $self->_lookup_static_model(\%minimax_models, $model, 'minimax', 'minimaxai');
-    return undef unless $model_data;
-
-    return {
-        provider              => 'minimax',
-        model                 => $model,
-        context_window        => $model_data->{context_window},
-        max_prompt_tokens     => $model_data->{context_window},
-        max_output_tokens     => $model_data->{max_output_tokens},
-        supports_tools        => $model_data->{supports_tools},
-        supports_streaming    => $model_data->{supports_streaming},
-        supports_vision       => $model_data->{supports_vision},
-        supports_reasoning    => $model_data->{supports_reasoning},
-        embeddings_dimension  => undef,
-        architecture          => 'minimax',
-        quantization          => undef,
-        parameters            => undef,
-        capabilities          => [],
-        size_bytes            => undef,
-        raw                   => $model_data,
-    };
-}
-
-=head2 _fetch_deepseek_capabilities
-
-Fetch capabilities for DeepSeek provider models using a static map.
-DeepSeek's /v1/models endpoint returns only the model id with no metadata,
-so we maintain a static capability map sourced from their API docs
-(https://api-docs.deepseek.com/quick_start/pricing).
-
-=cut
-
-sub _fetch_deepseek_capabilities {
-    my ($self, $provider, $model) = @_;
-
-    # DeepSeek V4 series: 1M context, 32K max output (API allows up to 384K
-    # but 32K is the practical sweet spot for typical agent loops). Both
-    # Flash and Pro support thinking modes and tool calls.
-    my %deepseek_models = (
-        'deepseek-v4-flash' => {
-            context_window => 1048576,
-            max_output_tokens => 32768,
-            supports_tools => 1,
-            supports_streaming => 1,
-            supports_vision => 0,
-            supports_reasoning => 1,
-        },
-        'deepseek-v4-pro' => {
-            context_window => 1048576,
-            max_output_tokens => 32768,
-            supports_tools => 1,
-            supports_streaming => 1,
-            supports_vision => 0,
-            supports_reasoning => 1,
-        },
-    );
-
-    my $model_data = $self->_lookup_static_model(\%deepseek_models, $model, 'deepseek');
-    return undef unless $model_data;
-
-    return {
-        provider              => 'deepseek',
-        model                 => $model,
-        context_window        => $model_data->{context_window},
-        max_prompt_tokens     => $model_data->{context_window},
-        max_output_tokens     => $model_data->{max_output_tokens},
-        supports_tools        => $model_data->{supports_tools},
-        supports_streaming    => $model_data->{supports_streaming},
-        supports_vision       => $model_data->{supports_vision},
-        supports_reasoning    => $model_data->{supports_reasoning},
-        embeddings_dimension  => undef,
-        architecture          => 'deepseek',
-        quantization          => undef,
-        parameters            => undef,
-        capabilities          => [],
-        size_bytes            => undef,
-        raw                   => $model_data,
-    };
 }
 
 
@@ -3551,11 +2422,21 @@ sub _fetch_openai_compatible_capabilities {
             || ($permuted_model ? ($permuted_model->{max_output_tokens}) : undef)
             || undef;
 
-        # Parse reasoning metadata (OpenRouter returns a 'reasoning' field)
+        # Parse reasoning metadata. The field shapes seen in the wild:
+        #   reasoning: {supported_efforts, effort_levels, mandatory}  (OpenRouter, Hyper)
+        #   effort: {supported_levels, default_level}                 (DeepSeek)
+        # A model with neither keeps supports_reasoning undef so the
+        # family heuristics can answer; a definitive 0 here would be a lie.
         my $reasoning_mode;
-        my $supports_reasoning_flag = 0;
+        my $supports_reasoning_flag;
         my $reasoning_mandatory = 0;
-        if ($m->{reasoning} && ref($m->{reasoning}) eq 'HASH') {
+        if (ref($m->{effort}) eq 'HASH'
+            && ref($m->{effort}{supported_levels}) eq 'ARRAY'
+            && @{$m->{effort}{supported_levels}}) {
+            $supports_reasoning_flag = 1;
+            $reasoning_mode = 'effort';
+        }
+        elsif ($m->{reasoning} && ref($m->{reasoning}) eq 'HASH') {
             my $r = $m->{reasoning};
             # The presence of a reasoning field means the model supports
             # reasoning. OpenRouter returns this even when supported_efforts
@@ -3581,15 +2462,21 @@ sub _fetch_openai_compatible_capabilities {
             log_debug('ModelCapabilitiesManager', "OpenAI-compatible (${provider}): inferred supports_reasoning for $model (provider-level flag + model-name match)");
         }
         
-        # Enrich with /props data for local inference servers
-        my $supports_vision = $m->{vision} || $m->{supports_vision} || 0;
+        # Vision support. Left undef when the listing says nothing so the
+        # family heuristics can fill it; an explicit list is authoritative.
+        my $supports_vision;
+        $supports_vision = 1 if $m->{vision} || $m->{supports_vision};
         # HyperCharm nests vision under capabilities.vision
-        if (!$supports_vision && ref($m->{capabilities}) eq 'HASH') {
-            $supports_vision = $m->{capabilities}{vision} || 0;
+        if (!defined $supports_vision && ref($m->{capabilities}) eq 'HASH') {
+            $supports_vision = 1 if $m->{capabilities}{vision};
         }
         # Opper lists capabilities as an array of strings under opper.capabilities
-        if (!$supports_vision && ref($opper_meta->{capabilities}) eq 'ARRAY') {
+        if (!defined $supports_vision && ref($opper_meta->{capabilities}) eq 'ARRAY') {
             $supports_vision = (grep { defined $_ && $_ eq 'vision' } @{$opper_meta->{capabilities}}) ? 1 : 0;
+        }
+        # DeepSeek lists what the model accepts in input_modalities
+        if (!defined $supports_vision && ref($m->{input_modalities}) eq 'ARRAY') {
+            $supports_vision = (grep { defined $_ && lc($_) =~ /image|vision/ } @{$m->{input_modalities}}) ? 1 : 0;
         }
         my $supports_tools = $m->{supports_tools} || $m->{function_call} || 0;
         # OpenRouter and other OpenAI-compatible APIs signal function-calling
@@ -3663,8 +2550,8 @@ Resolution order (first match wins):
    fields set by _fetch_anthropic_capabilities from /v1/models/{id}
 3. Static map data: reasoning_mode field set directly in the map
 4. Provider+model name heuristic (fallback for proxies that strip
-   capabilities from /v1/models, or for static maps that predate the
-   reasoning_mode field)
+   capabilities from /v1/models, or for families whose heuristic does
+   not name a reasoning mode)
 
 =cut
 
@@ -3672,14 +2559,14 @@ sub _ensure_reasoning_mode {
     my ($self, $capabilities, $provider, $model) = @_;
 
     # Already set (and defined) - keep it. NB: exists() is intentionally
-    # NOT used here because _build_caps_from_json may set
+    # NOT used here because _build_caps_from_heuristics may set
     # reasoning_mode => undef when the source data lacks the field.
     # exists() returns true for a key with an undef value, which would
     # short-circuit the heuristic fallback below and leave
     # reasoning_mode as undef for models that DO support reasoning
     # (e.g. NVIDIA nemotron-3-ultra-550b-a55b matched via heuristics
     # that set reasoning_mode, but the JSON caps hash had the key
-    # pre-set to undef by _build_caps_from_json).
+    # pre-set to undef by _build_caps_from_heuristics).
     return if defined $capabilities->{reasoning_mode};
 
     # Not a reasoning model - nothing to set
@@ -3700,10 +2587,8 @@ sub _ensure_reasoning_mode {
         return;
     }
 
-    # Data-driven path 2: static maps may set reasoning_mode directly.
-    # (This branch is for future use; current maps only set
-    # supports_reasoning. Kept here so static maps have an explicit
-    # way to override the heuristic when needed.)
+    # Data-driven path 2: a capability source may set reasoning_mode
+    # directly (the family heuristics do for a few families).
 
     # Model-name-based fallback: Anthropic-family model names get
     # Anthropic reasoning rules regardless of provider name. Custom
@@ -3744,9 +2629,8 @@ sub _ensure_reasoning_mode {
         $mode = $provider_default;
     }
     # MiniMax: M3 uses adaptive, M2.x uses enabled. Specific model
-    # names (M3+, future M4 etc.) should ideally set
-    # supports_adaptive_thinking or reasoning_mode directly in the
-    # static map rather than relying on this fallback. The provider
+    # families set reasoning_mode in the heuristic; this is the fallback
+    # when the name carries no family token. The provider
     # identity is matched against the registry's display name rather
     # than a hardcoded regex - the registry is the source of truth
     # for "this provider is MiniMax".

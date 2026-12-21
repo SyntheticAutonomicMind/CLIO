@@ -161,7 +161,7 @@ my $mcm = bless {}, 'CLIO::Core::ModelCapabilitiesManager';
 # ============================================================================
 # Regression guard: every provider default resolves to a usable budget
 # ============================================================================
-# provider-defaults.json is only a fallback - the live feed is authoritative
+# The registry value is only a fallback - the live feed is authoritative
 # for non-Anthropic providers - so a bad entry there must not be the only
 # thing standing between a user and a collapsed budget.
 {

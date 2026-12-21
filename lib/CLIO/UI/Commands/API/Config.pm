@@ -140,7 +140,7 @@ sub handle_set {
     elsif ($setting eq 'thinking_effort') {
         my $level = lc($value // '');
         # Validate against the current provider's allowed values.
-        # Each provider's reasoning_schema (from provider-defaults.json)
+        # Each provider's reasoning_schema (from the provider registry)
         # lists its accepted values; we validate before setting so the
         # user gets immediate feedback rather than a deferred API error.
         my $schema = $self->_get_current_provider_schema();
@@ -832,7 +832,7 @@ sub _route_replace {
 =head2 _get_current_provider_schema
 
 Build the endpoint config for the current provider and return its
-reasoning_schema (propagated from provider-defaults.json via
+reasoning_schema (propagated from the provider registry via
 build_endpoint_config). Returns undef if the provider has no schema.
 
 =cut
@@ -3078,7 +3078,7 @@ sub _show_provider_details {
     $self->display_section_header("INFO");
     $self->display_key_value("Name",     $provider->{name}     || $name,      16);
     $self->display_key_value("API Base", $provider->{api_base} || 'N/A',      16);
-    $self->display_key_value("Default Model", $provider->{default_model} || 'N/A', 16);
+    $self->display_key_value("Default Model", $provider->{model} || 'N/A', 16);
 
     my $auth_req = $self->_format_auth_requirement($provider);
     $self->display_key_value("Auth", $auth_req, 16);

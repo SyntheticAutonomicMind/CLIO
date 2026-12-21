@@ -116,12 +116,16 @@ Nothing trims below 635k on that model. Any claim that CLIO "trims at
 
 The context window comes from `ModelCapabilitiesManager::get_capabilities`:
 
-1. provider-specific fetcher (Anthropic, Google, DeepSeek, NVIDIA,
-   MiniMax, Z.A.I, GitHub Copilot)
-2. OpenAI-compatible `/v1/models` (OpenRouter, OpenAI, Vercel, KiloCode,
-   OrcaRouter, Ollama Cloud)
-3. static JSON database (`core/model-data/models.json`)
-4. heuristic patterns (`core/model-data/heuristics.json`)
+1. provider-specific fetcher (Anthropic, Google, GitHub Copilot) or a
+   local server's `/v1/models` + `/props` (llama.cpp, gufo, LM Studio)
+2. OpenAI-compatible `/v1/models` (every other provider)
+3. family heuristics (`core/model-data/heuristics.json`) - only for the
+   fields the API did not report
+
+The API is the source of truth. There is no model database: the heuristics are
+family-name patterns that fill gaps (an IDs-only listing, a network failure),
+so a model the patterns do not know simply has unknown fields until the API
+answers.
 
 For OpenAI-compatible listings, `context_length` and `context_window` are
 read as the window; `max_tokens` is not. In a model listing `max_tokens`

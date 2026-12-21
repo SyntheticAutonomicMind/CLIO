@@ -747,8 +747,8 @@ lib/CLIO/
       Diagnostics.pm       # Diagnostics and health checks
       Interrupt.pm         # Interrupt handling
       MessageFingerprinter.pm # Message fingerprinting for dedup
-      ModelCapabilitiesManager.pm # Model capability discovery + static maps
-      ModelDataLoader.pm   # Unified model data loader
+      ModelCapabilitiesManager.pm # Model capability discovery (API first)
+      ModelDataLoader.pm   # Family heuristics loader
       RouteManager.pm      # Route management and strategy
       TaskClassifier.pm    # Task classification
       WorkflowCompletion.pm # Workflow completion

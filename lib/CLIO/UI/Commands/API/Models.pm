@@ -428,8 +428,13 @@ sub _fetch_provider_models {
                 log_debug('API', "Failed to fetch models from $provider_name: $@");
             }
         }
-    } elsif ($provider_def->{static_models}) {
-        $models = $self->_get_static_models($provider_name);
+    } elsif ($provider_def->{documented_models}) {
+        # The provider publishes no model-listing endpoint. The registry
+        # carries the documented lineup (IDs only); capabilities come from
+        # the family heuristics via MCM when the rows are rendered.
+        $models = [
+            map { { id => $_, name => $_ } } @{$provider_def->{documented_models}}
+        ];
     } else {
         # Use per-provider stored base URL if available, otherwise provider default
         my $stored_base = $self->{config}->get_provider_base($provider_name);
@@ -464,13 +469,17 @@ sub _fetch_provider_models {
                     # max_completion_tokens) -- Kilo and other OAI-compatible APIs
                     # return tokens as direct model fields, not under top_provider.
                     my $ctx = $m->{context_length}
+                        || $m->{context_window}
                         || ($m->{top_provider} && $m->{top_provider}{context_length})
                         || ($m->{top_provider} && $m->{top_provider}{context_window});
                     my $out = $m->{max_completion_tokens}
                         || $m->{max_output_tokens}
                         || ($m->{top_provider} && $m->{top_provider}{max_completion_tokens});
                     my $arch = $m->{architecture} || {};
-                    my $modalities = $arch->{input_modalities} || [];
+                    # OpenRouter nests input modalities under architecture;
+                    # DeepSeek lists them at the top level.
+                    my $modalities = $arch->{input_modalities}
+                        || $m->{input_modalities} || [];
                     push @$models, {
                         id               => $m->{id},
                         name             => $m->{name} || $m->{id},
@@ -488,50 +497,6 @@ sub _fetch_provider_models {
     }
 
     return $models;
-}
-
-sub _get_static_models {
-    my ($self, $provider_name) = @_;
-
-    if ($provider_name eq 'zai') {
-        return [
-            { id => 'glm-5.1',        _context_tokens => 200000, _output_tokens => 131072 },
-            { id => 'glm-5',          _context_tokens => 200000, _output_tokens => 131072 },
-            { id => 'glm-5-turbo',    _context_tokens => 200000, _output_tokens => 131072 },
-            { id => 'glm-4.7',        _context_tokens => 200000, _output_tokens => 131072 },
-            { id => 'glm-4.7-flashx', _context_tokens => 200000, _output_tokens => 131072 },
-            { id => 'glm-4.7-flash',  _context_tokens => 200000, _output_tokens => 131072 },
-            { id => 'glm-4.6',        _context_tokens => 200000, _output_tokens => 131072 },
-            { id => 'glm-4.5',        _context_tokens => 128000, _output_tokens => 16384 },
-            { id => 'glm-4.5-x',      _context_tokens => 128000, _output_tokens => 16384 },
-            { id => 'glm-4.5-air',    _context_tokens => 128000, _output_tokens => 16384 },
-            { id => 'glm-4.5-airx',   _context_tokens => 128000, _output_tokens => 16384 },
-            { id => 'glm-4.5-flash',  _context_tokens => 200000, _output_tokens => 131072 },
-            { id => 'glm-4-32b-0414-128k', _context_tokens => 128000, _output_tokens => 131072 },
-            { id => 'glm-5v-turbo',   _context_tokens => 200000, _output_tokens => 131072, _supports_vision => 1 },
-            { id => 'glm-4.6v',       _context_tokens => 128000, _output_tokens => 16384, _supports_vision => 1 },
-            { id => 'glm-4.6v-flashx',_context_tokens => 128000, _output_tokens => 16384, _supports_vision => 1 },
-            { id => 'glm-4.6v-flash', _context_tokens => 128000, _output_tokens => 16384, _supports_vision => 1 },
-            { id => 'glm-4.5v',       _context_tokens => 64000,  _output_tokens => 16384, _supports_vision => 1 },
-            { id => 'glm-ocr',        _context_tokens => 32000,  _output_tokens => 8192 },
-        ];
-    }
-    elsif ($provider_name eq 'zai_coding') {
-        return [
-            { id => 'glm-5.1',       _context_tokens => 200000, _output_tokens => 131072 },
-            { id => 'glm-5-turbo',   _context_tokens => 200000, _output_tokens => 131072 },
-            { id => 'glm-4.7',       _context_tokens => 200000, _output_tokens => 131072 },
-            { id => 'glm-4.5-air',   _context_tokens => 128000, _output_tokens => 16384 },
-        ];
-    }
-    elsif ($provider_name eq 'deepseek') {
-        return [
-            { id => 'deepseek-v4-flash', _context_tokens => 1048576, _output_tokens => 32768, _supports_tools => 1, _supports_reasoning => 1 },
-            { id => 'deepseek-v4-pro',   _context_tokens => 1048576, _output_tokens => 32768, _supports_tools => 1, _supports_reasoning => 1 },
-        ];
-    }
-
-    return [];
 }
 
 sub _display_multi_provider_models {
@@ -711,7 +676,7 @@ sub _format_model_line {
 }
 
 sub _format_capabilities_line {
-   my ($self, $model, $provider_name, $max_id_width, $mcm, $has_cap_map) = @_;
+   my ($self, $model, $provider_name, $max_id_width, $mcm) = @_;
 
    $max_id_width //= 30;
 
@@ -727,16 +692,17 @@ sub _format_capabilities_line {
        $display_id = substr($display_id, 0, $max_id_width - 1) . "\x{2026}";
    }
 
+   # Capability lookup for anything the listing did not report. MCM asks
+   # the provider API and falls back to the family heuristics.
+   my $caps = $mcm ? $mcm->get_capabilities($provider_name, $model_id) : undef;
+
    # Context tokens from model data or MCM
    my $ctx = $model->{_context_tokens};
    if (!$ctx && $model->{capabilities} && $model->{capabilities}{limits}) {
        $ctx = $model->{capabilities}{limits}{max_context_window_tokens}
            || $model->{capabilities}{limits}{max_prompt_tokens};
    }
-   if ($has_cap_map && !$ctx) {
-       my $caps = $mcm->get_capabilities($provider_name, $model_id);
-       $ctx = $caps->{context_window} if $caps;
-   }
+   $ctx ||= $caps->{context_window} if $caps;
    my $ctx_str = $ctx ? _format_tokens($ctx) : "-";
 
    # Output tokens
@@ -744,6 +710,7 @@ sub _format_capabilities_line {
    if (!$out && $model->{capabilities} && $model->{capabilities}{limits}) {
        $out = $model->{capabilities}{limits}{max_output_tokens};
    }
+   $out ||= $caps->{max_output_tokens} if $caps;
    my $out_str = $out ? _format_tokens($out) : "-";
 
    # Feature flags (abbreviated for compact display)
@@ -760,15 +727,12 @@ sub _format_capabilities_line {
        push @features, "s" if $s->{streaming};
    }
 
-   # MCM capabilities for providers with capability maps
-   if ($has_cap_map) {
-       my $caps = $mcm->get_capabilities($provider_name, $model_id);
-       if ($caps) {
-           push @features, "t" if $caps->{supports_tools} && !grep { $_ eq 't' } @features;
-           push @features, "v" if $caps->{supports_vision} && !grep { $_ eq 'v' } @features;
-           push @features, "r" if $caps->{supports_reasoning} && !grep { $_ eq 'r' } @features;
-           push @features, "s" if $caps->{supports_streaming} && !grep { $_ eq 's' } @features;
-       }
+   # Capabilities the listing did not report (family heuristics / API)
+   if ($caps) {
+       push @features, "t" if $caps->{supports_tools} && !grep { $_ eq 't' } @features;
+       push @features, "v" if $caps->{supports_vision} && !grep { $_ eq 'v' } @features;
+       push @features, "r" if $caps->{supports_reasoning} && !grep { $_ eq 'r' } @features;
+       push @features, "s" if $caps->{supports_streaming} && !grep { $_ eq 's' } @features;
    }
 
    my $features_str = join("", @features);
@@ -831,7 +795,6 @@ sub _display_capabilities_view {
 
        require CLIO::Providers;
        my $provider_def = CLIO::Providers::get_provider($provider_name);
-       my $has_cap_map = $provider_def && $provider_def->{capability_map};
 
        # Filter out embedding models and router entries
        my @chat_models = grep {
@@ -861,7 +824,7 @@ sub _display_capabilities_view {
        );
 
        for my $model (@unique) {
-           my $line = $self->_format_capabilities_line($model, $provider_name, $max_id_width, $mcm, $has_cap_map);
+           my $line = $self->_format_capabilities_line($model, $provider_name, $max_id_width, $mcm);
            push @lines, $line;
        }
    }

@@ -398,6 +398,32 @@
     },
     {
       "capabilities": {
+        "context_window": 1000000,
+        "max_output_tokens": 131072,
+        "supports_reasoning": 1,
+        "supports_streaming": 1,
+        "supports_tools": 1,
+        "supports_vision": 1
+      },
+      "name": "glm-5.3-flash/5.4",
+      "pattern": "glm-?5[._](?:3[-.]?flash|4)",
+      "priority": 105
+    },
+    {
+      "capabilities": {
+        "context_window": 1000000,
+        "max_output_tokens": 131072,
+        "supports_reasoning": 1,
+        "supports_streaming": 1,
+        "supports_tools": 1,
+        "supports_vision": 0
+      },
+      "name": "glm-5.2+",
+      "pattern": "glm-?5[._][234]",
+      "priority": 103
+    },
+    {
+      "capabilities": {
         "context_window": 131072,
         "max_output_tokens": 16384,
         "reasoning_mode": "enabled",
@@ -409,6 +435,46 @@
       "name": "glm-4",
       "pattern": "glm-?4",
       "priority": 90
+    },
+    {
+      "capabilities": {
+        "context_window": 200000,
+        "max_output_tokens": 131072,
+        "reasoning_mode": "enabled",
+        "supports_reasoning": 1,
+        "supports_streaming": 1,
+        "supports_tools": 1,
+        "supports_vision": 0
+      },
+      "name": "glm-4.7",
+      "pattern": "glm-?4[._]7",
+      "priority": 95
+    },
+    {
+      "capabilities": {
+        "context_window": 131072,
+        "max_output_tokens": 8192,
+        "supports_reasoning": 0,
+        "supports_streaming": 1,
+        "supports_tools": 1,
+        "supports_vision": 1
+      },
+      "name": "glm-vision",
+      "pattern": "glm-[0-9.]*v(?:[^a-z]|$)",
+      "priority": 96
+    },
+    {
+      "capabilities": {
+        "context_window": 131072,
+        "max_output_tokens": 4096,
+        "supports_reasoning": 0,
+        "supports_streaming": 1,
+        "supports_tools": 0,
+        "supports_vision": 0
+      },
+      "name": "glm-ocr",
+      "pattern": "glm-ocr",
+      "priority": 97
     },
     {
       "capabilities": {
@@ -436,6 +502,34 @@
       "name": "minimax-m2",
       "pattern": "minimax.*m2",
       "priority": 90
+    },
+    {
+      "capabilities": {
+        "context_window": 1000000,
+        "max_output_tokens": 262144,
+        "reasoning_mode": "adaptive",
+        "supports_reasoning": 1,
+        "supports_streaming": 1,
+        "supports_tools": 1,
+        "supports_vision": 1
+      },
+      "name": "minimax-m4",
+      "pattern": "minimax.*m4",
+      "priority": 95
+    },
+    {
+      "capabilities": {
+        "context_window": 1000000,
+        "max_output_tokens": 524288,
+        "reasoning_mode": "adaptive",
+        "supports_reasoning": 1,
+        "supports_streaming": 1,
+        "supports_tools": 1,
+        "supports_vision": 1
+      },
+      "name": "minimax-m3",
+      "pattern": "minimax.*m3",
+      "priority": 95
     },
     {
       "capabilities": {
