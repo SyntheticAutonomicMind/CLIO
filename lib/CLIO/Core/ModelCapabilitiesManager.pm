@@ -972,15 +972,22 @@ sub _fetch_provider_capabilities {
         && $provider_def->{requires_auth} eq 'apikey') {
 
         # Skip the OpenAI-compatible path if we already tried a dedicated
-        # fetcher above (those providers aren't OpenAI-compatible).
+        # fetcher above (those providers aren't OpenAI-compatible), and for
+        # providers that publish no listing endpoint at all - documented_models
+        # says the lineup had to be written down, so there is nothing to ask.
         my $fetcher = CLIO::Providers::capability_fetcher($base_provider);
-        unless ($fetcher) {
+        my $no_listing = $provider_def->{documented_models} ? 1 : 0;
+        if ($no_listing) {
+            log_debug('ModelCapabilitiesManager',
+                "${provider} has no models listing endpoint - using family heuristics for $model");
+        }
+        unless ($fetcher || $no_listing) {
             my $api_caps = $self->_fetch_openai_compatible_capabilities($base_provider, $model, $effective_api_base);
             if ($api_caps) {
                 return $api_caps;
             }
             log_debug('ModelCapabilitiesManager',
-                "OpenAI-compatible fetcher returned no caps for ${provider}:${model}, falling back to JSON");
+                "OpenAI-compatible fetcher returned no caps for ${provider}:${model}, falling back to heuristics");
         }
     }
 
@@ -2315,6 +2322,11 @@ sub _fetch_openai_compatible_capabilities {
 
     return undef unless $api_key || $provider_def->{public_models};
 
+    # A listing endpoint that failed is remembered for this instance. A
+    # caller looking up many models in a row (/api models walks the whole
+    # lineup) would otherwise repeat the same failing request for each one.
+    return undef if $self->{_models_listing_unavailable}{$provider};
+
     my $http = $self->get_http();
     my $models_url = "$models_api_base/models";
     log_debug('ModelCapabilitiesManager', "OpenAI-compatible MCM ($provider) using models_url=$models_url") if $user_api_base;
@@ -2328,6 +2340,7 @@ sub _fetch_openai_compatible_capabilities {
     
     unless ($resp->{success}) {
         log_debug('ModelCapabilitiesManager', "${provider} models API failed: HTTP " . $resp->{status});
+        $self->{_models_listing_unavailable}{$provider} = 1;
         return undef;
     }
     
@@ -2337,6 +2350,7 @@ sub _fetch_openai_compatible_capabilities {
     };
     if ($@) {
         log_debug('ModelCapabilitiesManager', "Failed to parse ${provider} response: $@");
+        $self->{_models_listing_unavailable}{$provider} = 1;
         return undef;
     }
     

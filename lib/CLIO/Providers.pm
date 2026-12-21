@@ -195,6 +195,20 @@ my $REASONING_MIXED_ZAI = {
     coding_plan_peak => 1,
 };
 
+# Z.AI publishes no model-listing endpoint - docs.z.ai and its OpenAPI spec
+# (docs.z.ai/openapi.json) define /chat/completions and the other APIs but
+# no /models path - so the documented lineup lives here for /api models.
+# IDs only: capabilities come from the glm-* family heuristics.
+# Refresh from the docs.z.ai pricing page ("Latest Models" / "Text Models" /
+# "Vision Models" tables) when a generation ships.
+my $ZAI_DOCUMENTED_MODELS = [qw(
+    glm-5.4 glm-5.3 glm-5.3-flash glm-5.3-flashx glm-5.3-flashx-legal
+    glm-5.2 glm-5-turbo glm-5.1 glm-5 glm-4.7 glm-4.7-flash
+    glm-4.7-flashx glm-4.6 glm-4.5 glm-4.5-x glm-4.5-air glm-4.5-airx
+    glm-4.5-flash glm-4-32b-0414-128k glm-5v-turbo glm-4.6v
+    glm-4.6v-flash glm-4.6v-flashx glm-4.5v glm-ocr
+)];
+
 my %PROVIDERS = (
     github_copilot => {
         name => 'GitHub Copilot',
@@ -762,7 +776,7 @@ my %PROVIDERS = (
         name => 'Z.AI (Chat)',
         reasoning_schema => $REASONING_MIXED_ZAI,
         api_base => 'https://api.z.ai/api/paas/v4',
-        model => 'glm-5.1',
+        model => 'glm-5.4',
         requires_auth => 'apikey',
         third_party_gateway => 0,
         supports_tools => 1,
@@ -771,18 +785,7 @@ my %PROVIDERS = (
         supports_vision => 1,
         max_context_tokens => 200000,
         max_output_tokens => 131072,
-        # Z.AI publishes no model-listing endpoint: docs.z.ai and their
-        # OpenAPI spec (docs.z.ai/openapi.json) define /chat/completions
-        # and the other APIs but no /models path. This is the documented
-        # lineup for /api models; capabilities come from the glm-*
-        # family heuristics in heuristics.json.
-        documented_models => [qw(
-            glm-5.4 glm-5.3 glm-5.3-flash glm-5.3-flashx glm-5.3-flashx-legal
-            glm-5.2 glm-5-turbo glm-5.1 glm-5 glm-4.7 glm-4.7-flash
-            glm-4.7-flashx glm-4.6 glm-4.5 glm-4.5-x glm-4.5-air glm-4.5-airx
-            glm-4.5-flash glm-4-32b-0414-128k glm-5v-turbo glm-4.6v
-            glm-4.6v-flash glm-4.6v-flashx glm-4.5v glm-ocr
-        )],
+        documented_models => $ZAI_DOCUMENTED_MODELS,
         lacks_models_metadata => 1,
         default_reasoning_mode => 'enabled',  # GLM uses thinking: {type} thinking mode (enabled by default)
         endpoint => {
@@ -802,7 +805,7 @@ my %PROVIDERS = (
         name => 'Z.AI (Coding)',
         reasoning_schema => $REASONING_MIXED_ZAI,
         api_base => 'https://api.z.ai/api/coding/paas/v4',
-        model => 'glm-5.1',
+        model => 'glm-5.4',
         requires_auth => 'apikey',
         third_party_gateway => 0,
         supports_tools => 1,
@@ -811,13 +814,7 @@ my %PROVIDERS = (
         supports_vision => 1,
         max_context_tokens => 200000,
         max_output_tokens => 131072,
-        documented_models => [qw(
-            glm-5.4 glm-5.3 glm-5.3-flash glm-5.3-flashx glm-5.3-flashx-legal
-            glm-5.2 glm-5-turbo glm-5.1 glm-5 glm-4.7 glm-4.7-flash
-            glm-4.7-flashx glm-4.6 glm-4.5 glm-4.5-x glm-4.5-air glm-4.5-airx
-            glm-4.5-flash glm-4-32b-0414-128k glm-5v-turbo glm-4.6v
-            glm-4.6v-flash glm-4.6v-flashx glm-4.5v glm-ocr
-        )],
+        documented_models => $ZAI_DOCUMENTED_MODELS,
         lacks_models_metadata => 1,
         endpoint => {
             path_suffix => '/chat/completions',

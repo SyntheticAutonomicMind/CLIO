@@ -41,4 +41,21 @@ ok($caps && $caps->{context_window} == 200000, 'get_capabilities(zai/glm-5.1) re
 $caps = $mcm->get_capabilities('zai', 'not-a-real-model-xyz');
 ok(!$caps, 'unknown model with no API answer returns undef');
 
+# Providers with documented_models have no listing endpoint: the capability
+# lookup must not issue a /v1/models request for them.
+{
+    package FakeHTTPDie;
+    sub new { bless {}, shift }
+    sub get { die "unexpected HTTP request: $_[1]\n" }
+    package main;
+
+    my $m = CLIO::Core::ModelCapabilitiesManager->new(
+        cache_file => File::Temp->new(SUFFIX => '.json')->filename,
+    );
+    $m->{http} = FakeHTTPDie->new;
+    my $c = $m->get_capabilities('zai', 'glm-5.4');
+    ok($c && $c->{context_window} == 1000000,
+        'documented_models provider resolves from heuristics without an HTTP call');
+}
+
 done_testing();

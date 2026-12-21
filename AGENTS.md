@@ -492,16 +492,20 @@ fill only the fields the API did not report (an IDs-only listing, a network
 failure). There is no model database and no per-Model table.
 
 Two providers have no listing endpoint, so their documented lineup lives in the
-registry (`documented_models`): Z.AI and, for the offline fallback, Anthropic
-(`@ANTHROPIC_DOCUMENTED_MODELS`). IDs only - capabilities come from the
-heuristics / generation rules.
+registry: Z.AI (`$ZAI_DOCUMENTED_MODELS` in `Providers.pm`) and, for the offline
+fallback, Anthropic (`@ANTHROPIC_DOCUMENTED_MODELS` in MCM). IDs only -
+capabilities come from the heuristics / generation rules. A `documented_models`
+entry also tells MCM not to call `/v1/models` for that provider: there is
+nothing there to ask, so capability lookups go straight to the heuristics.
 
 **When to update heuristics:** a user reports "-" for context/output on a model
 whose family no pattern covers, or a new model family appears. Add one
 family-level pattern, not a per-model row.
 
 **When to check the documented lineups:** when the provider announces a new
-generation and `/api models` for it looks stale.
+generation and `/api models` for it looks stale. Z.AI: the model tables on
+https://docs.z.ai/guides/overview/pricing. Anthropic: the models overview on
+platform.claude.com.
 
 ### Provider Defaults
 

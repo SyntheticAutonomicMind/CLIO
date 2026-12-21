@@ -812,7 +812,7 @@ The only difference between `minimax` and `minimax_token` is the API endpoint.
 
 ### Z.AI
 
-**Best for:** GLM-5.1 flagship model, vision, reasoning, long-horizon tasks (8-hour autonomous execution)
+**Best for:** GLM-5.4 flagship model, vision, reasoning, long-horizon tasks (8-hour autonomous execution)
 
 **Get API Key:**
 1. Create account at [z.ai](https://z.ai)
@@ -830,6 +830,11 @@ clio --new
 **Available models:**
 | Model | Context | Output | Pricing (1M tokens) |
 |-------|---------|--------|---------------------|
+| GLM-5.4 | 1M | 128K | $1.40 / $4.40 |
+| GLM-5.3 | 1M | 128K | $1.40 / $4.40 |
+| GLM-5.3-Flash | 1M | 128K | $0.15 / $0.50 |
+| GLM-5.3-FlashX | 1M | 128K | $0.37 / $1.25 |
+| GLM-5.2 | 1M | 128K | $1.40 / $4.40 |
 | GLM-5.1 | 200K | 128K | $1.40 / $4.40 |
 | GLM-5 | 200K | 128K | $1.00 / $3.20 |
 | GLM-5-Turbo | 200K | 128K | $1.20 / $4.00 |
@@ -856,6 +861,8 @@ clio --new
 **OCR:** GLM-OCR ($0.03 / 1M tokens)
 
 **Reasoning:** GLM-4.5+ supports chain-of-thought reasoning. Enable with `/api set thinking on` and control depth with `/api set thinking_effort low|medium|high`.
+
+**Model list:** Z.AI publishes no `/v1/models` endpoint, so `/api models` shows the documented lineup from the CLIO registry. New models show up there when CLIO is updated; any model ID Z.AI accepts can still be set with `/api set model zai/<id>`.
 
 **Rate Limits:** Z.AI uses numeric error codes in JSON response body (no standard headers):
 - `1302` - Concurrency limit
