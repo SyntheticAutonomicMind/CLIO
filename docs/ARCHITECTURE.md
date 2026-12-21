@@ -9,7 +9,7 @@
 
 ## Quick Overview
 
-CLIO is a **terminal-first AI code assistant** built in Perl. It integrates AI models (GitHub Copilot, Anthropic, OpenAI, Google, OpenRouter, Ollama Cloud, MiniMax, Z.AI, NVIDIA NIM, DeepSeek, llama.cpp, LM Studio) with local tools (file operations, git, terminal) to help developers work more effectively.
+CLIO is a **terminal-first AI code assistant** built in Perl. It integrates AI models (GitHub Copilot, Anthropic, OpenAI, Google, OpenRouter, Ollama Cloud, MiniMax, Z.AI, NVIDIA NIM, DeepSeek, llama.cpp, gufo, LM Studio) with local tools (file operations, git, terminal) to help developers work more effectively.
 
 **Core concept:** User types → CLIO thinks → CLIO uses tools → Results displayed
 
@@ -107,7 +107,7 @@ Terminal Output
 | Logger | `Logger.pm` | Debug and trace output |
 
 **How it works:**
-1. APIManager connects to AI provider (GitHub Copilot, OpenAI, Google, OpenRouter, MiniMax, Z.AI, Ollama Cloud, NVIDIA NIM, DeepSeek, llama.cpp, LM Studio, etc.)
+1. APIManager connects to AI provider (GitHub Copilot, OpenAI, Google, OpenRouter, MiniMax, Z.AI, Ollama Cloud, NVIDIA NIM, DeepSeek, llama.cpp, gufo, LM Studio, etc.)
 2. PromptBuilder builds the system prompt (messages[0]) - base prompt + tools section + skills catalog + user profile + plugin instructions + puppeteer topology. Cache-stable across turns.
 3. WorkflowOrchestrator calls ContextBuilder::build_projection to select the anchor turn, recent turns, score LTM, dedup cross-turn tool calls, and read session state. Recent turns are pushed as role-based messages; the projection dynamic fields are rendered by MessageHistory::messages_to_prose_dynamic as a single trailing system message.
 4. WorkflowOrchestrator appends the user input and any current-turn exchanges.

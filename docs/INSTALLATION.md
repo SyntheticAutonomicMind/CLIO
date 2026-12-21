@@ -83,7 +83,7 @@ You need at least one AI provider. See [PROVIDERS.md](PROVIDERS.md) for the full
 
 **Common choices:**
 - **GitHub Copilot** - easiest starting point, access to multiple models
-- **Local models** - llama.cpp, LM Studio
+- **Local models** - llama.cpp, gufo, LM Studio
 - **API providers** - OpenAI, Google, DeepSeek, OpenRouter, MiniMax, Z.AI
 
 ---
@@ -198,7 +198,7 @@ This is the easiest way to get started:
 /config save
 ```
 
-### Local Models (llama.cpp, LM Studio)
+### Local Models (llama.cpp, gufo, LM Studio)
 
 ```bash
 # Ensure your local server is running first

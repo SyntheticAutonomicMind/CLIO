@@ -705,7 +705,7 @@ The `/model` command is a shortcut for model switching that resolves aliases. It
 
 ### Local Models
 
-For complete privacy, use local providers (llama.cpp, LM Studio). Your data never leaves your machine. Local models work with smaller context windows, so CLIO automatically adjusts its trimming thresholds.
+For complete privacy, use local providers (llama.cpp, gufo, LM Studio). Your data never leaves your machine. Local models work with smaller context windows, so CLIO automatically adjusts its trimming thresholds.
 
 ### Proxy Support
 

@@ -3040,11 +3040,11 @@ git init
 
 **Q: Is CLIO free?**
 
-A: CLIO itself is open-source and free (GPL v3). You need access to an AI provider - GitHub Copilot (included with GitHub subscriptions), Anthropic, OpenAI, Google, DeepSeek, OpenRouter, MiniMax, or a local model (llama.cpp, LM Studio).
+A: CLIO itself is open-source and free (GPL v3). You need access to an AI provider - GitHub Copilot (included with GitHub subscriptions), Anthropic, OpenAI, Google, DeepSeek, OpenRouter, MiniMax, or a local model (llama.cpp, gufo, LM Studio).
 
 **Q: Does CLIO work offline?**
 
-A: With cloud providers, you need an internet connection. With local providers (llama.cpp, LM Studio), CLIO works completely offline. Session data is always stored locally regardless of provider.
+A: With cloud providers, you need an internet connection. With local providers (llama.cpp, gufo, LM Studio), CLIO works completely offline. Session data is always stored locally regardless of provider.
 
 **Q: Can I use CLIO with ChatGPT/Claude directly?**
 
@@ -3083,11 +3083,11 @@ A: Not directly. Sessions are stored as local JSON files. However, you could sha
 
 **Q: What AI models does CLIO use?**
 
-A: CLIO supports models from multiple providers. The recommended option is MiniMax via OpenRouter. GitHub Copilot gives you access to GPT-5, Claude Opus and Sonnet, MiniMax, and more. Direct provider access gives you the full model catalog from OpenAI, Google, DeepSeek, OpenRouter, and MiniMax. Local models (llama.cpp, LM Studio) work for offline use.
+A: CLIO supports models from multiple providers. The recommended option is MiniMax via OpenRouter. GitHub Copilot gives you access to GPT-5, Claude Opus and Sonnet, MiniMax, and more. Direct provider access gives you the full model catalog from OpenAI, Google, DeepSeek, OpenRouter, and MiniMax. Local models (llama.cpp, gufo, LM Studio) work for offline use.
 
 **Q: How much does API usage cost?**
 
-A: This depends on your AI provider. Check your provider's website for current pricing. Local models (llama.cpp, LM Studio) run on your hardware at no cost. CLIO itself doesn't add any costs.
+A: This depends on your AI provider. Check your provider's website for current pricing. Local models (llama.cpp, gufo, LM Studio) run on your hardware at no cost. CLIO itself doesn't add any costs.
 
 **Q: Can I add custom tools to CLIO?**
 
