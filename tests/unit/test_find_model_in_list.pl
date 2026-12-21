@@ -150,12 +150,14 @@ my $mcm = CLIO::Core::ModelCapabilitiesManager->new();
     my $compat_block_start = index($src, 'sub _fetch_openai_compatible_capabilities');
     my $compat_block_end   = index($src, 'sub _ensure_reasoning_mode', $compat_block_start);
     my $compat_block = substr($src, $compat_block_start, $compat_block_end - $compat_block_start);
+    ok(length($compat_block) > 0, 'openai-compatible fetcher block located');
     unlike($compat_block, qr/\$m->\{id\}\s*eq\s*\$model/,
         'openai-compatible no longer uses "$m->{id} eq $model" (uses _find_model_in_list instead)');
 
     my $google_block_start = index($src, 'sub _fetch_google_capabilities');
-    my $google_block_end   = index($src, 'sub _fetch_nvidia_capabilities', $google_block_start);
+    my $google_block_end   = index($src, 'sub _fetch_llama_cpp_capabilities', $google_block_start);
     my $google_block = substr($src, $google_block_start, $google_block_end - $google_block_start);
+    ok(length($google_block) > 0, 'google fetcher block located');
     unlike($google_block, qr/\$model_id\s*eq\s*\$model/,
         'google no longer uses "$model_id eq $model" (uses _find_model_in_list instead)');
 }

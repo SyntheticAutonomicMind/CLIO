@@ -772,8 +772,8 @@ sub _fetch_provider_capabilities {
     # Resolve the effective provider: if $provider is a custom alias
     # (e.g. "nimo" with base_provider "llama.cpp"), look up the base
     # provider for registry checks (is_local_inference, capability_fetcher,
-    # requires_auth). The original $provider name is still used for JSON
-    # database lookups and /props api_base resolution where appropriate.
+    # requires_auth). The original $provider name is still used for the
+    # /props api_base resolution and the family heuristic lookup.
     my $base_provider = $provider;
     if (!CLIO::Providers::provider_exists($provider)) {
         require CLIO::Core::Config;
@@ -881,7 +881,7 @@ sub _fetch_provider_capabilities {
                 $props_data ? ' (props)' : ''));
             return $caps;
         }
-        log_debug('ModelCapabilitiesManager', "${provider} /props and JSON both failed for $model");
+        log_debug('ModelCapabilitiesManager', "${provider} /props unavailable and no family heuristic matches $model");
     }
 
     # For all other providers: the API is the source of truth. Try the
@@ -2330,34 +2330,46 @@ sub _fetch_openai_compatible_capabilities {
     my $http = $self->get_http();
     my $models_url = "$models_api_base/models";
     log_debug('ModelCapabilitiesManager', "OpenAI-compatible MCM ($provider) using models_url=$models_url") if $user_api_base;
-    
-    my $resp = $http->get($models_url, 
-        headers => { 
-            ($api_key ? ('Authorization' => "Bearer $api_key") : ()),
-            'Accept' => 'application/json',
-        }
-    );
-    
-    unless ($resp->{success}) {
-        log_debug('ModelCapabilitiesManager', "${provider} models API failed: HTTP " . $resp->{status});
-        $self->{_models_listing_unavailable}{$provider} = 1;
-        return undef;
+
+    # The listing is one document shared by every model of a provider.
+    # Callers that walk a lineup (/api models --capabilities renders the
+    # whole list) would otherwise re-fetch it once per model. The memo
+    # lives on this instance, so it lasts no longer than the caller's MCM.
+    my $memo = $self->{_models_listing_cache}{$provider};
+    my $models;
+    if ($memo && ($memo->{url} // '') eq $models_url) {
+        $models = $memo->{models};
     }
-    
-    my $data;
-    eval {
-        $data = decode_json($resp->{content});
-    };
-    if ($@) {
-        log_debug('ModelCapabilitiesManager', "Failed to parse ${provider} response: $@");
-        $self->{_models_listing_unavailable}{$provider} = 1;
-        return undef;
+    else {
+        my $resp = $http->get($models_url, 
+            headers => { 
+                ($api_key ? ('Authorization' => "Bearer $api_key") : ()),
+                'Accept' => 'application/json',
+            }
+        );
+        
+        unless ($resp->{success}) {
+            log_debug('ModelCapabilitiesManager', "${provider} models API failed: HTTP " . $resp->{status});
+            $self->{_models_listing_unavailable}{$provider} = 1;
+            return undef;
+        }
+        
+        my $data;
+        eval {
+            $data = decode_json($resp->{content});
+        };
+        if ($@) {
+            log_debug('ModelCapabilitiesManager', "Failed to parse ${provider} response: $@");
+            $self->{_models_listing_unavailable}{$provider} = 1;
+            return undef;
+        }
+        $models = $data->{data} || $data->{models} || [];
+        $self->{_models_listing_cache}{$provider} = { url => $models_url, models => $models };
     }
     
     # Find the specific model. Use _find_model_in_list so case-insensitive
     # and prefix-stripped matches work (server may return canonical mixed-case
     # ids like "MiniMax-M3" while caller passes lowercase "minimax-m3").
-    my $models = $data->{data} || $data->{models} || [];
     my $m = $self->_find_model_in_list($models, $model, 'id');
     if ($m) {
         my $permuted_model = $m->{permuted_model} || undef;
@@ -2721,19 +2733,30 @@ sub _query_llama_props_data {
     return undef unless $origin;
     my $props_url = "${origin}/props";
 
+    # One /props document per server serves every model lookup on that
+    # server, and a server that has no /props answers the same way every
+    # time. Both the answer and the failure are remembered on this
+    # instance: a caller walking a lineup (/api models --capabilities)
+    # would otherwise issue one probe per model.
+    return $self->{_props_cache}{$origin}{data}
+        if exists $self->{_props_cache}{$origin};
+
     my $http = $self->get_http();
     my $resp = eval { $http->get($props_url) };
     if ($@ || !$resp || !$resp->{success}) {
         log_debug('ModelCapabilitiesManager', "llama.cpp /props not available at $props_url");
+        $self->{_props_cache}{$origin} = { data => undef };
         return undef;
     }
 
     my $data = safe_decode_json($resp->{content});
     if ($@) {
         log_debug('ModelCapabilitiesManager', "llama.cpp /props parse error: $@");
+        $self->{_props_cache}{$origin} = { data => undef };
         return undef;
     }
 
+    $self->{_props_cache}{$origin} = { data => $data };
     return $data;
 }
 
