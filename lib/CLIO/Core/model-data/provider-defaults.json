@@ -78,6 +78,29 @@
         "default_effort": "medium"
       }
     },
+    "gufo": {
+      "default_model": "local-model",
+      "local_inference": 1,
+      "max_context_tokens": 65536,
+      "max_output_tokens": 16384,
+      "supports_streaming": 1,
+      "supports_tools": 1,
+      "reasoning_schema": {
+        "mode": "effort",
+        "param": "reasoning_effort",
+        "values": [
+          "none",
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "default_effort": "medium",
+        "off_value": "none"
+      }
+    },
     "llama.cpp": {
       "default_model": "local-model",
       "exposes_props": 1,

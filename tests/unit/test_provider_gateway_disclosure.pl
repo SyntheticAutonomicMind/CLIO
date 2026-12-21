@@ -39,7 +39,7 @@ my @GATEWAYS = qw(
 my @FIRST_PARTY = qw(
     anthropic openai google deepseek nvidia ollama_cloud
     minimax minimax_token zai zai_coding github_copilot
-    llama.cpp lmstudio
+    llama.cpp gufo lmstudio
 );
 
 my %gateway_of = map { $_ => 1 } @GATEWAYS;

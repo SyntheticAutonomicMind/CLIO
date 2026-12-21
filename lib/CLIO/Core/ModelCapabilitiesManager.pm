@@ -761,49 +761,89 @@ sub _fetch_provider_capabilities {
         log_debug('ModelCapabilitiesManager', "Using api_base for $provider: $effective_api_base");
     }
 
-    # For local inference providers (llama.cpp, LM Studio, and any
-    # custom aliases based on them): the API is the primary source for the
-    # runtime context window. We query /v1/models and /props first, then
-    # fall back to the JSON database for model metadata (supports_reasoning,
-    # max_output_tokens, architecture) that the API doesn't report.
+    # For local inference providers (llama.cpp, gufo, LM Studio, and any
+    # custom aliases based on them): the live server is the primary source
+    # for the runtime context window and for what the loaded model can do.
+    # /props reports the context the server was started with (n_ctx),
+    # modalities.vision and chat_template_caps.supports_tools. The static
+    # model database (JSON family entry, then heuristics) fills in the
+    # model-family facts neither endpoint reports: supports_reasoning,
+    # architecture, max_output_tokens.
+    #
+    # The two sources are merged, not chosen between: a model missing from
+    # the database still gets the server's vision/tools/context, and a
+    # database hit still gets the server's vision/tools/context (the JSON
+    # entry describes the model family, not this server's configuration).
     if ($is_local) {
-        # 1. Try the dedicated llama.cpp /v1/models + /props fetcher first.
-        # This queries the live server for model metadata and runtime n_ctx.
-        my $props_ctx = $self->_query_llama_props($effective_api_base)
-            if $effective_api_base;
-        if ($props_ctx && $props_ctx > 0) {
-            log_debug('ModelCapabilitiesManager', "${provider} /props n_ctx=$props_ctx for $model");
-            my $json_caps = $loader->get_model_capabilities_by_provider($base_provider, $model)
-                if $loader;
-            if ($json_caps) {
-                log_debug('ModelCapabilitiesManager', "JSON loader hit (with /props) for ${provider}:${model}");
-                my $caps = $self->_build_caps_from_json($json_caps, $base_provider, $model);
-                $caps->{context_window} = $props_ctx;
-                $caps->{max_prompt_tokens} = $props_ctx;
-                log_debug('ModelCapabilitiesManager', "${provider} /props overrode context to $props_ctx for $model");
-                return $caps;
-            }
-            # /props only (no JSON match)
-            return {
-                context_window       => $props_ctx,
-                max_prompt_tokens    => $props_ctx,
-                max_output_tokens    => 16384,
-                supports_tools       => 1,
-                supports_streaming   => 1,
-                supports_vision      => 0,
-                supports_reasoning   => 0,
-            };
+        my $props_data = $effective_api_base
+            ? $self->_query_llama_props_data($effective_api_base)
+            : undef;
+        my $props_ctx;
+        if ($props_data) {
+            $props_ctx = $props_data->{default_generation_settings}{n_ctx}
+                      || $props_data->{n_ctx};
         }
-        log_debug('ModelCapabilitiesManager', "${provider} /props query failed, falling back to JSON for $model");
 
-        # 2. Fallback: JSON database (without /props override since /props failed)
+        my $model_caps;
         if ($loader) {
-            my $json_caps = $loader->get_model_capabilities_by_provider($base_provider, $model);
-            if ($json_caps) {
-                log_debug('ModelCapabilitiesManager', "JSON loader hit for ${provider}:${model}");
-                my $caps = $self->_build_caps_from_json($json_caps, $base_provider, $model);
-                return $caps;
+            $model_caps = $loader->get_model_capabilities_by_provider($base_provider, $model)
+                || $loader->match_heuristics($model);
+        }
+
+        if ($props_data || $model_caps) {
+            my $caps = $model_caps
+                ? $self->_build_caps_from_json($model_caps, $base_provider, $model)
+                : {
+                    provider             => $base_provider,
+                    model                => $model,
+                    context_window       => undef,
+                    max_prompt_tokens    => undef,
+                    max_output_tokens    => undef,
+                    supports_tools       => undef,
+                    supports_streaming   => 1,
+                    supports_vision      => undef,
+                    supports_reasoning   => undef,
+                    capabilities         => [],
+                    raw                  => {},
+                };
+
+            if ($props_data) {
+                if ($props_ctx && $props_ctx > 0) {
+                    log_debug('ModelCapabilitiesManager',
+                        "${provider} /props n_ctx=$props_ctx for $model");
+                    $caps->{context_window}    = $props_ctx;
+                    $caps->{max_prompt_tokens} = $props_ctx;
+                }
+                if (ref($props_data->{modalities}) eq 'HASH'
+                    && defined $props_data->{modalities}{vision}) {
+                    $caps->{supports_vision} = $props_data->{modalities}{vision} ? 1 : 0;
+                }
+                if (ref($props_data->{chat_template_caps}) eq 'HASH'
+                    && defined $props_data->{chat_template_caps}{supports_tools}) {
+                    $caps->{supports_tools} = $props_data->{chat_template_caps}{supports_tools} ? 1 : 0;
+                }
+                $caps->{quantization} //= $props_data->{model_ftype};
+                my $raw = ref($caps->{raw}) eq 'HASH' ? $caps->{raw} : {};
+                $caps->{raw} = { %$raw, props => $props_data };
             }
+
+            require CLIO::Core::Defaults;
+            $caps->{supports_tools}    //= 1;   # Modern local servers support tools by default
+            $caps->{supports_streaming} = 1;
+            $caps->{supports_vision}   //= 0;
+            $caps->{supports_reasoning} //= 0;
+            $caps->{max_output_tokens} //= CLIO::Core::Defaults::DEFAULT_MAX_OUTPUT_TOKENS();
+
+            log_debug('ModelCapabilitiesManager', sprintf(
+                "%s capabilities for %s: ctx=%s, tools=%s, vision=%s, reasoning=%s, output=%s%s",
+                $provider, $model,
+                $caps->{context_window} // 'undef',
+                $caps->{supports_tools} // 'undef',
+                $caps->{supports_vision} // 'undef',
+                $caps->{supports_reasoning} // 'undef',
+                $caps->{max_output_tokens} // 'undef',
+                $props_data ? ' (props)' : ''));
+            return $caps;
         }
         log_debug('ModelCapabilitiesManager', "${provider} /props and JSON both failed for $model");
     }

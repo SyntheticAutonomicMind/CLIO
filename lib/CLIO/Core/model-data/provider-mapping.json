@@ -57,6 +57,10 @@
         "qwen3-next-80b-a3b-instruct"
       ]
     },
+    "gufo": {
+      "model_id_format": "basename",
+      "models": []
+    },
     "llama.cpp": {
       "model_id_format": "basename",
       "models": [

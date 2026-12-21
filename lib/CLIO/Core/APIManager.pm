@@ -2041,6 +2041,22 @@ sub _inject_reasoning_params {
         return;
     }
 
+    # Some effort-mode servers think by default when the parameter is
+    # absent, so "not sending" does not turn reasoning off - it leaves the
+    # model's own default in place. That is true of gufo, where omitting
+    # reasoning_effort leaves thinking enabled at the model default. A
+    # provider that reports the value meaning "off" (off_value) needs it
+    # sent explicitly so thinking_mode=disabled and hidden thinking
+    # actually disable thinking instead of silently thinking anyway.
+    if ($mode eq 'effort' && $model_supports && !$send && $schema->{off_value}) {
+        my $off = $schema->{off_value};
+        $off = $schema->{value_map}{$off}
+            if $schema->{value_map} && exists $schema->{value_map}{$off};
+        $payload->{$schema->{param}} = $off;
+        log_debug('APIManager', "Added $schema->{param}=$off (thinking off) for $model");
+        return;
+    }
+
     return unless $send;
 
     # Resolve and validate the effort value

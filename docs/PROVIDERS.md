@@ -34,6 +34,7 @@
 | **NVIDIA NIM** | `nvidia` | API Key | Own |
 | **Vercel AI Gateway** | `vercel` | API Key | Gateway |
 | **llama.cpp** | `llama.cpp` | None | Local |
+| **gufo** | `gufo` | None | Local |
 | **LM Studio** | `lmstudio` | None | Local |
 
 Models change frequently. After configuring your provider, use `/api models` to see the current list of available models.
@@ -970,6 +971,63 @@ No API key needed - connects to `http://localhost:8080` by default.
 
 ---
 
+### gufo
+
+**Best for:** Privacy-focused users running gufo's native models with reasoning control
+
+**Requirements:**
+- A gufo server running (`gufo serve llm --model <file>`)
+- gufo serves one model per process; the model name must match what it serves
+
+**Setup gufo:**
+```bash
+gufo serve --host 127.0.0.1 --port 8080 llm --model /path/to/model.gguf
+```
+
+**Configure CLIO:**
+```bash
+clio --new
+/api set provider gufo
+/api show
+```
+
+No API key needed. gufo and llama.cpp both default to port 8080, so CLIO cannot
+tell them apart from the URL alone - select `gufo` explicitly. To keep the local
+provider you already use for llama.cpp and add gufo alongside it, register a
+custom alias:
+
+```bash
+/api provider add nimo gufo http://nimo:9090/v1/chat/completions
+/api set provider nimo
+```
+
+**Reasoning control:**
+
+gufo accepts one provider-neutral effort scale on every chat request:
+
+| Value | Effect |
+|-------|--------|
+| `none` | Thinking off |
+| `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | Thinking on at that effort |
+
+gufo clamps the requested level to what the loaded model supports, so any value
+is accepted. CLIO maps its own settings onto that scale:
+
+| CLIO setting | Request sent |
+|--------------|--------------|
+| `/api set thinking on` + `thinking_effort <level>` | `reasoning_effort: <level>` |
+| `/api set thinking off` | `reasoning_effort: none` |
+| `/api set thinking_mode enabled` | `reasoning_effort: <level>` regardless of display |
+| `/api set thinking_mode disabled` | `reasoning_effort: none` |
+
+For gufo, CLIO does not send `temperature`, `top_p` or `top_k` unless you set
+them - the server picks per-mode sampling presets and an explicit request value
+overrides them. Effort is part of the rendered prompt for Qwen, DeepSeek,
+Inkling and NemoChonk, so changing it mid-conversation invalidates the server's
+prompt cache.
+
+---
+
 ### LM Studio
 
 **Best for:** GUI-based model management, easy setup for beginners
@@ -1057,7 +1115,7 @@ CLIO applies a tiered `--max-time` to provider requests so a slow upstream does 
 |------|--------------|------------------|
 | Cloud | **300 s** | Direct provider connections (OpenAI, Anthropic, Google, DeepSeek, NVIDIA, MiniMax, Z.AI, GitHub Copilot, Ollama Cloud, KiloCode) |
 | Route-based | **300 s** | Multi-hop providers that add an intermediate proxy (OpenRouter, OrcaRouter, Opper, Cheaper Inference, cheapaimodel, Standard Compute, MartLLM, Vercel AI Gateway) |
-| Local | **900 s** | Inference servers running on this machine (llama.cpp, LM Studio) |
+| Local | **900 s** | Inference servers running on this machine (llama.cpp, gufo, LM Studio) |
 
 The tier is selected per provider via two flags propagated through `build_endpoint_config()`:
 

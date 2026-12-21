@@ -90,7 +90,7 @@ That means CLIO can help with real development work, not just produce text.
 - OpenRouter API key with MiniMax (recommended), OR
 - GitHub Copilot subscription (supports GPT, Claude, and more), OR
 - API key from any supported provider: OpenAI, Anthropic, Google Gemini, DeepSeek, MiniMax, OR
-- Local model server: llama.cpp, LM Studio (no API key needed)
+- Local model server: llama.cpp, gufo, LM Studio (no API key needed)
 
 ### Installation Steps
 
@@ -186,7 +186,7 @@ All `/api set` commands save globally by default. To set a value for the current
 
 Use `/api show` to see your current configuration and whether any values are session overrides.
 
-See [PROVIDERS.md](PROVIDERS.md) for setup instructions for all 24 providers.
+See [PROVIDERS.md](PROVIDERS.md) for setup instructions for all 25 providers.
 
 **Optional Environment Variables**
 

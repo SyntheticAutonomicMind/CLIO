@@ -479,7 +479,7 @@ Connect to external tool servers via the Model Context Protocol. See [MCP Integr
 
 ## 3. AI Providers
 
-CLIO supports 24 AI providers out of the box. Switch between them at any time - even mid-session.
+CLIO supports 25 AI providers out of the box. Switch between them at any time - even mid-session.
 
 | Provider | Type | Authentication |
 |----------|------|---------------|
@@ -506,6 +506,7 @@ CLIO supports 24 AI providers out of the box. Switch between them at any time - 
 | **NVIDIA NIM** | Cloud | API key |
 | **Vercel AI Gateway** | Cloud | API key |
 | **llama.cpp** | Local | None |
+| **gufo** | Local | None |
 | **LM Studio** | Local | None |
 
 ### Switching Providers

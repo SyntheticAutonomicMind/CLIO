@@ -222,6 +222,19 @@
         "supports_tools": 1,
         "supports_vision": 0
       },
+      "name": "qwen-4",
+      "pattern": "qwen[-_ ]?4(?:[^0-9.]|$)",
+      "priority": 98
+    },
+    {
+      "capabilities": {
+        "context_window": 262144,
+        "max_output_tokens": 16384,
+        "supports_reasoning": 1,
+        "supports_streaming": 1,
+        "supports_tools": 1,
+        "supports_vision": 0
+      },
       "name": "qwen-3",
       "pattern": "qwen.*3",
       "priority": 90
@@ -600,6 +613,45 @@
       "capabilities": {
         "context_window": 1048576,
         "max_output_tokens": 32768,
+        "supports_tools": 1,
+        "supports_streaming": 1,
+        "supports_vision": 0,
+        "supports_reasoning": 1
+      }
+    },
+    {
+      "name": "nemochonk",
+      "pattern": "nemochonk",
+      "priority": 85,
+      "capabilities": {
+        "context_window": 131072,
+        "max_output_tokens": 16384,
+        "supports_tools": 1,
+        "supports_streaming": 1,
+        "supports_vision": 0,
+        "supports_reasoning": 1
+      }
+    },
+    {
+      "name": "inkling",
+      "pattern": "inkling",
+      "priority": 85,
+      "capabilities": {
+        "context_window": 131072,
+        "max_output_tokens": 16384,
+        "supports_tools": 1,
+        "supports_streaming": 1,
+        "supports_vision": 0,
+        "supports_reasoning": 1
+      }
+    },
+    {
+      "name": "loom",
+      "pattern": "\\bloom\\b",
+      "priority": 85,
+      "capabilities": {
+        "context_window": 131072,
+        "max_output_tokens": 16384,
         "supports_tools": 1,
         "supports_streaming": 1,
         "supports_vision": 0,

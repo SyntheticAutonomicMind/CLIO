@@ -38,7 +38,7 @@ Users can override any setting via /api commands, but these are the defaults.
 
 =head2 Roster
 
-The registry holds 23 providers. The display names below are what the
+The registry holds 25 providers. The display names below are what the
 registry keys map to; the key is listed first, since that is what users
 type.
 
@@ -48,6 +48,7 @@ type.
     google            Google Gemini
     deepseek          DeepSeek
     llama.cpp         llama.cpp (Local)
+    gufo              gufo (Local)
     lmstudio          LM Studio
     ollama_cloud      Ollama Cloud
     openrouter        OpenRouter
@@ -269,6 +270,37 @@ my %PROVIDERS = (
         },
     },
     
+    gufo => {
+        name => 'gufo (Local)',
+        api_base => 'http://localhost:8080/v1/chat/completions',
+        model => 'local-model',
+        requires_auth => 'none',
+        third_party_gateway => 0,
+        supports_tools => 1,
+        supports_streaming => 1,
+        slow_api => 1,  # Local inference is significantly slower than cloud APIs
+        local_inference => 1,
+        capability_fetcher => 'llama_cpp',  # gufo reports /props in llama.cpp shape
+        default_reasoning_mode => 'effort',  # gufo takes reasoning_effort natively
+        # No exposes_props: the flag gates CLIO's in-flight reasoning abort via
+        # POST /v1/chat/completions/control, and gufo has no control endpoint
+        # (it 404s, so the detector would error on every runaway loop). /props
+        # is still queried for capability discovery through local_inference.
+        # No url_detection_patterns: gufo and llama.cpp share port 8080, so a
+        # URL cannot tell them apart. Select gufo explicitly.
+        endpoint => {
+            path_suffix => '',
+            temperature_range => [0.0, 2.0],
+            supports_tools => 1,
+            # No sampling_defaults: gufo applies per-model, per-thinking-mode
+            # presets when a request omits sampling values, and an explicit
+            # CLIO value would override them. gufo maps reasoning_effort
+            # natively, so requires_no_reasoning (a llama.cpp workaround) must
+            # stay off here and the reasoning_schema in provider-defaults.json
+            # drives injection.
+        },
+    },
+
     ollama_cloud => {
         name => 'Ollama Cloud',
         api_base => 'https://ollama.com/v1/chat/completions',
