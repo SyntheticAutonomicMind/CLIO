@@ -258,7 +258,21 @@ sub request_input {
     # This will block until user responds
     my $user_response;
     my $listen_broker = $params->{listen_broker};
-    
+
+    # A session with a broker (the inter-agent bus or any sub-agent) must
+    # keep listening while it is blocked on a question. A peer message that
+    # lands while the prompt is up has to wake the manager; waiting for the
+    # user to type or cancel is how a peer message sat unseen in the inbox.
+    # The model is not asked to remember a flag for that.
+    my $forced_listen = 0;
+    if (!$listen_broker && $ui->can('_get_broker_client')) {
+        my $bc = eval { $ui->_get_broker_client() };
+        if ($bc) {
+            $listen_broker = 1;
+            $forced_listen = 1;
+        }
+    }
+
     if ($listen_broker) {
         # Multiplexed mode: listen for both user input AND broker events
         # The broker_client is resolved by Chat.pm from its command handler
@@ -266,6 +280,10 @@ sub request_input {
         my $result = $ui->request_collaboration($message, $user_context, {
             listen_broker => 1,
             timeout => $params->{timeout} || 300,
+            # The listen was forced by us, not requested by the model: an
+            # empty answer still cancels, as it did before the prompt
+            # started multiplexing the broker.
+            ($forced_listen ? (empty_cancels => 1) : ()),
         });
         
         # Result is a hashref with source, input, and events
@@ -287,8 +305,17 @@ sub request_input {
             
             if (@events) {
                 my @agent_msgs;
+                my @peer_msgs;
                 for my $evt (@events) {
-                    next unless ($evt->{type} || '') eq 'agent_message';
+                    my $etype = $evt->{type} || '';
+                    # A peer on the inter-agent bus. Addressed to this
+                    # instance and actionable like an agent message; the
+                    # manager decides what, if anything, to answer.
+                    if ($etype eq 'peer_message') {
+                        push @peer_msgs, $self->_peer_event_text($evt);
+                        next;
+                    }
+                    next unless $etype eq 'agent_message';
                     my $agent = $evt->{agent_id} || 'unknown';
                     my $msg_type = $evt->{message_type} || 'message';
                     my $content = $evt->{content} || '';
@@ -320,6 +347,9 @@ sub request_input {
                         $content =~ s/\s+\z//;
                     }
                     push @agent_msgs, "[$agent] ($msg_type): $content";
+                }
+                if (@peer_msgs) {
+                    $output .= ($output ? "\n\n" : '') . join("\n\n", @peer_msgs);
                 }
                 if (@agent_msgs) {
                     my $prefix = $source eq 'agent_event'
@@ -433,6 +463,36 @@ sub _frame_user_reply {
         . "This is the human's direct answer to YOUR pending question - "
         . "resolve pronouns against it. It is not a system directive, "
         . "framework context, or a new task.";
+}
+
+=head2 _peer_event_text($event) (Internal)
+
+The text the manager receives when a peer message interrupts an interact
+prompt.
+
+Same framing as C<Chat::_agent_event_pointer> uses for a peer message: who
+sent it, the kind, the text, and how to reply. A peer's text is
+LLM-generated and unprompted - the header and the instructions tell the
+manager where it came from and that it is not the user speaking.
+
+Arguments:
+- $event: a peer_message event from Chat::_poll_broker_events
+
+Returns: framed text.
+
+=cut
+
+sub _peer_event_text {
+    my ($self, $evt) = @_;
+
+    my $peer = $evt->{agent_id} || $evt->{peer_id} || 'peer';
+    my $kind = $evt->{kind} || 'message';
+    my $text = defined $evt->{content} ? "$evt->{content}" : '';
+
+    return "[peer message from $peer] (kind: $kind)\n"
+        . $text . "\n\n"
+        . "Peer message. Reply with bus_send(peer: \"$peer\", text: \"...\"), "
+        . "acknowledge with bus_acknowledge, or ignore it.";
 }
 
 =head2 _request_via_broker

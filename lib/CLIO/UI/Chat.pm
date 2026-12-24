@@ -2504,11 +2504,11 @@ sub request_collaboration {
     my @accumulated_events;
     my $event_callback;
     
-    # Resolve broker_client from SubAgent command handler if not explicitly provided
+    # Resolve broker_client the same way the idle prompt does (the sub-agent
+    # command handler, or the agent's own client) when the caller did not
+    # pass one. Without a client there is nothing to poll for peer messages.
     if ($listen_broker && !$broker_client) {
-        if ($self->{command_handler} && $self->{command_handler}{subagent_cmd}) {
-            $broker_client = $self->{command_handler}{subagent_cmd}{broker_client};
-        }
+        $broker_client = $self->_get_broker_client();
     }
     
     if ($listen_broker && $broker_client) {
@@ -2578,20 +2578,25 @@ sub request_collaboration {
         # an actionable agent message arrived that needs AI attention
         if (ref $response eq 'HASH' && ($response->{type} || '') eq '__AGENT_EVENT__') {
             my $partial = $response->{partial_input} || '';
-            return { source => 'agent_event', input => undef, events => \@accumulated_events, partial_input => $partial };
+            # The prompt was broken by an event: the alerts for those events
+            # are consumed here so the idle prompt does not break again for
+            # the same message (the caller has the text in the result).
+            return { source => 'agent_event', input => undef, events => \@accumulated_events,
+                     alerts => $self->consume_agent_alerts(), partial_input => $partial };
         }
         
         unless (defined $response) {
             print "\n";
-            if ($listen_broker) {
-                return { source => 'user', input => undef, events => \@accumulated_events };
+            if ($listen_broker && !$options->{empty_cancels}) {
+                return { source => 'user', input => undef, events => \@accumulated_events,
+                         alerts => $self->consume_agent_alerts() };
             }
             return undef;  # EOF or cancelled
         }
         
         # Handle empty response
         if (!length($response)) {
-            if ($listen_broker) {
+            if ($listen_broker && !$options->{empty_cancels}) {
                 # In broker mode, empty input is not cancellation - it's just enter
                 print $self->colorize("(Empty input - type a response or \@agent-N to message an agent)\n", 'DIM');
                 next;
@@ -2642,7 +2647,8 @@ sub request_collaboration {
                         
                         log_debug('Chat', "Multiline input received, length=" . length($multiline_content));
                         if ($listen_broker) {
-                            return { source => 'user', input => $multiline_content, events => \@accumulated_events };
+                            return { source => 'user', input => $multiline_content, events => \@accumulated_events,
+                                     alerts => $self->consume_agent_alerts() };
                         }
                         return $multiline_content;
                     }
@@ -2674,7 +2680,8 @@ sub request_collaboration {
             if (!$continue) {
                 print $self->colorize("(Collaboration ended by /exit command)\n", 'SYSTEM');
                 if ($listen_broker) {
-                    return { source => 'user', input => undef, events => \@accumulated_events };
+                    return { source => 'user', input => undef, events => \@accumulated_events,
+                             alerts => $self->consume_agent_alerts() };
                 }
                 return undef;
             }
@@ -2686,7 +2693,8 @@ sub request_collaboration {
                 
                 # Return the prompt without echoing it back
                 if ($listen_broker) {
-                    return { source => 'user', input => $ai_prompt, events => \@accumulated_events };
+                    return { source => 'user', input => $ai_prompt, events => \@accumulated_events,
+                             alerts => $self->consume_agent_alerts() };
                 }
                 return $ai_prompt;
             }
@@ -2713,7 +2721,8 @@ sub request_collaboration {
         }
         
         if ($listen_broker) {
-            return { source => 'user', input => $response, events => \@accumulated_events };
+            return { source => 'user', input => $response, events => \@accumulated_events,
+                     alerts => $self->consume_agent_alerts() };
         }
         return $response;
     }

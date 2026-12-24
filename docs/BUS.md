@@ -231,6 +231,20 @@ needs nothing pointed at CLIO to be heard.
   according to its own push attempts; the watch is a second path to the
   same row, not an acknowledgement.
 
+### When the manager is woken
+
+A peer message is relayed into the session's broker inbox as `peer_message`
+and the manager is interrupted wherever it is waiting for the user:
+
+- **Idle prompt** - the readline event callback polls the broker and breaks
+  the prompt; the manager gets the peer message inline with `bus_send` /
+  `bus_acknowledge` instructions.
+- **`interact` prompt** - the same poll runs while the tool waits for the
+  user. The model does not pass `listen_broker` for this to happen: when the
+  session has a broker (the bus started one), the prompt multiplexes it.
+  A peer message breaks the prompt and is rendered into the tool result; an
+  empty answer or EOF still cancels, as before.
+
 ### Tokens
 
 - The token this instance accepts is read from the env var named by
