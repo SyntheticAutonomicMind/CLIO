@@ -171,7 +171,12 @@ use constant DEFAULT_CONFIG => {
     # Inter-agent bus (CLIO::Bus): join the bus when a session starts, and
     # expose the bus_operations tool. Off by default - a bus is an opt-in
     # capability. See /bus join and docs/BUS.md.
+    # bus_enabled: the bus is CONFIGURED (peers, token) - set by /bus join.
+    # bus_connect: THIS SESSION joined the bus - set by --bus-connect or
+    # /bus join, never persisted. Without it no listener starts and no peer
+    # message arrives, whatever the config says.
     bus_enabled => 0,
+    bus_connect => 0,
     bus_identity => '',            # fixed identity; empty = per-session clio-<short>
     bus_identity_prefix => 'clio', # prefix for a generated identity
     bus_listen => '127.0.0.1:8199', # listen address for the inbound endpoint

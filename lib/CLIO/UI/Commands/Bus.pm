@@ -71,8 +71,9 @@ sub handle {
 
     if ($sub eq 'help' || $sub eq '?') { return $self->cmd_help; }
     if ($sub eq 'status' || $sub eq 'st') { return $self->cmd_status; }
-    if ($sub eq 'join' || $sub eq 'connect') { return $self->cmd_join(@args); }
-    if ($sub eq 'leave' || $sub eq 'disconnect') { return $self->cmd_leave; }
+    if ($sub eq 'join') { return $self->cmd_join(@args); }
+    if ($sub eq 'connect') { return $self->cmd_connect(@args); }
+    if ($sub eq 'leave' || $sub eq 'disconnect') { return $self->cmd_leave(@args); }
     if ($sub eq 'peers') { return $self->cmd_peers; }
     if ($sub eq 'peer') { return $self->cmd_peer(@args); }
     if ($sub eq 'send') { return $self->cmd_send(@args); }
@@ -99,11 +100,19 @@ sub _session_id {
     return $session && $session->can('id') ? $session->id : undef;
 }
 
+sub _working_directory {
+    my ($self) = @_;
+    my $chat = $self->{chat};
+    return $chat->_bus_working_directory() if $chat && $chat->can('_bus_working_directory');
+    return undef;
+}
+
 sub _bus_config {
     my ($self) = @_;
     return $self->{_bus_config} ||= CLIO::Bus::Config->new(
-        config     => $self->_config,
-        session_id => $self->_session_id,
+        config            => $self->_config,
+        session_id        => $self->_session_id,
+        working_directory => $self->_working_directory,
     );
 }
 
@@ -195,24 +204,35 @@ sub cmd_status {
 
     $self->display_command_header('INTER-AGENT BUS');
 
+    my $connected = $bus->connect;
+
     my $state = 'disabled';
     my $note  = '';
 
     if (!$bus->enabled) {
-        $state = 'disabled';
+        $state = 'not configured';
         $note  = '/bus join <peer> <url>';
+    } elsif (!$connected) {
+        $state = 'configured, not connected in this session';
+        $note  = '/bus connect (this session), /bus connect --persist (this project), or --bus-connect';
     } elsif (!length $bus->token) {
         $state = 'no token';
         $note  = '/bus token';
     } elsif (!grep { $_->{enabled} } values %{ $bus->peers }) {
-        $state = 'listening, no peers';
+        $state = 'connected, no peers';
         $note  = '/bus join <peer> <url>';
     } else {
         my $rec = CLIO::Bus::Launch->service_record($self->_lock_file);
-        $state = $rec ? 'active' : 'configured, service not running';
-        $note  = $rec ? '' : 'start a session with bus_enabled (or /bus join)';
+        $state = $rec ? 'active' : 'connected, service not running';
+        $note  = $rec ? '' : 'start a session with --bus-connect (or /bus connect)';
     }
 
+    my $scope = $bus->connect_persistent
+        ? 'project (' . $bus->project_file . ')'
+        : ($self->{chat}{config} && $self->{chat}{config}->get('bus_connect')
+            ? 'this session only' : 'not connected');
+    $self->display_key_value('session',   $connected ? 'connected' : 'not connected', 18);
+    $self->display_key_value('scope',     $scope, 18);
     $self->display_key_value('state',     $state, 18);
     $self->display_key_value('identity',  $bus->identity, 18);
     $self->display_key_value('listen',    $bus->listen, 18);
@@ -344,14 +364,9 @@ sub cmd_join {
             "This instance accepts the token from ${\ $bus->token_env } (or ${\ $bus->token_file }).");
     }
 
-    # Start (or restart) the service for this session.
-    my $subagent_cmd = $self->{chat}{command_handler}
-        && $self->{chat}{command_handler}{subagent_cmd};
-    if ($subagent_cmd) {
-        eval { $subagent_cmd->ensure_broker($self->_session_id) };
-    }
-    $self->{chat}{_bus_started} = 0;
-    my $started = eval { $self->{chat}->_start_bus_service() };
+    # Start this session on the bus (a session action; a later session must
+    # ask again with --bus-connect, /bus connect, or the project opt-in).
+    $self->_session_connect();
 
     # What the user pastes on the peer side.
     my $setup;
@@ -385,10 +400,122 @@ sub cmd_join {
     return;
 }
 
-# -- leave --------------------------------------------------------------
+# -- connect / leave ----------------------------------------------------
+
+=head2 _session_connect
+
+Connect THIS session to the configured bus: set the runtime switch, offer the
+bus tool to the model, start the broker (the relay target) and the service.
+
+=cut
+
+sub _session_connect {
+    my ($self) = @_;
+
+    my $bus = $self->_bus_config;
+    unless ($bus->enabled) {
+        $self->display_error_message("The bus is not configured. Use: /bus join <peer> <url>");
+        return 0;
+    }
+
+    # The --input path has no chat loop to deliver a peer message into; there
+    # is nothing to connect to.
+    if ($self->{chat}{non_interactive}) {
+        $self->display_system_message(
+            "Configuration saved. The bus service starts when an interactive session runs (headless is not supported yet).");
+        return 0;
+    }
+
+    $self->_config->set('bus_connect', 1, 0);  # session only, never persisted
+    my $registered = eval { $self->{chat}->_set_bus_tool(1) };
+    if ($registered && !$self->{chat}{_bus_tool_noted}) {
+        $self->{chat}{_bus_tool_noted} = 1;
+        $self->display_system_message("Connected in this session: bus_send / bus_inbox / bus_acknowledge are available to the model.");
+    }
+
+    my $subagent_cmd = $self->{chat}{command_handler}
+        && $self->{chat}{command_handler}{subagent_cmd};
+    if ($subagent_cmd) {
+        eval { $subagent_cmd->ensure_broker($self->_session_id) };
+    }
+    # _start_bus_service is idempotent: if this session already has a live
+    # service it says so instead of forking a second listener.
+    eval { $self->{chat}->_start_bus_service() };
+
+    return 1;
+}
+
+=head2 cmd_connect
+
+`/bus connect` - connect this session to the configured bus.
+`/bus connect --persist` - also record a project-scoped opt-in
+(`<project>/.clio/bus.json` `connect: true`), so sessions started in this
+project join automatically.
+
+=cut
+
+sub cmd_connect {
+    my ($self, @args) = @_;
+    my $persist = grep { $_ eq '--persist' } @args;
+
+    my $bus = $self->_bus_config;
+    unless ($bus->enabled) {
+        $self->display_error_message("The bus is not configured. Use: /bus join <peer> <url>");
+        return;
+    }
+
+    if ($persist) {
+        unless ($self->_write_project_connect(1)) {
+            $self->display_error_message("Could not write " . $bus->project_file);
+            return;
+        }
+        $self->display_success_message("Project bus opt-in saved: " . $bus->project_file);
+        $self->display_system_message("Sessions started in this project will connect to the bus.");
+    }
+
+    $self->display_key_value('identity', $bus->identity, 14);
+    $self->display_key_value('listen',   $bus->listen, 14);
+    $self->_session_connect();
+    return;
+}
+
+# Write the project-scoped connect switch into <project>/.clio/bus.json.
+sub _write_project_connect {
+    my ($self, $on) = @_;
+
+    my $file = $self->_bus_config->project_file;
+    (my $dir = $file) =~ s{/[^/]+$}{};
+    make_path($dir) if length($dir) && !-d $dir;
+
+    my $data = {};
+    if (-f $file) {
+        open my $fh, '<:encoding(UTF-8)', $file or return 0;
+        my $json = do { local $/; <$fh> };
+        close $fh;
+        my $parsed = eval { CLIO::Util::JSON::decode_json($json || '{}') };
+        $data = $parsed if ref($parsed) eq 'HASH';
+    }
+
+    $data->{connect} = $on ? \1 : \0;
+
+    my $json = eval { CLIO::Util::JSON::encode_json_pretty($data) };
+    $json = CLIO::Util::JSON::encode_json($data) unless defined $json && length $json;
+    atomic_write($file, $json, encoding => 'UTF-8');
+
+    $self->_bus_config->reload_project;
+    $self->{chat}{_bus_config}->reload_project if $self->{chat}{_bus_config};
+    return 1;
+}
 
 sub cmd_leave {
-    my ($self) = @_;
+    my ($self, @args) = @_;
+    my $persist = grep { $_ eq '--persist' } @args;
+
+    if ($persist) {
+        if ($self->_write_project_connect(0)) {
+            $self->display_success_message("Project bus opt-in removed: " . $self->_bus_config->project_file);
+        }
+    }
 
     my $lock = $self->_lock_file;
     my $stopped = CLIO::Bus::Launch->stop_service($lock);
@@ -398,7 +525,17 @@ sub cmd_leave {
         $self->display_system_message("No bus service was running for this session.");
     }
     $self->{chat}{_bus_started} = 0;
-    $self->display_system_message("Messages sent to this identity while offline stay pending on the peer and arrive when a session listens again.");
+    $self->{chat}{_bus_joined}  = 0;
+
+    # Leaving is a session action: clear the runtime connect switch and take
+    # the bus tool away from the model for the rest of this session.
+    if ($self->_config) {
+        $self->_config->set('bus_connect', 0, 0);
+    }
+    eval { $self->{chat}->_set_bus_tool(0) };
+
+    $self->display_system_message("This session is no longer connected to the bus (peers stay configured).");
+    $self->display_system_message("Messages sent to this identity while offline stay pending on the peer and arrive when a session with --bus-connect listens again.");
     return;
 }
 
@@ -803,8 +940,10 @@ sub cmd_help {
     $self->display_command_header('INTER-AGENT BUS');
     $self->display_section_header('COMMANDS');
     $self->display_command_row('/bus [status]', 'Show bus state: identity, listen, peers, traffic', 40);
-    $self->display_command_row('/bus join <peer> [url]', 'Join the bus and add a peer', 40);
-    $self->display_command_row('/bus leave', 'Stop the bus service for this session', 40);
+    $self->display_command_row('/bus join <peer> [url]', 'Configure a peer and connect this session', 40);
+    $self->display_command_row('/bus connect [--persist]', 'Connect this session; --persist opts the project in', 40);
+    $self->display_command_row('/bus disconnect [--persist]', 'Disconnect this session (alias: leave)', 40);
+    $self->display_command_row('/bus leave [--persist]', 'Stop the bus service for this session', 40);
     $self->display_command_row('/bus peers', 'List peers and their live state', 40);
     $self->display_command_row('/bus peer add <id> <url>', 'Add one peer', 40);
     $self->display_command_row('/bus peer rm <id>', 'Remove one peer', 40);

@@ -171,7 +171,15 @@ sub _plugin_profiles {
     my @profiles;
     my $pm = eval {
         require CLIO::Core::PluginManager;
-        CLIO::Core::PluginManager->instance();
+        my $inst = CLIO::Core::PluginManager->instance();
+        if (!$inst) {
+            # The bus command can run before the plugin system is started
+            # (a session with no AI agent yet, or --input mode). Profiles are
+            # needed then too, so load plugins on first ask.
+            $inst = CLIO::Core::PluginManager->new();
+            $inst->load_plugins();
+        }
+        $inst;
     };
     return @profiles unless $pm;
 

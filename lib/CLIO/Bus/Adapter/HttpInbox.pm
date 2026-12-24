@@ -212,6 +212,79 @@ sub setup {
     };
 }
 
+=head2 watch(%args)
+
+Read the peer's bus view and return the messages it sent to us that are
+newer than a cursor. This is how CLIO receives from a peer that does not
+push to a CLIO listener (or pushed to some other endpoint): the connection is
+made by CLIO, to the peer's listener.
+
+Arguments:
+- our_id - this instance's identity; a message addressed to it (or `*`) is ours
+- since  - only messages with sent_at greater than this
+
+Returns: { messages => [ ... ], error => '' } - each message is a wire
+payload (id, from, to, text, sent_at, in_reply_to, thread, kind).
+
+=cut
+
+sub watch {
+    my ($self, %args) = @_;
+
+    my $our_id = $args{our_id};
+    my $since  = $args{since} || 0;
+    my $peer   = $self->{peer};
+    my $url    = $peer->view_url;
+
+    my $response = eval { $self->_http->get($url, headers => $self->_headers) };
+    if ($@ || !$response) {
+        return { messages => [], error => ($@ || 'no response') };
+    }
+
+    my $status = $response->{status} || 0;
+    if (!$status || $status == 599) {
+        my $reason = $response->{reason} || $response->{content} || 'connection failed';
+        $reason =~ s/\s+/ /g;
+        return { messages => [], error => $reason };
+    }
+    if ($status < 200 || $status >= 300) {
+        return { messages => [], error => "HTTP $status at $url" };
+    }
+
+    my $data = eval { decode_json($response->{content} || '{}') };
+    unless (ref($data) eq 'HASH') {
+        return { messages => [], error => 'view route did not return a JSON object' };
+    }
+
+    my $raw = $data->{messages};
+    return { messages => [], error => '' } unless ref($raw) eq 'ARRAY';
+
+    my @ours;
+    for my $m (@$raw) {
+        next unless ref($m) eq 'HASH';
+        # From the peer's point of view an outbound row is one it sent. We
+        # want the ones addressed to us.
+        next unless (($m->{direction} // '') eq 'out');
+        next if (($m->{from} // '') eq ($our_id // ''));
+        next unless defined $our_id && length $our_id
+            && (($m->{to} // '') eq $our_id || ($m->{to} // '') eq '*');
+        next unless ($m->{sent_at} || 0) > $since;
+
+        push @ours, {
+            id          => $m->{id},
+            from        => $m->{from},
+            to          => $m->{to},
+            text        => $m->{text},
+            sent_at     => $m->{sent_at},
+            in_reply_to => $m->{in_reply_to},
+            thread      => $m->{thread},
+            (defined $m->{kind} ? (kind => $m->{kind}) : ()),
+        };
+    }
+
+    return { messages => \@ours, error => '' };
+}
+
 =head2 close()
 
 No persistent connection to close for this adapter.

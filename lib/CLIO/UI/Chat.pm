@@ -248,10 +248,51 @@ sub _get_broker_client {
     return undef;
 }
 
+=head2 _set_bus_tool($on)
+
+Register or unregister the bus_operations tool for this session.
+
+The tool is registered at session start only when `bus_connect` is set (the
+same gate that starts the listener). `/bus join` and `/bus leave` in a live
+session flip both: the tool is registered when this session joins the bus and
+removed when it leaves, so the model surface follows the session state.
+
+Returns: 1 when the tool is now registered, 0 otherwise.
+
+=cut
+
+sub _set_bus_tool {
+    my ($self, $on) = @_;
+
+    my $agent = $self->{ai_agent};
+    my $orch  = $agent && $agent->{orchestrator};
+    my $registry = $orch && $orch->{tool_registry};
+    return 0 unless $registry;
+
+    if (!$on) {
+        $registry->unregister_tool('bus_operations') if $registry->has_tool('bus_operations');
+        return 0;
+    }
+
+    return 1 if $registry->has_tool('bus_operations');
+
+    require CLIO::Tools::BusOperations;
+    my $tool = eval { CLIO::Tools::BusOperations->new(debug => $self->{debug}) };
+    return 0 unless $tool;
+    $registry->register_tool($tool);
+    return 1;
+}
+
 =head2 _start_bus_service
 
-Join the inter-agent bus when the session starts, if `bus_enabled` is set
-and the bus is fully configured (token + at least one peer).
+Join the inter-agent bus when THIS session asked to: `bus_connect` is set
+(--bus-connect, or /bus join in the session) and the bus is configured
+(`bus_enabled`: a token and at least one peer).
+
+The bus is opt-in per session on purpose. A bus that came up in every
+session, in every project, would let a peer influence work that has nothing
+to do with it. `bus_enabled` only says the bus is set up; `bus_connect` says
+this session joined it. Without it nothing starts and no message arrives.
 
 Starts the coordination broker first (the bus relays an inbound message
 into the broker's user inbox, so the broker must exist even in a session
@@ -265,7 +306,18 @@ Returns: 1 when the service started, 0 otherwise.
 sub _start_bus_service {
     my ($self) = @_;
 
-    return 0 if $self->{_bus_started};
+    # Already serving or joined, and the process is still alive: nothing to
+    # do. A second start must not fork a second service (it would either leak
+    # a listener or, with the identity join, quietly do nothing useful).
+    if ($self->{_bus_started}) {
+        return 1 if $self->{_bus_join_pid} && kill(0, $self->{_bus_join_pid});
+        return 1 if $self->{_bus_service_pid} && kill(0, $self->{_bus_service_pid});
+        # The previous service is gone: start a new one.
+        $self->{_bus_started} = 0;
+        $self->{_bus_joined}  = 0;
+        $self->{_bus_join_pid} = undef;
+        $self->{_bus_service_pid} = undef;
+    }
 
     my $config = $self->{config};
     return 0 unless $config;
@@ -273,10 +325,15 @@ sub _start_bus_service {
     my $session_id = $self->{session} && $self->{session}->can('id')
         ? $self->{session}->id
         : undef;
+    my $working_dir = $self->_bus_working_directory();
 
     my $bus_config = eval {
         require CLIO::Bus::Config;
-        CLIO::Bus::Config->new(config => $config, session_id => $session_id);
+        CLIO::Bus::Config->new(
+            config            => $config,
+            session_id        => $session_id,
+            working_directory => $working_dir,
+        );
     };
     if (!$bus_config) {
         log_debug('Chat', "bus config failed: $@");
@@ -284,8 +341,16 @@ sub _start_bus_service {
     }
     $self->{_bus_config} = $bus_config;
 
+    # Session gate: the bus is opt-in. A session joins only when the project
+    # opted in (.clio/bus.json connect: true) or the session asked
+    # (--bus-connect, /bus connect). Configuration alone never connects.
+    return 0 unless $bus_config->connect;
+
+    # A project opt-in counts as this session's connect flag too, so the tool
+    # gate and /bus status agree.
+    $config->set('bus_connect', 1, 0) unless $config->get('bus_connect');
+
     return 0 unless $bus_config->enabled;
-    $self->{_bus_started} = 1;
 
     unless (length $bus_config->token) {
         $self->display_system_message(
@@ -323,25 +388,74 @@ sub _start_bus_service {
         return 0;
     }
 
+    $self->{_bus_started}  = 1;
+    $self->{_bus_identity} = $result->{identity};
+    $self->{_bus_listen}   = $result->{listen};
+
+    # The tool surface follows the session's connect state (a project opt-in
+    # connects before the orchestrator built its registry).
+    eval { $self->_set_bus_tool(1) };
+
+    if ($result->{joined}) {
+        # Another session already serves this identity's bus: this session
+        # joined it rather than binding a second listener.
+        $self->{_bus_joined}      = 1;
+        $self->{_bus_join_pid}    = $result->{host_pid};
+        $self->{_bus_service_pid} = undef;
+        $self->{_bus_cursor}      = time();
+        $self->display_system_message(
+            "bus: joined $result->{identity} on $result->{listen} (already served by pid "
+            . ($result->{host_pid} || '?') . ")");
+        return 1;
+    }
+
     $self->{_bus_service_pid} = $result->{pid};
-    $self->{_bus_identity}    = $result->{identity};
 
     $self->display_system_message(
-        "bus: $result->{identity} listening on " . $bus_config->listen
+        "bus: $result->{identity} listening on $result->{listen}"
         . " - peers: " . join(', ', sort keys %$peers));
+    $self->display_system_message("bus: $result->{note}") if length($result->{note} // '');
 
     return 1;
+}
+
+=head2 _bus_working_directory
+
+The directory the bus config's project scope is resolved from: the session's
+working directory, else the process cwd.
+
+=cut
+
+sub _bus_working_directory {
+    my ($self) = @_;
+    if ($self->{session} && $self->{session}->can('state')) {
+        my $wd = $self->{session}->state()->{working_directory};
+        return $wd if defined $wd && length $wd;
+    }
+    if ($self->{config} && $self->{config}->can('get')) {
+        my $wd = $self->{config}->get('working_directory');
+        return $wd if defined $wd && length $wd;
+    }
+    require Cwd;
+    return Cwd::getcwd();
 }
 
 =head2 _stop_bus_service
 
 Stop the forked bus service this session started (called at session end).
+A session that JOINED an existing bus leaves the listener alone.
 
 =cut
 
 sub _stop_bus_service {
     my ($self) = @_;
     return unless $self->{_bus_started} && $self->{_bus_config};
+
+    if ($self->{_bus_joined}) {
+        $self->{_bus_started} = 0;
+        $self->{_bus_joined}  = 0;
+        return 1;
+    }
 
     my $lock_file = eval {
         require CLIO::Bus::Launch;
@@ -2828,6 +2942,60 @@ sub _agent_event_pointer {
     return join("\n\n", @peer_parts);
 }
 
+=head2 _poll_bus_inbound()
+
+Read inbound peer messages from the shared bus store for a session that
+JOINED an existing bus (another CLIO session owns the listener and relays to
+its own session; a joined session sees the same store and picks up the rows
+itself).
+
+Only messages newer than the cursor set when the session joined are
+delivered, and each message id is delivered once.
+
+Returns: arrayref of peer_message events.
+
+=cut
+
+sub _poll_bus_inbound {
+    my ($self) = @_;
+
+    return [] unless $self->{_bus_joined} && $self->{_bus_config};
+
+    my $store = eval {
+        require CLIO::Bus::Store;
+        CLIO::Bus::Store->new(path => $self->{_bus_config}->store_path);
+    };
+    return [] unless $store;
+    $store->refresh;
+
+    my $cursor = $self->{_bus_cursor} || 0;
+    my $seen   = $self->{_bus_seen_ids} ||= {};
+
+    my @events;
+    for my $m (reverse @{ $store->recent(200) }) {   # oldest first
+        next unless ($m->{direction} || '') eq 'in';
+        next unless ($m->{sent_at} || 0) > $cursor;
+        next if $seen->{ $m->{id} }++;
+
+        my $event = {
+            type         => 'peer_message',
+            agent_id     => $m->{from},
+            peer_id      => $m->{from},
+            message_type => 'peer_message',
+            kind         => $m->{kind} || 'message',
+            content      => $m->{text},
+            thread       => $m->{thread},
+            in_reply_to  => $m->{in_reply_to},
+            timestamp    => $m->{sent_at},
+            id           => $m->{id},
+        };
+        $self->_note_agent_alert($event);
+        push @events, $event;
+    }
+
+    return \@events;
+}
+
 =head2 _poll_broker_events
 
 Poll the broker client for pending events (messages, status updates, exits).
@@ -2970,6 +3138,14 @@ sub _poll_broker_events {
         $self->{_broker_poll_failures}++;
     } else {
         $self->{_broker_poll_failures} = 0;
+    }
+
+    # A session that joined an existing bus reads inbound from the shared
+    # store (the host relays to its own session; this one picks up the same
+    # rows itself).
+    if ($self->{_bus_joined}) {
+        my $bus_events = eval { $self->_poll_bus_inbound() };
+        push @events, @$bus_events if $bus_events && @$bus_events;
     }
 
     # Suppress redundant agent activity. An agent that runs the same tool

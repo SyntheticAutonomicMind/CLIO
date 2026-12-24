@@ -59,6 +59,8 @@ sub start_service {
 
     pipe(my $reader, my $writer) or croak "pipe: $!";
 
+    my $session_pid = $$;   # the session process; the service stops when it is gone
+
     my $pid = fork();
     croak "fork: $!" unless defined $pid;
 
@@ -97,6 +99,7 @@ sub start_service {
                 bus_config    => $bus_config,
                 broker_client => $client,
                 session_id    => $session_id,
+                parent_pid    => $session_pid,
                 debug         => $debug,
             );
         };
@@ -110,12 +113,22 @@ sub start_service {
 
         my $listener = $svc->bind_listener;
         if (!$listener) {
+            if ($svc->joined) {
+                # A live bus with this identity already serves the address:
+                # this session joins it instead of binding a second time.
+                my $owner = $svc->{joined_host} || {};
+                print $writer "JOINED $svc->{identity} $svc->{bound_listen} "
+                    . (($owner->{pid} || 0) . " " . ($owner->{session_id} || '')) . "\n";
+                close $writer;
+                exit 0;
+            }
             print $writer "ERR: " . ($svc->{last_error} || 'could not bind the listen address') . "\n";
             close $writer;
             exit 1;
         }
 
-        print $writer "OK $svc->{identity}\n";
+        print $writer "OK $svc->{identity} $svc->{bound_listen} $svc->{bound_port}"
+            . (defined $svc->{port_note} ? " | $svc->{port_note}" : '') . "\n";
         close $writer;
 
         $svc->run_bound();
@@ -129,8 +142,20 @@ sub start_service {
     $line = '' unless defined $line;
     chomp $line;
 
-    if ($line =~ /^OK\s+(\S+)/) {
-        return { ok => 1, pid => $pid, identity => $1, log_path => $log_path };
+    if ($line =~ /^OK\s+(\S+)\s+(\S+)\s+(\d+)(?:\s*\|\s*(.*))?$/) {
+        return { ok => 1, pid => $pid, identity => $1,
+                 listen => $2, port => $3, note => $4,
+                 log_path => $log_path };
+    }
+
+    if ($line =~ /^JOINED\s+(\S+)\s+(\S+)\s+(\d+)\s*(\S*)/) {
+        # No child to keep: the session joined an existing bus, whose
+        # listener delivers inbound messages. The joined session reads the
+        # shared store for them (see Chat::_poll_bus_inbound).
+        waitpid($pid, 0);
+        $? = 0;
+        return { ok => 1, joined => 1, identity => $1, listen => $2,
+                 host_pid => $3, host_session => $4, log_path => $log_path };
     }
 
     my ($err) = $line =~ /^ERR:\s*(.*)$/;

@@ -44,17 +44,28 @@ my $ctx = { config => $config, session => $session };
 
 my $tool = CLIO::Tools::BusOperations->new();
 
-# --- disabled bus is refused ---------------------------------------------
+# --- the bus is opt-in per session ---------------------------------------
 
 {
     my $r = $tool->execute({ operation => 'status' }, $ctx);
-    ok(!$r->{success}, 'bus_operations refuses when the bus is disabled');
-    like($r->{error} // '', qr/not enabled/i, 'error names the reason');
+    ok(!$r->{success}, 'bus_operations refuses when this session is not connected');
+    like($r->{error} // '', qr/not connected/i, 'error names the reason');
+    like($r->{error} // '', qr/--bus-connect/, 'error says how to connect');
+}
+
+{
+    # configured (bus_enabled) but not connected in this session: still refused
+    $config->set('bus_enabled', 1);
+    $config->set('bus_peers', { 'peer-a' => { url => 'http://127.0.0.1:1', token_env => 'PEER_A_BUS_TOKEN' } });
+    my $r = $tool->execute({ operation => 'status' }, $ctx);
+    ok(!$r->{success}, 'configured but not connected is still refused');
+    like($r->{error} // '', qr/not connected/i, 'the refusal is the session gate');
 }
 
 # --- configure the bus ----------------------------------------------------
 
 $config->set('bus_enabled', 1);
+$config->set('bus_connect', 1, 0);   # session switch: this session joined the bus
 $config->set('bus_peers', { 'peer-a' => { url => 'http://127.0.0.1:1', token_env => 'PEER_A_BUS_TOKEN' } });
 $config->set('bus_identity', 'clio-tooltest');
 

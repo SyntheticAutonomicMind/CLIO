@@ -60,6 +60,7 @@ sub new {
         broker_client => $args{broker_client},
         session_id    => $args{session_id},
         identity      => $bus_config->identity,
+        parent_pid    => $args{parent_pid},   # the session process that forked us
         debug         => $args{debug} || 0,
         listener      => undef,
         _stopped      => 0,
@@ -67,6 +68,9 @@ sub new {
         _outbox_retry_at => 0,
         _lock_file    => $args{lock_file},
         last_error    => '',
+        # The watch cursor starts when the service does: messages already in
+        # the peer's view before this session joined are not replayed.
+        _watch_started => time(),
     }, $class;
 
     $self->{store} ||= CLIO::Bus::Store->new(path => $bus_config->store_path);
@@ -115,20 +119,29 @@ sub authorize {
 sub _lock_path {
     my ($self) = @_;
     return $self->{_lock_file} if $self->{_lock_file};
-    my $port = $self->{bus_config}->listen_port;
+    my $port = $self->{bound_port} || $self->{bus_config}->listen_port;
+    return $self->_lock_file_for_port($port);
+}
+
+sub _lock_file_for_port {
+    my ($self, $port) = @_;
     return $self->{bus_config}->state_dir . "/listen-$port.lock";
 }
 
-=head2 check_lock()
+=head2 check_lock($port)
 
 Return the current listener owner record when the lock belongs to a live
-process, or undef when the port is free (or the lock is stale).
+process, or undef when the port is free (or the lock is stale). With no
+argument, checks the port this service is bound to (or was configured to).
+
+A service whose session process is gone is an orphan: its lock is stale even
+though the service process itself may still be alive for a moment.
 
 =cut
 
 sub check_lock {
-    my ($self) = @_;
-    my $path = $self->_lock_path;
+    my ($self, $port) = @_;
+    my $path = defined $port ? $self->_lock_file_for_port($port) : $self->_lock_path;
     return undef unless -f $path;
 
     open my $fh, '<:encoding(UTF-8)', $path or return undef;
@@ -140,7 +153,43 @@ sub check_lock {
 
     my $pid = $rec->{pid};
     return undef unless kill(0, $pid);   # stale lock - the process is gone
+    return undef if $rec->{parent_pid} && !kill(0, $rec->{parent_pid});   # orphan
     return $rec;
+}
+
+=head2 _live_locks()
+
+Every lock file in the state directory whose owner is alive. Stale lock
+files (dead service, or a service whose session is gone) are removed as they
+are found.
+
+Returns: list of records, each with C<port> and C<file> added.
+
+=cut
+
+sub _live_locks {
+    my ($self) = @_;
+
+    my $dir = $self->{bus_config}->state_dir;
+    my @live;
+    return @live unless -d $dir;
+
+    opendir my $dh, $dir or return @live;
+    my @names = sort grep { /^listen-(\d+)\.lock$/ } readdir($dh);
+    closedir $dh;
+
+    for my $name (@names) {
+        my ($port) = $name =~ /^listen-(\d+)\.lock$/;
+        my $rec = $self->check_lock($port);
+        if ($rec) {
+            push @live, { %$rec, port => $port, file => "$dir/$name" };
+        }
+        else {
+            unlink "$dir/$name";   # stale: the service or its session is gone
+        }
+    }
+
+    return @live;
 }
 
 sub _write_lock {
@@ -150,9 +199,10 @@ sub _write_lock {
     make_path($dir) if length($dir) && !-d $dir;
     atomic_write($path, encode_json({
         pid        => $$,
+        parent_pid => $self->{parent_pid},
         identity   => $self->{identity},
         session_id => $self->{session_id} || '',
-        listen     => $self->{bus_config}->listen,
+        listen     => ($self->{bound_listen} || $self->{bus_config}->listen),
         started_at => time(),
     }), mode => 0600);
     return 1;
@@ -173,39 +223,96 @@ sub _remove_lock {
 
 =head2 bind_listener()
 
-Bind the listen socket. Returns the listener or undef with `last_error` set
-(port busy, bad address).
+Bind the listen socket. Returns the listener or undef.
+
+Three outcomes:
+
+  - a live bus with THIS identity already exists (on any port) -> this service
+    does not bind: `joined` is set and `bound_listen` points at the existing
+    bus. More than one CLIO session can be on the same bus, and the identity
+    is what a peer addresses, not the port;
+  - a free port was bound -> listener returned (`bound_listen` / `bound_port`
+    carry it; the configured port first, then the next free ones when another
+    bus, or some other program, is on the configured port);
+  - nothing could be bound -> undef, with `last_error` set.
+
+Stale lock files (dead service, or a service whose session process is gone)
+are removed during the scan, so an orphaned listener cannot keep a port.
 
 =cut
 
 sub bind_listener {
     my ($self) = @_;
 
-    my $owner = $self->check_lock;
-    if ($owner) {
-        $self->{last_error} = "port already served by $owner->{identity} (pid $owner->{pid}, session $owner->{session_id})";
-        return undef;
-    }
-
     my $host = $self->{bus_config}->listen_host;
     my $port = $self->{bus_config}->listen_port;
 
-    my $listener = IO::Socket::INET->new(
-        LocalAddr => $host,
-        LocalPort => $port,
-        Proto     => 'tcp',
-        Listen    => 8,
-        ReuseAddr => 1,
-    );
+    my @live = $self->_live_locks;
+
+    # 1. A live bus for this identity already exists: join it, do not bind.
+    #    Checked before binding because the port may be a fallback one: a
+    #    second start of the same session must join its own bus, not take
+    #    8201, 8202, ... and leave a listener behind on every restart.
+    my ($same) = grep {
+        ($_->{identity} || '') eq $self->{identity}
+            && (($_->{pid} || 0) != $$ || !$self->{_lock_written_by_me})
+    } @live;
+
+    if ($same && !$self->{_lock_written_by_me}) {
+        $self->{joined}       = 1;
+        $self->{joined_host}  = $same;
+        $self->{bound_listen} = $same->{listen} || "$host:$same->{port}";
+        $self->{bound_port}   = $same->{port};
+        return undef;
+    }
+
+    # 2. Bind: the configured port first, then the next free ones.
+    my %taken = map { $_->{port} => $_ } grep { ($_->{pid} || 0) != $$ } @live;
+    my ($listener, $chosen, $foreign);
+
+    for my $candidate ($port .. $port + 20) {
+        next if $taken{$candidate};   # another CLIO bus holds this port
+
+        my $sock = IO::Socket::INET->new(
+            LocalAddr => $host,
+            LocalPort => $candidate,
+            Proto     => 'tcp',
+            Listen    => 8,
+            ReuseAddr => 1,
+        );
+        if ($sock) {
+            $listener = $sock;
+            $chosen   = $candidate;
+            last;
+        }
+        $foreign ||= $candidate;   # in use by something that is not a CLIO bus
+    }
+
     if (!$listener) {
         $self->{last_error} = "cannot listen on $host:$port: $!";
         return undef;
     }
 
-    $self->{listener} = $listener;
+    $self->{listener}     = $listener;
+    $self->{bound_port}   = $chosen;
+    $self->{bound_listen} = "$host:$chosen";
+    $self->{port_note}    = (defined $foreign && $chosen != $port)
+        ? "$host:$port is in use by another program; listening on $host:$chosen"
+        : undef;
+    $self->{_lock_written_by_me} = 1;
     eval { $self->_write_lock };
     return $listener;
 }
+
+=head2 bound_listen
+
+The address the listener actually bound (which may differ from the configured
+one when another bus was already on that port).
+
+=cut
+
+sub bound_listen { return $_[0]->{bound_listen} }
+sub joined       { return $_[0]->{joined} ? 1 : 0 }
 
 =head2 run()
 
@@ -229,6 +336,11 @@ Serve until stopped, on an already-bound listener (L</bind_listener> was
 called and the caller has already reported the result, e.g. over a pipe).
 This is the blocking loop the forked session process runs.
 
+The service is a child of the session: when the session process is gone the
+loop ends and the lock is released. An orphaned listener (the terminal was
+closed, the session was killed) must not hold a port or a lock for the rest
+of the machine's uptime.
+
 =cut
 
 sub run_bound {
@@ -241,8 +353,12 @@ sub run_bound {
     local $SIG{INT}  = sub { $self->{_stopped} = 1 };
 
     my $select = IO::Select->new($listener);
+    my $next_watch = 0;
 
     while (!$self->{_stopped}) {
+        # The session that forked us is gone: stop (see _stop_orphan).
+        last if $self->_parent_gone();
+
         my @ready = $select->can_read($IDLE_TIMEOUT);
         for my $sock (@ready) {
             my $conn = $listener->accept
@@ -253,11 +369,28 @@ sub run_bound {
             $conn->close if ref($conn) && $conn->can('close') && !$@;
         }
         $self->outbox_once();
+
+        # Peers that do not push to this listener: read their bus views.
+        if (time() >= $next_watch) {
+            eval { $self->watch_once() };
+            $next_watch = time() + 2;
+        }
     }
 
     eval { $listener->close };
     $self->_remove_lock;
     return 1;
+}
+
+# True when the session process that forked this service is no longer alive.
+# A service created directly (tests, run()) has no parent_pid and never
+# reports gone.
+sub _parent_gone {
+    my ($self) = @_;
+    my $parent = $self->{parent_pid};
+    return 0 unless defined $parent && $parent > 1;
+    return 1 unless kill(0, $parent);
+    return 0;
 }
 
 sub stop { $_[0]->{_stopped} = 1 }
@@ -479,6 +612,72 @@ sub retry_pending_inbound {
         $relayed++;
     }
     return $relayed;
+}
+
+# -- watch --------------------------------------------------------------
+
+=head2 watch_once()
+
+Read the peers' bus views and ingest the messages they sent to this
+identity that have not arrived on the listener.
+
+A peer that pushes to our inbox delivers directly. This is the other
+direction of the same relationship: CLIO connects to the peer's listener
+(its bus view) and takes what is addressed to it. It matters when the peer
+does not push to a CLIO address at all, or pushes to one that is not this
+session (another listener holds the peer's configured URL).
+
+Each message goes through the same path as a pushed one: stored
+(idempotent by id), then relayed to the session's broker inbox.
+
+Returns: how many new messages were ingested.
+
+=cut
+
+sub watch_once {
+    my ($self) = @_;
+
+    my $now = time();
+    $self->{_watch_started} //= $now;
+
+    my $peers = $self->{bus_config}->peers;
+    my $added = 0;
+
+    for my $peer_id (sort keys %$peers) {
+        my $peer = $peers->{$peer_id};
+        next unless $peer && $peer->{watch};
+
+        my $adapter = CLIO::Bus::Adapter->for_peer($peer, timeout => 5);
+        next unless $adapter && $adapter->can('watch');
+
+        my $since = $self->{_watch_since}{$peer_id};
+        $since = $self->{_watch_started} unless defined $since;
+        $self->{_watch_since}{$peer_id} = $since;
+
+        my $r = eval { $adapter->watch(our_id => $self->{identity}, since => $since) };
+        next unless $r && ref($r->{messages}) eq 'ARRAY';
+
+        # Advance the cursor first, with a small overlap: a message that lands
+        # while we are reading is picked up on the next pass; the store makes
+        # the overlap harmless (an id we already have is not added again).
+        $self->{_watch_since}{$peer_id} = $now - 2 if !length($r->{error} // '');
+
+        for my $payload (@{ $r->{messages} }) {
+            my %p = %$payload;
+            $p{to} = $self->{identity} if (($p{to} // '') eq '*');
+            my $msg = eval { from_wire(\%p, direction => 'in', self_id => $self->{identity}) };
+            next unless $msg;
+            next if ($msg->{from} // '') eq $self->{identity};
+
+            my $is_new = $self->{store}->add($msg);
+            if ($is_new) {
+                $self->_relay_inbound($msg);
+                $added++;
+            }
+        }
+    }
+
+    return $added;
 }
 
 # -- outbox -------------------------------------------------------------

@@ -73,7 +73,15 @@ sub for_peer {
     my $name = $peer->{adapter} || 'http-inbox';
 
     my $impl = $ADAPTERS{$name};
-    return undef unless defined $impl && length $impl;
+    if (!defined $impl) {
+        # A plugin-declared adapter (bus_adapters) runs a script.
+        my $spec = eval { $class->_plugin_adapter($name) };
+        if ($spec && $spec->{script}) {
+            require CLIO::Bus::Adapter::Script;
+            return CLIO::Bus::Adapter::Script->new(peer => $peer, spec => $spec, %opts);
+        }
+        return undef;
+    }
 
     my $loaded = eval {
         (my $file = $impl) =~ s{::}{/}g;
@@ -83,6 +91,20 @@ sub for_peer {
     return undef unless $loaded;
 
     return $impl->new(peer => $peer, %opts);
+}
+
+# A plugin adapter spec (bus_adapters) by name, or undef.
+sub _plugin_adapter {
+    my ($class, $name) = @_;
+    return undef unless defined $name && length $name;
+    my $pm = eval {
+        require CLIO::Core::PluginManager;
+        CLIO::Core::PluginManager->instance();
+    };
+    return undef unless $pm;
+    my $all = eval { $pm->can('bus_adapters') ? $pm->bus_adapters() : {} };
+    return undef unless ref($all) eq 'HASH';
+    return $all->{$name};
 }
 
 1;

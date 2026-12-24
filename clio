@@ -96,6 +96,7 @@ OPTIONS:
     --sandbox-write-dir <p> Extra directory the --sandbox-os session may write (repeatable)
     --sandbox-read-dir <p>  Extra directory the --sandbox-os session may read (repeatable)
     --sandbox-net-port <p>  Ports the model scope may reach (default: 443,8080,9090)
+    --bus-connect      Join the inter-agent bus for this session (opt-in; off by default)
     --chat             Chat mode: conversational AI with a restricted tool set (sandboxed)
     --config <path>    Use custom config directory (for isolated testing)
     --no-color         Disable ANSI color output (for CI/workflows)
@@ -132,6 +133,7 @@ EXAMPLES:
     clio --sandbox-os --new       # OS-sandbox this session (bwrap / sandbox-exec)
     clio --sandbox-os --sandbox-write-dir ~/other --new  # Two writable projects, one session
     clio --sandbox-os --sandbox-read credentials --new   # Reads open except credential paths
+    clio --bus-connect --new      # Join the inter-agent bus for this session (opt-in)
     clio --chat --new             # Conversational chat mode (sandboxed)
     clio --chat --enable none --prompt pirate --incognito  # Persona chat, nothing written
     clio --config /tmp/clio-test  # Use isolated config for testing
@@ -176,6 +178,7 @@ HELP
         --sandbox-write-dir --sandbox-read-dir
     );
     my %KNOWN = map { $_ => 1 } qw(
+        --bus-connect
         --chat --config --debug --dir --disable --enable --exit --help
         --incognito --input --list-models --list-spinners --list-styles
         --list-themes --model --new --no-banner --no-color
@@ -455,6 +458,7 @@ my $skip_ltm = 0;
 my $skip_system_skills = 0;
 my $sandbox_mode = 0;  # Sandbox mode - restrict file access to project directory
 my $sandbox_os_confined = 0;  # --sandbox-os-confined: relax the soft-sandbox tool blocks an OS layer already covers
+my $bus_connect = 0;   # --bus-connect: join the inter-agent bus for this session
 my $model_override = undef;  # Temporary model override from --model flag
 my $enable_tools = undef;   # --enable: allowlist of tools (comma-separated)
 my $disable_tools = undef;  # --disable: blocklist of tools (comma-separated)
@@ -517,6 +521,9 @@ for (my $i = 0; $i < @ARGV; $i++) {
     }
     if ($ARGV[$i] eq '--sandbox') {
         $sandbox_mode = 1;
+    }
+    if ($ARGV[$i] eq '--bus-connect') {
+        $bus_connect = 1;
     }
     if ($ARGV[$i] eq '--sandbox-os-confined') {
         $sandbox_os_confined = 1;
@@ -761,6 +768,15 @@ log_debug('Main', "Mode before session creation: $mode");
 if ($sandbox_mode) {
     $config->set('sandbox', 1, 0);  # 0 = don't mark as user-set (not persisted)
     log_debug('Main', 'Sandbox mode enabled - file access restricted to project directory');
+}
+
+# --bus-connect opts THIS session into the inter-agent bus. It is a session
+# switch, not a configured value: bus_enabled says the bus is set up (peers,
+# token), bus_connect says this session joined it. Without the flag no
+# listener starts and no peer message arrives, whatever the config says.
+if ($bus_connect) {
+    $config->set('bus_connect', 1, 0);
+    log_debug('Main', 'Bus: --bus-connect set - this session will join the inter-agent bus');
 }
 
 # --sandbox-os-confined is a deliberate escape hatch for processes that are
@@ -1665,6 +1681,10 @@ if ($input) {
         }
     }
     
+    # The --input / command path does not run the chat loop, so stop a bus
+    # service it started (e.g. via /bus join) before this process exits.
+    eval { $cli_ui->_stop_bus_service() } if $cli_ui;
+
     # Save session after processing all commands
     $session->save();
     

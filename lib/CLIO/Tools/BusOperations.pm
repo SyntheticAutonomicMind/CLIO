@@ -168,12 +168,27 @@ sub before_route {
     my $session_id = ($context->{session} && $context->{session}->can('id'))
         ? $context->{session}->id
         : undef;
+    my $working_dir;
+    if ($context->{session} && $context->{session}->can('state')) {
+        $working_dir = $context->{session}->state()->{working_directory};
+    }
 
-    my $bus = CLIO::Bus::Config->new(config => $config, session_id => $session_id);
+    my $bus = CLIO::Bus::Config->new(
+        config            => $config,
+        session_id        => $session_id,
+        working_directory => $working_dir,
+    );
+
+    unless ($bus->connect) {
+        return $self->error_result(
+            "This session is not connected to the inter-agent bus.\n\n" .
+            "The bus is opt-in per session: start with --bus-connect, or run /bus connect (or /bus connect --persist for this project)."
+        );
+    }
 
     unless ($bus->enabled) {
         return $self->error_result(
-            "The inter-agent bus is not enabled.\n\n" .
+            "The inter-agent bus is not configured.\n\n" .
             "Join with /bus join <peer> <url> (or set bus_enabled and bus_peers)."
         );
     }

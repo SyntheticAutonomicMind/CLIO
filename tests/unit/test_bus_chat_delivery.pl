@@ -112,4 +112,51 @@ like($rendered, qr/Please look at the provenance question\./, 'renders the text'
     like($p2, qr/agent_inbox\(\)/, 'sub-agent pointer still asks for agent_inbox()');
 }
 
+# --- the bus is opt-in per session: no bus_connect, no service ------------
+
+{
+    package TestBusGateConfig;
+    sub new { my ($c, %v) = @_; return bless \%v, $c }
+    sub get { my ($s, $k) = @_; return $s->{$k} }
+}
+
+{
+    my $gate_chat = CLIO::UI::Chat->new(
+        debug => 0,
+        config => TestBusGateConfig->new(
+            bus_enabled => 1,          # the bus IS configured
+            bus_connect => 0,          # but this session did not ask to join
+            bus_peers => { 'mandy' => { url => 'http://127.0.0.1:1', token_env => 'X' } },
+        ),
+        session => undef, ai_agent => undef, no_color => 1,
+    );
+
+    my $started = $gate_chat->_start_bus_service();
+    is($started, 0, 'a session without --bus-connect does not start the bus service');
+    ok(!$gate_chat->{_bus_started}, 'no service was launched');
+}
+
+# --- starting the service twice does not fork a second service ------------
+
+{
+    my $chat2 = CLIO::UI::Chat->new(
+        debug => 0,
+        config => TestBusGateConfig->new(
+            bus_enabled => 1, bus_connect => 1,
+            bus_peers => { 'mandy' => { url => 'http://127.0.0.1:1', token_env => 'X' } },
+        ),
+        session => undef, ai_agent => undef, no_color => 1,
+    );
+
+    # Pretend a service is already running: this process is alive, so the
+    # liveness check must treat it as "already started".
+    $chat2->{_bus_started}     = 1;
+    $chat2->{_bus_service_pid} = $$;
+    $chat2->{_bus_identity}    = 'clio-keep';
+
+    my $again = $chat2->_start_bus_service();
+    is($again, 1, 'a second start on a live service returns success');
+    is($chat2->{_bus_identity}, 'clio-keep', 'and does not restart or replace it');
+}
+
 done_testing();

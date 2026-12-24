@@ -65,6 +65,16 @@ my $adapters = $pm->bus_adapters;
 ok(ref($adapters) eq 'HASH' && $adapters->{'demo-adapter'}, 'PluginManager exposes the plugin bus adapter');
 like($adapters->{'demo-adapter'}{script}, qr{demo-peer/bin/adapter\.pl$}, 'adapter script resolved under the plugin dir');
 
+# --- the adapter resolves for a peer that names it -------------------------
+
+require CLIO::Bus::Adapter;
+require CLIO::Bus::Peer;
+my $bus_adapter = CLIO::Bus::Adapter->for_peer(
+    CLIO::Bus::Peer->new(id => 'x', url => 'acme://local', adapter => 'demo-adapter')
+);
+ok($bus_adapter, 'a peer naming a plugin adapter resolves');
+is(ref($bus_adapter), 'CLIO::Bus::Adapter::Script', 'it is the script adapter');
+
 # --- CLIO::Bus::Profile sees it --------------------------------------------
 
 use CLIO::Bus::Profile;

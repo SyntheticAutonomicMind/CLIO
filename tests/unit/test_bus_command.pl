@@ -62,13 +62,29 @@ my $config = CLIO::Core::Config->new(config_dir => $cfgdir);
 my $chat = TestBusChatStub->new(config => $config);
 my $cmd = CLIO::UI::Commands::Bus->new(chat => $chat);
 
-# --- status when disabled -------------------------------------------------
+# --- status when not configured -------------------------------------------
 
 {
     $chat->clear;
     $cmd->handle('status');
-    like($chat->text, qr/disabled/, 'status reports disabled before join');
+    like($chat->text, qr/not configured/, 'status reports not configured before join');
     like($chat->text, qr/\/bus join/, 'and suggests /bus join');
+    like($chat->text, qr/not connected/, 'and is not connected in this session');
+}
+
+# --- the bus is opt-in per session: configured but not connected ----------
+
+{
+    my $c2 = CLIO::Core::Config->new(config_dir => $cfgdir);
+    $c2->set('bus_enabled', 1);
+    $c2->set('bus_peers', { 'peer-a' => { url => 'http://127.0.0.1:1', token_env => 'PEER_A_BUS_TOKEN' } });
+    my $chat2 = TestBusChatStub->new(config => $c2);
+    my $cmd2 = CLIO::UI::Commands::Bus->new(chat => $chat2);
+
+    $chat2->clear;
+    $cmd2->handle('status');
+    like($chat2->text, qr/not connected/, 'a configured session that did not pass --bus-connect is not connected');
+    like($chat2->text, qr/--bus-connect/, 'status says how to connect');
 }
 
 # --- help ----------------------------------------------------------------
@@ -114,6 +130,8 @@ my $cmd = CLIO::UI::Commands::Bus->new(chat => $chat);
     my $all = $chat->text;
 
     is($config->get('bus_enabled'), 1, 'join enables the bus');
+    is($config->get('bus_connect'), 1, 'join connects THIS session (runtime switch)');
+    ok(!$config->is_user_set('bus_connect'), 'bus_connect is not persisted');
     my $peers = $config->get('bus_peers');
     ok(ref($peers) eq 'HASH' && $peers->{'peer-a'}, 'join writes the peer entry');
     is($peers->{'peer-a'}{url}, 'http://127.0.0.1:1', 'url trailing slash trimmed');
@@ -123,6 +141,24 @@ my $cmd = CLIO::UI::Commands::Bus->new(chat => $chat);
     like($all, qr/peer-a -> http:\/\/127.0.0.1:1/, 'join prints the peer');
     like($all, qr/ON THE PEER/, 'join prints the peer-side snippet');
     like($all, qr/\[\[bus\.peers\]\]/, 'generic snippet names the peer block');
+}
+
+# --- leave clears the session switch --------------------------------------
+
+{
+    $chat->clear;
+    $cmd->handle('leave');
+    is($config->get('bus_connect'), 0, 'leave disconnects this session');
+    is($config->get('bus_enabled'), 1, 'leave keeps the bus configured');
+    ok($config->get('bus_peers')->{'peer-a'}, 'leave keeps the peers');
+
+    $chat->clear;
+    $cmd->handle('status');
+    like($chat->text, qr/not connected/, 'status is not connected after leave');
+    like($chat->text, qr/--bus-connect/, 'and says how to reconnect');
+
+    # reconnect for the later send/inbox/ack checks
+    $config->set('bus_connect', 1, 0);
 }
 
 # --- peers -----------------------------------------------------------------

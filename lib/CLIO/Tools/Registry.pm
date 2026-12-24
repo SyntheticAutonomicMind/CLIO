@@ -131,7 +131,7 @@ sub conditional_tool_specs {
         {
             name             => 'bus_operations',
             module           => 'CLIO::Tools::BusOperations',
-            config_key       => 'bus_enabled',
+            config_key       => 'bus_connect',
             subagent_blocked => 1,
         },
     ];
