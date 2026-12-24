@@ -28,6 +28,7 @@ use CLIO::UI::Commands::Project;
 use CLIO::UI::Commands::Device;
 use CLIO::UI::Commands::SubAgent;
 use CLIO::UI::Commands::Mux;
+use CLIO::UI::Commands::Bus;
 use CLIO::UI::Commands::Profile;
 use CLIO::UI::Commands::Spec;
 use CLIO::UI::Commands::Stats;
@@ -206,6 +207,11 @@ sub new {
     $self->{mux_cmd} = CLIO::UI::Commands::Mux->new(
         chat => $self->{chat},
         subagent_cmd => $self->{subagent_cmd},
+        debug => $self->{debug},
+    );
+    
+    $self->{bus_cmd} = CLIO::UI::Commands::Bus->new(
+        chat  => $self->{chat},
         debug => $self->{debug},
     );
     
@@ -389,6 +395,9 @@ sub _build_command_registry {
             my $r = $self->{mux_cmd}->handle($sub, join(' ', @_));
             $chat->display_system_message($r) if $r;
         }},,
+        { summary => 'Join and manage the inter-agent bus', category => 'BUS', names => [qw(bus)], help => sub { $self->{bus_cmd}->cmd_help() }, handler => sub {
+            $self->{bus_cmd}->handle(@_);
+        }},
         
         # Backward compatibility aliases
         { summary => 'Alias for /api login', category => 'API & CONFIG', name => 'login', handler => sub { $self->{api_cmd}->handle_login_command(@_) }, hint => '/api login' },

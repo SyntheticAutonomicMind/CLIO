@@ -248,6 +248,115 @@ sub _get_broker_client {
     return undef;
 }
 
+=head2 _start_bus_service
+
+Join the inter-agent bus when the session starts, if `bus_enabled` is set
+and the bus is fully configured (token + at least one peer).
+
+Starts the coordination broker first (the bus relays an inbound message
+into the broker's user inbox, so the broker must exist even in a session
+that never spawns a sub-agent), then forks CLIO::Bus::Service. Prints one
+line on success, or one line saying what is missing.
+
+Returns: 1 when the service started, 0 otherwise.
+
+=cut
+
+sub _start_bus_service {
+    my ($self) = @_;
+
+    return 0 if $self->{_bus_started};
+
+    my $config = $self->{config};
+    return 0 unless $config;
+
+    my $session_id = $self->{session} && $self->{session}->can('id')
+        ? $self->{session}->id
+        : undef;
+
+    my $bus_config = eval {
+        require CLIO::Bus::Config;
+        CLIO::Bus::Config->new(config => $config, session_id => $session_id);
+    };
+    if (!$bus_config) {
+        log_debug('Chat', "bus config failed: $@");
+        return 0;
+    }
+    $self->{_bus_config} = $bus_config;
+
+    return 0 unless $bus_config->enabled;
+    $self->{_bus_started} = 1;
+
+    unless (length $bus_config->token) {
+        $self->display_system_message(
+            "bus: not joined - no token (run /bus token to generate one)");
+        return 0;
+    }
+
+    my $peers = $bus_config->peers;
+    unless (grep { $_->{enabled} } values %$peers) {
+        $self->display_system_message(
+            "bus: enabled but no peers configured (run /bus join <peer> <url>)");
+        return 0;
+    }
+
+    # The bus relays inbound messages into the broker's user inbox, so the
+    # broker must exist even in a session that never spawned a sub-agent.
+    my $subagent_cmd = $self->{command_handler} && $self->{command_handler}{subagent_cmd};
+    if ($subagent_cmd) {
+        eval { $subagent_cmd->ensure_broker($session_id) };
+        log_debug('Chat', "bus: ensure_broker failed: $@") if $@;
+    }
+
+    my $result = eval {
+        require CLIO::Bus::Launch;
+        CLIO::Bus::Launch->start_service(
+            bus_config => $bus_config,
+            session_id => $session_id || 'session',
+            debug      => $self->{debug},
+        );
+    };
+    if (!$result || !$result->{ok}) {
+        my $err = $@ || ($result && $result->{error}) || 'unknown error';
+        $err =~ s/\s+at\s+\S+\s+line\s+\d+.*$//s;
+        $self->display_system_message("bus: could not start the service: $err");
+        return 0;
+    }
+
+    $self->{_bus_service_pid} = $result->{pid};
+    $self->{_bus_identity}    = $result->{identity};
+
+    $self->display_system_message(
+        "bus: $result->{identity} listening on " . $bus_config->listen
+        . " - peers: " . join(', ', sort keys %$peers));
+
+    return 1;
+}
+
+=head2 _stop_bus_service
+
+Stop the forked bus service this session started (called at session end).
+
+=cut
+
+sub _stop_bus_service {
+    my ($self) = @_;
+    return unless $self->{_bus_started} && $self->{_bus_config};
+
+    my $lock_file = eval {
+        require CLIO::Bus::Launch;
+        $self->{_bus_config}->state_dir . '/listen-' . $self->{_bus_config}->listen_port . '.lock';
+    };
+    if ($lock_file && -f $lock_file) {
+        eval {
+            require CLIO::Bus::Launch;
+            CLIO::Bus::Launch->stop_service($lock_file);
+        };
+    }
+    $self->{_bus_started} = 0;
+    return 1;
+}
+
 =head2 streaming_controller
 
 Return the streaming controller instance.
@@ -558,7 +667,11 @@ sub run {
     
     # Background update check (non-blocking)
     $self->check_for_updates_async();
-    
+
+    # Join the inter-agent bus when configured (starts the broker + the
+    # forked bus service; prints one line, or says what is missing).
+    $self->_start_bus_service();
+
     # Main loop
     while (1) {
         # Check for update notifications from background check
@@ -692,6 +805,9 @@ sub run {
         
         print "\n";
     }
+    
+    # Leaving the main loop: stop the bus service this session started.
+    $self->_stop_bus_service();
     
     # Exit gracefully (goodbye message will be shown by caller)
     print "\n";
@@ -2308,10 +2424,12 @@ sub request_collaboration {
                     
                     # Actionable agent messages should interrupt readline
                     # so the AI can process them without waiting for user input
-                    if (($event->{type} || '') eq 'agent_message') {
+                    if ((($event->{type} || '') eq 'agent_message')
+                        || (($event->{type} || '') eq 'peer_message')) {
                         my $mt = $event->{message_type} || '';
                         if ($mt eq 'question' || $mt eq 'complete' || $mt eq 'completion'
-                            || $mt eq 'blocked' || $mt eq 'discovery') {
+                            || $mt eq 'blocked' || $mt eq 'discovery'
+                            || $mt eq 'peer_message') {
                             $needs_ai_attention = 1;
                         }
                     }
@@ -2584,17 +2702,27 @@ sub _note_agent_alert {
     return unless $id;
 
     my $type = $msg->{type} || $msg->{message_type} || '';
+    # peer_message is always actionable: the peer addressed this instance and
+    # the manager decides what, if anything, to answer (D2).
     return unless $type eq 'question'
         || $type eq 'complete'
         || $type eq 'completion'
         || $type eq 'blocked'
-        || $type eq 'discovery';
+        || $type eq 'discovery'
+        || $type eq 'peer_message';
+
+    my $text = ref($msg->{content}) eq 'HASH'
+        ? ($msg->{content}{text} // '')
+        : ($msg->{content} // '');
+    $text = substr($text, 0, 4000) . '...' if length($text) > 4000;
 
     my $alerts = $self->{_pending_agent_alerts} ||= {};
     $alerts->{$id} ||= {
-        agent_id => $msg->{from} || 'unknown',
-        kind     => $type,
-        time     => time(),
+        agent_id     => $msg->{agent_id} || $msg->{from} || 'unknown',
+        kind         => $msg->{kind} || $type,
+        message_type => $type,
+        text         => $text,
+        time         => time(),
     };
 }
 
@@ -2671,17 +2799,33 @@ sub _agent_event_pointer {
     return unless $alerts && @$alerts;
 
     my @parts;
+    my @peer_parts;
     my %seen;
     for my $alert (@$alerts) {
+        if (($alert->{message_type} || '') eq 'peer_message') {
+            my $peer = $alert->{agent_id} || 'peer';
+            my $kind = $alert->{kind} || 'message';
+            my $text = $alert->{text} // '';
+            push @peer_parts,
+                "[peer message from $peer] (kind: $kind)\n"
+                . $text . "\n\n"
+                . "Peer message. Reply with bus_send(peer: \"$peer\", text: \"...\"), "
+                . "acknowledge with bus_acknowledge, or ignore it.";
+            next;
+        }
         my $agent = $alert->{agent_id} || 'unknown';
         next if $seen{$agent}++;
         push @parts, "$agent ($alert->{kind})";
     }
 
-    return unless @parts;
+    if (@parts) {
+        push @peer_parts, "[agent event] " . join(', ', @parts)
+            . " reported in. Call agent_inbox() to review the message(s).";
+    }
 
-    return "[agent event] " . join(', ', @parts)
-        . " reported in. Call agent_inbox() to review the message(s).";
+    return unless @peer_parts;
+
+    return join("\n\n", @peer_parts);
 }
 
 =head2 _poll_broker_events
@@ -2711,12 +2855,37 @@ sub _poll_broker_events {
         my $messages = $broker_client->poll_user_inbox();
         my $fresh = $self->_filter_undisplayed_messages($messages);
         for my $msg (@$fresh) {
+            my $msg_type = $msg->{type} || $msg->{message_type} || 'generic';
+            my $content  = $msg->{content} || '';
+
+            # A peer on the inter-agent bus. The relay client is 'bus', so
+            # the peer id and the message kind travel inside content; build
+            # a peer_message event so it renders with peer provenance and
+            # wakes the prompt like any other participant message.
+            if ($msg_type eq 'peer_message' && ref($content) eq 'HASH') {
+                my $peer_event = {
+                    type         => 'peer_message',
+                    agent_id     => $content->{from} || $msg->{from} || 'unknown',
+                    peer_id      => $content->{from} || $msg->{from} || 'unknown',
+                    message_type => 'peer_message',
+                    kind         => $content->{kind} || 'message',
+                    content      => $content->{text} || '',
+                    thread       => $content->{thread},
+                    in_reply_to  => $content->{in_reply_to},
+                    timestamp    => $content->{sent_at} || $msg->{timestamp} || time(),
+                    id           => $content->{id} || $msg->{id},
+                };
+                $self->_note_agent_alert($peer_event);
+                push @events, $peer_event;
+                next;
+            }
+
             $self->_note_agent_alert($msg);
             my $event = {
                 type => 'agent_message',
                 agent_id => $msg->{from} || 'unknown',
-                message_type => $msg->{type} || $msg->{message_type} || 'generic',
-                content => $msg->{content} || '',
+                message_type => $msg_type,
+                content => $content,
                 timestamp => $msg->{timestamp} || time(),
                 id => $msg->{id},
             };
@@ -2854,35 +3023,44 @@ sub _render_broker_event {
     my $agent_id = $event->{agent_id} || 'unknown';
     my $content = $event->{content} || $event->{detail} || '';
     
-    if ($type eq 'agent_message') {
+    if ($type eq 'agent_message' || $type eq 'peer_message') {
+        my $is_peer = ($type eq 'peer_message');
         my $msg_type = $event->{message_type} || 'generic';
         my $agent_label = uc($agent_id);
-        
-        # Add project context to label if known
-        my $project = $self->get_agent_project($agent_id);
-        if ($project) {
-            $agent_label .= " ($project)";
+
+        if ($is_peer) {
+            # A peer is not a local sub-agent: label it as a peer so the
+            # person can tell the two apart at a glance.
+            $agent_label = uc($event->{peer_id} || $agent_id) . ' (peer)';
         }
-        
+        else {
+            # Add project context to label if known
+            my $project = $self->get_agent_project($agent_id);
+            if ($project) {
+                $agent_label .= " ($project)";
+            }
+        }
+
         # Skip authorization_request - handled separately with interactive prompt
         return undef if $msg_type eq 'authorization_request';
-        
+
         # Strip HTML comments (e.g. <!--session:...--> markers from agent output)
         if (!ref($content)) {
             $content =~ s/<!--.*?-->//gs;
             $content =~ s/^\s*\n//gm;  # Clean up blank lines left behind
         }
-        
+
         # Render like a chat participant: "AGENT-1: <full message>"
         my $color = 'CYAN';
-        if ($msg_type eq 'completion' || $msg_type eq 'complete') {
+        my $kind = $is_peer ? ($event->{kind} || 'message') : $msg_type;
+        if ($kind eq 'completion' || $kind eq 'complete' || $kind eq 'informational') {
             $color = 'GREEN';
-        } elsif ($msg_type eq 'question') {
+        } elsif ($kind eq 'question') {
             $color = 'YELLOW';
-        } elsif ($msg_type eq 'blocked') {
+        } elsif ($kind eq 'blocked') {
             $color = 'RED';
         }
-        
+
         my $header = $self->colorize("$agent_label: ", $color);
         
         # Render content - full text, no truncation

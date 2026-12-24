@@ -289,6 +289,75 @@ sub get_plugin {
     return $self->{plugins}{$name};
 }
 
+=head2 bus_profiles
+
+Bus peer profiles contributed by enabled plugins: a `bus_profiles` array in
+plugin.json, each entry a CLIO::Bus::Profile hash (name, adapter, token_env,
+default_url, setup_template, ...).
+
+Returns: Hashref of profile name => profile hash.
+
+=cut
+
+sub bus_profiles {
+    my ($self) = @_;
+
+    my %profiles;
+    for my $name (@{ $self->{plugin_order} }) {
+        my $plugin = $self->{plugins}{$name};
+        next unless $plugin && $plugin->{enabled};
+        my $list = $plugin->{manifest}{bus_profiles};
+        next unless ref($list) eq 'ARRAY';
+        for my $spec (@$list) {
+            next unless ref($spec) eq 'HASH';
+            my $pname = $spec->{name} // $name;
+            $profiles{$pname} = { %$spec, name => $pname };
+        }
+    }
+    return \%profiles;
+}
+
+=head2 bus_adapters
+
+Script bus adapters contributed by enabled plugins (a `bus_adapters` array in
+plugin.json: `{ name, script, operations }`). Reserved for a peer whose
+protocol is not the built-in HTTP inbox; the script contract is the same
+JSON-in/JSON-out shape a script tool uses.
+
+Returns: Hashref of adapter name => adapter spec hash.
+
+=cut
+
+sub bus_adapters {
+    my ($self) = @_;
+
+    my %adapters;
+    for my $name (@{ $self->{plugin_order} }) {
+        my $plugin = $self->{plugins}{$name};
+        next unless $plugin && $plugin->{enabled};
+        my $list = $plugin->{manifest}{bus_adapters};
+        next unless ref($list) eq 'ARRAY';
+        for my $spec (@$list) {
+            next unless ref($spec) eq 'HASH' && $spec->{name};
+            $adapters{ $spec->{name} } = {
+                %$spec,
+                plugin => $name,
+                script => _resolve_plugin_script($plugin, $spec->{script}),
+            };
+        }
+    }
+    return \%adapters;
+}
+
+# Resolve a script path declared in a plugin manifest relative to the
+# plugin directory. An absolute path is kept as-is.
+sub _resolve_plugin_script {
+    my ($plugin, $script) = @_;
+    return undef unless defined $script && length $script;
+    return $script if File::Spec->file_name_is_absolute($script);
+    return File::Spec->catfile($plugin->{path}, $script);
+}
+
 =head2 enable_plugin
 
 Enable a loaded plugin.

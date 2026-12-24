@@ -20,7 +20,7 @@ use CLIO::Core::Logger qw(log_debug log_warning);
 my %GENERIC_OPERATIONS = map { $_ => 1 } qw(
     read write add update delete list search store retrieve get save forget
     create load unload history kill killall send broadcast report wait
-    acknowledge inbox spawn
+    acknowledge inbox spawn peers
 );
 
 =head1 NAME
@@ -127,6 +127,12 @@ sub conditional_tool_specs {
             module           => 'CLIO::Tools::SkillOperations',
             config_key       => 'auto_discover_skills',
             subagent_blocked => 0,
+        },
+        {
+            name             => 'bus_operations',
+            module           => 'CLIO::Tools::BusOperations',
+            config_key       => 'bus_enabled',
+            subagent_blocked => 1,
         },
     ];
 }

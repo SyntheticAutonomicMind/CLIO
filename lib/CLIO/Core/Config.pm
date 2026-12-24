@@ -168,6 +168,15 @@ use constant DEFAULT_CONFIG => {
     # Feature switches (tools available to agent)
     enable_subagents => 1,  # Enable agent_operations tool (sub-agent spawning)
     enable_remote => 1,     # Enable remote_execution tool (SSH remote tasks)
+    # Inter-agent bus (CLIO::Bus): join the bus when a session starts, and
+    # expose the bus_operations tool. Off by default - a bus is an opt-in
+    # capability. See /bus join and docs/BUS.md.
+    bus_enabled => 0,
+    bus_identity => '',            # fixed identity; empty = per-session clio-<short>
+    bus_identity_prefix => 'clio', # prefix for a generated identity
+    bus_listen => '127.0.0.1:8199', # listen address for the inbound endpoint
+    bus_token_env => 'CLIO_BUS_TOKEN', # env var holding the token this instance accepts
+    bus_peers => {},               # peer id => { url, token_env, adapter, ... }
     # UI display options
     show_banner => 1,       # Display startup banner (1=yes, 0=no). Override with --no-banner.
     # Auto-discover installed skills in the system prompt and expose skill_operations tool

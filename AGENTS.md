@@ -78,6 +78,7 @@ authority - read them, do not infer from the module name.
 | `lib/CLIO/Protocols/` | Complex workflows (Puppeteer) |
 | `lib/CLIO/Providers/` | Native API provider modules (Anthropic, Google, NVIDIA, Base — 4 files) |
 | `lib/CLIO/Coordination/` | Multi-agent coordination (Broker, Client, SubAgent) |
+| `lib/CLIO/Bus/` | Inter-agent bus (Wire, Store, Config, Peer, Adapter, Profile, Service, Launch) |
 | `lib/CLIO/Sandbox/` | OS sandbox launch (OS: bwrap / sandbox-exec plan and re-exec, read policy, extra writable/read-only dirs) |
 | `lib/CLIO/MCP/` | Model Context Protocol (Manager, Client, Transport::HTTP, Transport::Stdio, Auth/OAuth) |
 | `lib/CLIO/Logging/` | Structured logging (ToolLogger, ProcessStats) |
@@ -440,6 +441,7 @@ command_label (cyan), command_value (white).
 | `docs/SANDBOX.md` | Sandbox mode |
 | `docs/REMOTE_EXECUTION.md` | Remote execution via SSH |
 | `docs/MULTI_AGENT_COORDINATION.md` | Multi-agent coordination |
+| `docs/BUS.md` | The inter-agent bus: envelope, HTTP-inbox protocol, `/bus`, `bus_operations`, security |
 | `docs/PUPPETEER_MODE.md` | Puppeteer workflow protocol |
 | `docs/AUTOMATION.md` | Automation and scripting |
 | `docs/PERFORMANCE.md` | Performance optimization guide |
