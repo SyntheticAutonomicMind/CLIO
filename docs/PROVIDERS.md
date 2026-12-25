@@ -629,7 +629,7 @@ Pinned model ids use `provider/model` form. Keep the `standardcompute/` prefix o
 
 ### MartLLM
 
-**Best for:** One OpenAI-compatible API key for text models from many labs (DeepSeek, Claude, GPT, Gemini, Kimi, Qwen and others), usually below list price, prepaid with no monthly fee
+**Best for:** One OpenAI-compatible API key for text models from many labs (DeepSeek, Gemini, Kimi, Qwen, GLM and others), usually below list price, prepaid with no monthly fee
 
 **Get API Key:**
 1. Go to [martllm.com/signup](https://martllm.com/signup) and create an account
@@ -650,7 +650,7 @@ For CI or non-persistent setups, export the key as `CLIO_API_KEY` (for example `
 Model ids use `provider/model` form. Keep the `uberllm/` prefix on those so CLIO does not read the first segment as a CLIO provider name:
 ```bash
 /api set model uberllm/deepseek/deepseek-v4-flash
-/api set model uberllm/anthropic/claude-sonnet-4.6
+/api set model uberllm/deepseek/deepseek-v4-pro
 /api set model uberllm/moonshotai/kimi-k2.6
 ```
 

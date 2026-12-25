@@ -32,7 +32,7 @@ use CLIO::Compat::HTTP;
 my $captured_url;
 my $mock_response_body = '{"object":"list","data":['
     . '{"id":"deepseek/deepseek-v4-flash","object":"model","created":0,"owned_by":"deepseek","context_length":1000000},'
-    . '{"id":"anthropic/claude-sonnet-4.6","object":"model","created":0,"owned_by":"Anthropic","context_length":1000000}'
+    . '{"id":"z-ai/glm-5.3","object":"model","created":0,"owned_by":"z-ai","context_length":1000000}'
     . ']}';
 
 {
