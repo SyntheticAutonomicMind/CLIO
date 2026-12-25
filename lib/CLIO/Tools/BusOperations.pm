@@ -13,6 +13,7 @@ use parent 'CLIO::Tools::Tool';
 use CLIO::Bus::Config;
 use CLIO::Bus::Store;
 use CLIO::Bus::Adapter;
+use CLIO::Bus::Format;
 use CLIO::Bus::Wire qw(new_message normalize_id);
 
 =head1 NAME
@@ -73,7 +74,16 @@ Peer names come from bus_peers config (/bus peers shows them).
 EOF
         supported_operations => [qw(send inbox acknowledge history status peers)],
         debug => $opts{debug} || 0,
-    );
+    )->_init_display_name;
+}
+
+# Every bus callable - bus_send, bus_inbox, bus_acknowledge - is shown as
+# MESSAGE BUS, so an action on the bus reads the same in the transcript as a
+# message arriving on it.
+sub _init_display_name {
+    my ($self) = @_;
+    $self->{display_name} = CLIO::Bus::Format::label();
+    return $self;
 }
 
 sub dispatch_table {
@@ -255,7 +265,7 @@ sub handle_send {
             success => 1,
             output  => "Sent to $peer_id (delivered, id $message->{id}).",
             metadata => { message_id => $message->{id}, delivered => 1 },
-            action_description => "bus_send -> $peer_id delivered",
+            action_description => CLIO::Bus::Format::sent_headline($peer_id, 1),
         };
     }
 
@@ -266,7 +276,7 @@ sub handle_send {
             . ($result->{error} || 'delivery failed')
             . "). The bus service retries it; id $message->{id}.",
         metadata => { message_id => $message->{id}, delivered => 0 },
-        action_description => "bus_send -> $peer_id pending",
+        action_description => CLIO::Bus::Format::sent_headline($peer_id, 0),
     };
 }
 
@@ -284,21 +294,29 @@ sub handle_inbox {
 
     unless (@in) {
         return { success => 1, output => 'No inbound bus messages.',
-                 action_description => 'bus_inbox: empty' };
+                 action_description => CLIO::Bus::Format::inbox_headline(0) };
     }
 
     my @lines;
+    my $total = scalar @in;
+    my $index = 0;
     for my $m (reverse @in) {
+        $index++;
         my $text = $m->{text};
         $text = substr($text, 0, 400) . '...' if length($text) > 400;
-        push @lines, sprintf("  id=%s from=%s kind=%s thread=%s\n    %s",
-            $m->{id}, $m->{from}, ($m->{kind} || 'message'), ($m->{thread} || '-'), $text);
+        push @lines, CLIO::Bus::Format::inbox_row(
+            index => $index, total => $total,
+            from  => $m->{from} || 'peer',
+            kind  => $m->{kind} || 'message',
+            id    => $m->{id},
+            text  => $text,
+        );
     }
 
     return {
         success => 1,
         output  => "Inbound bus messages (newest first):\n" . join("\n", @lines),
-        action_description => 'bus_inbox: ' . scalar(@in) . ' message(s)',
+        action_description => CLIO::Bus::Format::inbox_headline($total),
     };
 }
 
@@ -339,7 +357,7 @@ sub handle_acknowledge {
         return {
             success => 1,
             output  => "Acknowledged $id to $m->{from} (short ack sent, id $ack->{id}).",
-            action_description => "bus_acknowledge -> $m->{from}",
+            action_description => CLIO::Bus::Format::ack_headline($m->{from}, $id),
         };
     }
 
@@ -348,7 +366,7 @@ sub handle_acknowledge {
         success => 1,
         output  => "Ack queued for $m->{from} (not delivered yet: "
             . ($result->{error} || 'delivery failed') . ").",
-        action_description => "bus_acknowledge -> $m->{from} pending",
+        action_description => CLIO::Bus::Format::ack_pending_headline($m->{from}),
     };
 }
 
@@ -368,24 +386,33 @@ sub handle_history {
     @rows = @rows[-$limit .. -1] if @rows > $limit;
 
     unless (@rows) {
-        return { success => 1, output => 'No bus traffic.', action_description => 'bus_history: empty' };
+        return { success => 1, output => 'No bus traffic.',
+                 action_description => CLIO::Bus::Format::history_headline(0) };
     }
 
     my @lines;
+    my $total = scalar @rows;
+    my $index = 0;
     for my $m (reverse @rows) {
-        my $arrow = ($m->{direction} || '') eq 'out' ? '->' : '<-';
-        my $state = defined $m->{delivered_at} ? '' : ' [pending]';
+        $index++;
         my $text = $m->{text};
         $text = substr($text, 0, 200) . '...' if length($text) > 200;
-        $text =~ s/\s+/ /g;
-        push @lines, sprintf("  %s %s %s: %s%s", $arrow,
-            ($arrow eq '->' ? $m->{to} : $m->{from}), ($m->{kind} || 'message'), $text, $state);
+        push @lines, CLIO::Bus::Format::history_row(
+            index     => $index,
+            total     => $total,
+            direction => $m->{direction} || 'in',
+            peer      => (($m->{direction} || '') eq 'out' ? $m->{to} : $m->{from}),
+            kind      => $m->{kind} || 'message',
+            id        => $m->{id},
+            text      => $text,
+            pending   => (defined $m->{delivered_at} ? 0 : 1),
+        );
     }
 
     return {
         success => 1,
         output  => "Bus history (newest first):\n" . join("\n", @lines),
-        action_description => 'bus_history: ' . scalar(@rows) . ' line(s)',
+        action_description => CLIO::Bus::Format::history_headline($total),
     };
 }
 
@@ -408,7 +435,18 @@ sub handle_status {
         . '  peers:    ' . (@peer_ids ? join(', ', @peer_ids) : '(none)') . "\n"
         . '  traffic:  ' . scalar(@in) . " in, " . scalar(@out) . " out, $pending pending\n";
 
-    return { success => 1, output => $out, action_description => 'bus_status' };
+    return {
+        success => 1,
+        output => $out,
+        action_description => CLIO::Bus::Format::status_headline(
+            identity => $bus->identity,
+            listen   => $bus->listen,
+            peers    => \@peer_ids,
+            in       => scalar(@in),
+            out      => scalar(@out),
+            pending  => $pending,
+        ),
+    };
 }
 
 sub handle_peers {
@@ -419,7 +457,8 @@ sub handle_peers {
     my @ids = sort keys %$peers;
 
     unless (@ids) {
-        return { success => 1, output => 'No peers configured.', action_description => 'bus_peers: none' };
+        return { success => 1, output => 'No peers configured.',
+                 action_description => CLIO::Bus::Format::peers_headline([]) };
     }
 
     my @lines;
@@ -432,7 +471,7 @@ sub handle_peers {
     return {
         success => 1,
         output  => "Bus peers:\n" . join("\n", @lines),
-        action_description => 'bus_peers: ' . scalar(@ids) . ' peer(s)',
+        action_description => CLIO::Bus::Format::peers_headline(\@ids),
     };
 }
 

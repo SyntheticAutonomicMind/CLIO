@@ -78,6 +78,8 @@ my $bus_config = CLIO::Bus::Config->new(config => $config, session_id => $sessio
     ok($r->{success}, 'status succeeds');
     like($r->{output}, qr/clio-tooltest/, 'status names the identity');
     like($r->{output}, qr/peer-a/, 'status lists the peer');
+    like($r->{action_description} // '', qr/^identity clio-tooltest, listening on /,
+        'status is shown under the bus status headline');
 }
 
 # --- peers -----------------------------------------------------------------
@@ -87,6 +89,7 @@ my $bus_config = CLIO::Bus::Config->new(config => $config, session_id => $sessio
     ok($r->{success}, 'peers succeeds');
     like($r->{output}, qr/peer-a/, 'peers names the configured peer');
     like($r->{output}, qr/127\.0\.0\.1:1/, 'peers shows the url');
+    is($r->{action_description}, 'peers: peer-a', 'peers is shown under the peer list headline');
 }
 
 # --- send: unknown peer -----------------------------------------------------
@@ -112,6 +115,8 @@ my $bus_config = CLIO::Bus::Config->new(config => $config, session_id => $sessio
         kind => 'guidance' }, $ctx);
     ok($r->{success}, 'send returns success even when the peer is unreachable (queued)');
     like($r->{output}, qr/Queued/, 'output says queued');
+    is($r->{action_description}, 'queued for peer-a (pending)',
+        'a send that did not land is shown as queued');
     ok($r->{metadata}{message_id}, 'message id returned');
 
     my $store = CLIO::Bus::Store->new(path => $bus_config->store_path);
@@ -135,6 +140,9 @@ my $bus_config = CLIO::Bus::Config->new(config => $config, session_id => $sessio
     ok($r->{success}, 'inbox succeeds');
     like($r->{output}, qr/in-42/, 'inbox shows the message id');
     like($r->{output}, qr/a question from the peer/, 'inbox shows the text');
+    is($r->{action_description}, 'inbox: 1 message', 'inbox headline counts the messages');
+    like($r->{output}, qr/ 1\/1  peer-a \(question\)  in-42: a question from the peer/,
+        'inbox rows are numbered and attributed');
 
     my $ack = $tool->execute({ operation => 'acknowledge', id => 'in-42' }, $ctx);
     ok($ack->{success}, 'acknowledge succeeds');
@@ -150,6 +158,9 @@ my $bus_config = CLIO::Bus::Config->new(config => $config, session_id => $sessio
     ok($h->{success}, 'history succeeds');
     like($h->{output}, qr/a question from the peer/, 'history includes the inbound text');
     like($h->{output}, qr/hello peer/, 'history includes the outbound text');
+    like($h->{action_description} // '', qr/^history: \d+ messages$/,
+        'history headline counts the lines');
+    like($h->{output}, qr/<- peer-a \(question\)\s+in-42/, 'history row shows the direction and peer');
 
     my $h2 = $tool->execute({ operation => 'history', peer => 'peer-a', limit => 5 }, $ctx);
     ok($h2->{success}, 'history filtered by peer succeeds');

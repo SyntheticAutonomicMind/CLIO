@@ -804,8 +804,10 @@ sub run {
         # so the manager reviews the message through the broker rather
         # than having the agent's content injected into its context.
         my $from_agent_event = 0;
+        my $agent_alerts;
         if (ref $input eq 'HASH' && ($input->{source} || '') eq 'agent_event') {
-            my $pointer = $self->_agent_event_pointer($input->{alerts} || []);
+            $agent_alerts = $input->{alerts} || [];
+            my $pointer = $self->_agent_event_pointer($agent_alerts);
             if ($pointer) {
                 $from_agent_event = 1;
                 $input = $pointer;
@@ -898,7 +900,7 @@ sub run {
         unless ($input =~ /^\//) {
             log_debug('Chat', "Calling display_user_message with input length=" . length($input));
             if ($from_agent_event) {
-                $self->display_system_message($input);
+                $self->_display_agent_event($agent_alerts);
             }
             else {
                 $self->display_user_message($input);
@@ -1968,6 +1970,12 @@ sub get_input {
                             if (($event->{message_type} || '') eq 'authorization_request') {
                                 print "\r\e[K";
                                 $self->_handle_agent_authorization($event->{_raw_msg}, $broker_client);
+                            } elsif (($event->{type} || '') eq 'peer_message') {
+                                # A peer message is printed when the pointer
+                                # is displayed on the next main-loop turn, in
+                                # the MESSAGE BUS shape. Printing it here as
+                                # well would show the same message twice.
+                                next;
                             } else {
                                 my $rendered = $self->_render_broker_event($event);
                                 if ($rendered) {
@@ -2919,36 +2927,144 @@ Returns: The pointer text, or undef if nothing actionable came in.
 sub _agent_event_pointer {
     my ($self, $alerts) = @_;
 
-    return unless $alerts && @$alerts;
+    my $blocks = $self->_agent_event_blocks($alerts);
+    return unless @$blocks;
 
-    my @parts;
-    my @peer_parts;
+    return join("\n\n", map { $_->{pointer} } @$blocks);
+}
+
+=head2 _agent_event_blocks($alerts)
+
+Describe the events that woke the session while the prompt was idle, once,
+for both readers: the pointer the manager receives and the transcript the
+person sees are built from the same record.
+
+A peer message block carries the MESSAGE BUS headline and the peer's text;
+the pointer adds the reply hint addressed to the model. An agent event
+block is a pointer only - sub-agent content stays in the broker.
+
+Arguments:
+- $alerts: Arrayref of alert records
+
+Returns: arrayref of { kind => 'peer'|'agent', headline, text, pointer }
+
+=cut
+
+sub _agent_event_blocks {
+    my ($self, $alerts) = @_;
+
+    return [] unless $alerts && @$alerts;
+
+    require CLIO::Bus::Format;
+
+    my @blocks;
+    my @agent_parts;
     my %seen;
+
+    # Peer messages arrive as a batch. Number them so the model can tell
+    # five queued messages apart from one long one.
+    my $peer_total = scalar grep { ($_->{message_type} || '') eq 'peer_message' } @$alerts;
+    my $peer_index = 0;
+
     for my $alert (@$alerts) {
         if (($alert->{message_type} || '') eq 'peer_message') {
-            my $peer = $alert->{agent_id} || 'peer';
-            my $kind = $alert->{kind} || 'message';
-            my $text = $alert->{text} // '';
-            push @peer_parts,
-                "[peer message from $peer] (kind: $kind)\n"
-                . $text . "\n\n"
-                . "Peer message. Reply with bus_send(peer: \"$peer\", text: \"...\"), "
-                . "acknowledge with bus_acknowledge, or ignore it.";
+            $peer_index++;
+            my %a = (
+                from  => $alert->{agent_id} || 'peer',
+                kind  => $alert->{kind} || 'message',
+                text  => $alert->{text} // '',
+                index => $peer_index,
+                total => $peer_total,
+            );
+            push @blocks, {
+                kind     => 'peer',
+                from     => $a{from},
+                headline => CLIO::Bus::Format::inbound_headline(%a),
+                text     => $a{text},
+                pointer  => CLIO::Bus::Format::inbound_block(%a),
+            };
             next;
         }
         my $agent = $alert->{agent_id} || 'unknown';
         next if $seen{$agent}++;
-        push @parts, "$agent ($alert->{kind})";
+        push @agent_parts, "$agent ($alert->{kind})";
     }
 
-    if (@parts) {
-        push @peer_parts, "[agent event] " . join(', ', @parts)
+    if (@agent_parts) {
+        my $text = "[agent event] " . join(', ', @agent_parts)
             . " reported in. Call agent_inbox() to review the message(s).";
+        push @blocks, { kind => 'agent', pointer => $text, text => $text };
     }
 
-    return unless @peer_parts;
+    return \@blocks;
+}
 
-    return join("\n\n", @peer_parts);
+=head2 _bus_event_block($headline, $text)
+
+The transcript rendering of one bus event: the MESSAGE BUS label and its
+headline on one line, the content indented under it.
+
+This is the display half of CLIO::Bus::Format - the headline comes from
+there, so the person sees the words the model was given.
+
+Arguments:
+- $headline: the headline from CLIO::Bus::Format
+- $text: the message text
+
+Returns: the rendered string, leading newline included.
+
+=cut
+
+sub _bus_event_block {
+    my ($self, $headline, $text) = @_;
+
+    require CLIO::Bus::Format;
+
+    my $bullet = ui_char('tool_bullet');
+    my $sep    = ui_char('tool_separator');
+
+    my $header = $self->colorize($bullet, 'DIM')
+        . $self->colorize(' ' . CLIO::Bus::Format::label() . ' ', 'ASSISTANT')
+        . $self->colorize("$sep ", 'DIM')
+        . $self->colorize($headline, 'DATA');
+
+    my $body = $self->render_markdown($text // '');
+    my @lines = map { length($_) ? "    $_" : '' } split /\n/, $body;
+
+    return "\n$header\n" . (@lines ? join("\n", @lines) . "\n" : '');
+}
+
+=head2 _display_agent_event($alerts)
+
+Show the person the events that woke the session - the same record the
+pointer was built from, in transcript form.
+
+A peer message is shown in the MESSAGE BUS shape: the headline the model
+got, and the peer's text indented under it. That is the same line a peer
+message printed with the tool header takes, so arrival and action read the
+same. An agent event stays a system message.
+
+Arguments:
+- $alerts: Arrayref of alert records
+
+Returns: nothing.
+
+=cut
+
+sub _display_agent_event {
+    my ($self, $alerts) = @_;
+
+    for my $block (@{ $self->_agent_event_blocks($alerts) }) {
+        if ($block->{kind} eq 'peer') {
+            print $self->_bus_event_block($block->{headline}, $block->{text});
+            STDOUT->flush() if STDOUT->can('flush');
+        }
+        else {
+            $self->display_system_message($block->{text});
+        }
+    }
+
+    return;
 }
 
 =head2 _poll_bus_inbound()
@@ -3205,25 +3321,34 @@ sub _render_broker_event {
     return unless $event && ref($event) eq 'HASH';
     
     my $type = $event->{type} || 'unknown';
+
+    # A peer message on the bus is not a chat participant line. It carries
+    # the MESSAGE BUS label and the headline the model was given, so the
+    # person and the model read the same words for the same event.
+    if ($type eq 'peer_message') {
+        require CLIO::Bus::Format;
+        my $text = $event->{content} || '';
+        $text =~ s/<!--.*?-->//gs if !ref($text);
+        return $self->_bus_event_block(
+            CLIO::Bus::Format::inbound_headline(
+                from => $event->{peer_id} || $event->{agent_id} || 'peer',
+                kind => $event->{kind} || 'message',
+            ),
+            $text,
+        );
+    }
+
     my $agent_id = $event->{agent_id} || 'unknown';
     my $content = $event->{content} || $event->{detail} || '';
     
-    if ($type eq 'agent_message' || $type eq 'peer_message') {
-        my $is_peer = ($type eq 'peer_message');
+    if ($type eq 'agent_message') {
         my $msg_type = $event->{message_type} || 'generic';
         my $agent_label = uc($agent_id);
 
-        if ($is_peer) {
-            # A peer is not a local sub-agent: label it as a peer so the
-            # person can tell the two apart at a glance.
-            $agent_label = uc($event->{peer_id} || $agent_id) . ' (peer)';
-        }
-        else {
-            # Add project context to label if known
-            my $project = $self->get_agent_project($agent_id);
-            if ($project) {
-                $agent_label .= " ($project)";
-            }
+        # Add project context to label if known
+        my $project = $self->get_agent_project($agent_id);
+        if ($project) {
+            $agent_label .= " ($project)";
         }
 
         # Skip authorization_request - handled separately with interactive prompt
@@ -3237,7 +3362,7 @@ sub _render_broker_event {
 
         # Render like a chat participant: "AGENT-1: <full message>"
         my $color = 'CYAN';
-        my $kind = $is_peer ? ($event->{kind} || 'message') : $msg_type;
+        my $kind = $msg_type;
         if ($kind eq 'completion' || $kind eq 'complete' || $kind eq 'informational') {
             $color = 'GREEN';
         } elsif ($kind eq 'question') {

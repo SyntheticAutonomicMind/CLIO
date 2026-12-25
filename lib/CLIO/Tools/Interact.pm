@@ -306,13 +306,18 @@ sub request_input {
             if (@events) {
                 my @agent_msgs;
                 my @peer_msgs;
+                # Peer messages arrive as a batch: number them so the model
+                # can tell five queued messages apart from one long one.
+                my $peer_total = scalar grep { ($_->{type} || '') eq 'peer_message' } @events;
+                my $peer_index = 0;
                 for my $evt (@events) {
                     my $etype = $evt->{type} || '';
                     # A peer on the inter-agent bus. Addressed to this
                     # instance and actionable like an agent message; the
                     # manager decides what, if anything, to answer.
                     if ($etype eq 'peer_message') {
-                        push @peer_msgs, $self->_peer_event_text($evt);
+                        $peer_index++;
+                        push @peer_msgs, $self->_peer_event_text($evt, $peer_index, $peer_total);
                         next;
                     }
                     next unless $etype eq 'agent_message';
@@ -465,34 +470,37 @@ sub _frame_user_reply {
         . "framework context, or a new task.";
 }
 
-=head2 _peer_event_text($event) (Internal)
+=head2 _peer_event_text($event, $index, $total) (Internal)
 
 The text the manager receives when a peer message interrupts an interact
 prompt.
 
-Same framing as C<Chat::_agent_event_pointer> uses for a peer message: who
-sent it, the kind, the text, and how to reply. A peer's text is
-LLM-generated and unprompted - the header and the instructions tell the
-manager where it came from and that it is not the user speaking.
+The wording comes from CLIO::Bus::Format, the same place
+C<Chat::_agent_event_pointer> gets it, so a peer message reads the same
+whether it arrived at the idle prompt or during interact. A peer's text is
+LLM-generated and unprompted - the headline and the hint tell the manager
+where it came from and that it is not the user speaking.
 
 Arguments:
 - $event: a peer_message event from Chat::_poll_broker_events
+- $index, $total: position in the batch delivered together (optional)
 
 Returns: framed text.
 
 =cut
 
 sub _peer_event_text {
-    my ($self, $evt) = @_;
+    my ($self, $evt, $index, $total) = @_;
 
-    my $peer = $evt->{agent_id} || $evt->{peer_id} || 'peer';
-    my $kind = $evt->{kind} || 'message';
-    my $text = defined $evt->{content} ? "$evt->{content}" : '';
+    require CLIO::Bus::Format;
 
-    return "[peer message from $peer] (kind: $kind)\n"
-        . $text . "\n\n"
-        . "Peer message. Reply with bus_send(peer: \"$peer\", text: \"...\"), "
-        . "acknowledge with bus_acknowledge, or ignore it.";
+    return CLIO::Bus::Format::inbound_block(
+        from  => $evt->{agent_id} || $evt->{peer_id} || 'peer',
+        kind  => $evt->{kind} || 'message',
+        text  => defined $evt->{content} ? "$evt->{content}" : '',
+        index => $index,
+        total => $total,
+    );
 }
 
 =head2 _request_via_broker

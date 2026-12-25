@@ -351,8 +351,7 @@ sub _render_assistant_message {
         # canonical tool in function.name and the truth in _emitted_name.
         # Render by the emitted callable so replay matches the live session.
         my $emitted_name = $tc->{_emitted_name} // $tool_name;
-        my $tool_display_name = uc($emitted_name);
-        $tool_display_name =~ s/_/ /g;
+        my $tool_display_name = $self->_tool_display_name($tc, $emitted_name);
 
         # Parse tool arguments
         my $raw_args = $tc->{function}->{arguments} || '{}';
@@ -646,6 +645,36 @@ sub _render_assistant_text {
     $chat->writeline($line, markdown => 0);
 }
 
+=head2 _tool_display_name($record, $fallback_name)
+
+The label a recorded tool call is replayed under.
+
+The display name was recorded with the call (WorkflowOrchestrator sets
+_display_name, the tool message carries display_name), so replay shows the
+same label the live session showed - including for a tool that is not
+registered in the replaying session.
+
+Arguments: the tool_call or tool message hashref, and the name to fall back
+to
+Returns: the display label
+
+=cut
+
+sub _tool_display_name {
+    my ($self, $record, $fallback_name) = @_;
+
+    if ($record && defined $record->{_display_name} && length $record->{_display_name}) {
+        return $record->{_display_name};
+    }
+    if ($record && defined $record->{display_name} && length $record->{display_name}) {
+        return $record->{display_name};
+    }
+
+    my $label = uc($fallback_name // 'unknown');
+    $label =~ s/_/ /g;
+    return $label;
+}
+
 =head2 _render_orphan_tool_result($msg)
 
 Render a tool result that has no matching tool_call in an assistant message.
@@ -661,8 +690,7 @@ sub _render_orphan_tool_result {
     # Prefer the emitted callable when the tool message recorded one, so an
     # orphaned result is labelled with what the model actually called.
     my $display_src = $msg->{emitted_name} || $tool_name;
-    my $tool_display_name = uc($display_src);
-    $tool_display_name =~ s/_/ /g;
+    my $tool_display_name = $self->_tool_display_name($msg, $display_src);
 
     # Display header
     $self->{formatter}->display_tool_header($tool_name, $tool_display_name, 1, 0);

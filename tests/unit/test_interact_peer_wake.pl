@@ -80,8 +80,8 @@ sub run_interact {
 
     ok($ui->{saw_options}{listen_broker}, 'interact listens to the broker when the session has one');
     ok($result->{success}, 'the tool returns success on the wake');
-    like($result->{output}, qr/\[peer message from mandy\] \(kind: question\)/,
-        'the peer message is rendered into the tool result');
+    like($result->{output}, qr/\[MESSAGE BUS\] new from mandy \(question\)/,
+        'the peer message is rendered into the tool result in the MESSAGE BUS shape');
     like($result->{output}, qr/the lamp test came back negative\./,
         'the peer text is there');
     like($result->{output}, qr/bus_send\(peer: "mandy"/,
@@ -105,7 +105,7 @@ sub run_interact {
 
     like($result->{output}, qr/\[USER REPLY to your question above\]/,
         'the user reply is still enveloped');
-    like($result->{output}, qr/\[peer message from mandy\] \(kind: message\)/,
+    like($result->{output}, qr/\[MESSAGE BUS\] new from mandy \(message\)/,
         'the peer message that arrived while waiting is included');
     like($result->{output}, qr/one more thing/, 'with its text');
 }

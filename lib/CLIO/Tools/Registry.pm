@@ -615,6 +615,39 @@ sub is_emitted_name {
     return $self->get_emitted_names()->{$name} ? 1 : 0;
 }
 
+=head2 display_name_for($name)
+
+The label a tool call is shown under: upper case with underscores turned
+into spaces (file_search -> FILE SEARCH).
+
+A tool may set a C<display_name> attribute when that mechanical form is not
+the right label - the bus does, so bus_send, bus_inbox and bus_acknowledge
+all read MESSAGE BUS.
+
+Arguments: $name - the callable name the model emitted
+Returns: the display label (string)
+
+=cut
+
+sub display_name_for {
+    my ($self, $name) = @_;
+
+    my $tool;
+    if (defined $name) {
+        my $alias = $self->get_alias_info($name);
+        $tool = $self->{tools}{ $alias->{tool} } if $alias;
+        $tool ||= $self->{tools}{$name};
+    }
+
+    if ($tool && $tool->{display_name}) {
+        return $tool->{display_name};
+    }
+
+    my $label = uc($name // 'unknown');
+    $label =~ s/_/ /g;
+    return $label;
+}
+
 =head2 get_all_tools
 
 Get all registered tools in registration order.

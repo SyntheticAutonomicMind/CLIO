@@ -1949,8 +1949,7 @@ sub _execute_tool_round {
         my $tool_name = $tool_call->{_dispatch_name}
             // $tool_call->{function}->{name} // 'unknown';
         my $emitted_name = $tool_call->{_emitted_name} // $tool_name;
-        my $tool_display_name = uc($emitted_name);
-        $tool_display_name =~ s/_/ /g;
+        my $tool_display_name = $self->_tool_display_name($tool_call, $emitted_name);
 
         log_debug('WorkflowOrchestrator', "Executing tool: $tool_name");
 
@@ -2395,6 +2394,7 @@ sub _execute_tool_round {
                         emitted_name => ($tool_call->{_emitted_name}
                             && $tool_call->{_emitted_name} ne $tool_name)
                             ? $tool_call->{_emitted_name} : undef,
+                        display_name => $tool_call->{_display_name},
                         action_description => ($action_detail && $action_detail ne '' && !$pre_action_printed)
                             ? $action_detail
                             : ($result_data->{action_description} || undef),
@@ -2459,6 +2459,26 @@ sub _execute_tool_round {
         print "\n";
         STDOUT->flush() if STDOUT->can('flush');
     }
+}
+
+
+# The label a tool call is shown under. The recorded label wins (replay
+# uses the same value); otherwise the registry decides, so a callable whose
+# tool sets a display_name (bus_send -> MESSAGE BUS) reads that way even if
+# the call reached this point without the recording.
+sub _tool_display_name {
+    my ($self, $tool_call, $emitted_name) = @_;
+
+    return $tool_call->{_display_name}
+        if defined $tool_call->{_display_name} && length $tool_call->{_display_name};
+
+    if ($self->{tool_registry}) {
+        return $self->{tool_registry}->display_name_for($emitted_name // '');
+    }
+
+    my $label = uc($emitted_name // 'unknown');
+    $label =~ s/_/ /g;
+    return $label;
 }
 
 
@@ -3014,6 +3034,10 @@ sub _prepare_tool_round {
         # _dispatch_name, so function.name keeps the emitted name and the
         # history sent back to the provider stays faithful.
         $tool_call->{_emitted_name} = $tool_name;
+        # The label the transcript shows for this call, recorded with the
+        # call: replay then renders the same label even in a session where
+        # the tool is not registered (bus_operations is conditional).
+        $tool_call->{_display_name} = $self->_tool_display_name({}, $tool_name);
 
         # Resolve tool aliases
         # Must start as undef (NOT {}) so the unless() guard below fires

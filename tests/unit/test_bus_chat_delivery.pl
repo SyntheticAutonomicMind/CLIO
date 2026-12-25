@@ -6,7 +6,8 @@
 #
 # A peer_message from the broker user inbox becomes a peer_message event with
 # the peer's provenance and kind, raises an alert that wakes the prompt, and
-# renders as "PEER (peer): <text>" rather than as a local AGENT-1.
+# renders in the MESSAGE BUS shape - the label and the headline the model was
+# given - rather than as a local AGENT-1 or a chat participant.
 
 use strict;
 use warnings;
@@ -82,13 +83,16 @@ is($alerts->[0]{kind}, 'guidance', 'alert records the kind');
 like($alerts->[0]{text}, qr/provenance question/, 'alert carries the text');
 
 my $pointer = $chat->_agent_event_pointer($alerts);
-like($pointer, qr/\[peer message from mandy\]/, 'pointer names the peer');
+like($pointer, qr/\[MESSAGE BUS\] new from mandy \(guidance\)/,
+    'pointer names the peer in the MESSAGE BUS headline');
 like($pointer, qr/Please look at the provenance question\./, 'pointer is inline - the text is there');
 like($pointer, qr/bus_send/, 'pointer tells the manager how to reply');
 like($pointer, qr/bus_acknowledge/, 'pointer mentions acknowledge');
 
 my $rendered = $chat->_render_broker_event($ev);
-like($rendered, qr/MANDY \(peer\):/, 'renders as MANDY (peer): - not a local AGENT label');
+like($rendered, qr/MESSAGE BUS/, 'renders under the MESSAGE BUS label');
+like($rendered, qr/new from mandy \(guidance\)/, 'renders the same headline the model got');
+unlike($rendered, qr/AGENT-1/, 'not a local AGENT label');
 like($rendered, qr/Please look at the provenance question\./, 'renders the text');
 
 {

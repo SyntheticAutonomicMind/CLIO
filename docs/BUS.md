@@ -67,17 +67,54 @@ Then:
 A message from a peer arrives unprompted:
 
 ```
-∙ MANDY (peer): <the message text>
+∙ MESSAGE BUS -> new from mandy (guidance)
+    <the message text>
+```
 
-[peer message from mandy] (kind: guidance)
+The same headline is what the model receives, tagged `[MESSAGE BUS]` and
+followed by the reply hint:
+
+```
+[MESSAGE BUS] new from mandy (guidance)
 <the message text>
 
-Peer message. Reply with bus_send(peer: "mandy", text: "..."), acknowledge
-with bus_acknowledge, or ignore it.
+Peer message (not the user). Reply with bus_send(peer: "mandy", text: "..."),
+acknowledge with bus_acknowledge, or ignore it.
 ```
 
 The manager chooses: reply (`bus_send`), acknowledge (`bus_acknowledge`), or
 do nothing. There is no automatic reply.
+
+### One pattern for every bus event
+
+`CLIO::Bus::Format` owns the wording. Every bus event is shown with the
+label `MESSAGE BUS` and a headline:
+
+| Event | Headline |
+|---|---|
+| peer message arrives | `new from mandy (question)` - numbered `1/5` when several arrive together |
+| `bus_send` delivered | `sent to mandy (delivered)` |
+| `bus_send` could not reach the peer | `queued for mandy (pending)` |
+| `bus_acknowledge` | `acknowledged mandy (4c3e951086bc)` |
+| `bus_inbox` | `inbox: 3 messages` / `inbox: empty` |
+| `bus_history` | `history: 5 messages` |
+| `bus_peers` | `peers: mandy` |
+| `bus_status` | `identity clio, listening on 127.0.0.1:8199, peers: mandy, 3 in / 5 out / 1 pending` |
+
+Arriving messages and the `bus_*` calls that answer them share the label and
+the headline wording, so an exchange reads as one conversation:
+
+```
+∙ MESSAGE BUS -> new from mandy (question)
+    what does the gap line mean?
+∙ MESSAGE BUS -> sent to mandy (delivered)
+∙ MESSAGE BUS -> inbox: 1 message
+```
+
+The `MESSAGE BUS` label comes from the tool: `bus_operations` sets
+`display_name`, and `Registry::display_name_for` uses it in place of the
+mechanical upper-cased callable name. The headlines and the inbox/history row
+formats come from `CLIO::Bus::Format`.
 
 ---
 
@@ -461,9 +498,9 @@ same trust as any plugin script tool. Script adapters are blocked in
   another address is an explicit choice.
 - **Sanitised text.** Inbound text goes through `InvisibleCharFilter` before it
   is stored or shown, and is bounded to 1 MiB.
-- **Untrusted text is labelled.** A peer message is rendered as
-  `PEER (peer)` with its kind, and the model is told who it came from. It is a
-  peer's message, not the user's instruction.
+- **Untrusted text is labelled.** A peer message is shown under the
+  `MESSAGE BUS` label with its kind, and the model is told who it came from.
+  It is a peer's message, not the user's instruction.
 - **Sandbox blocks the bus.** In `--sandbox`, `bus_operations` is refused like
   every other network tool, and the bus service is not started.
 - **Secrets stay out of logs and transcripts.** The token value is not logged
@@ -476,6 +513,7 @@ same trust as any plugin script tool. Script adapters are blocked in
 | Module | Role |
 |---|---|
 | `CLIO::Bus::Wire` | Envelope: normalisation, validation, `from_wire` / `to_wire` / `new_message` |
+| `CLIO::Bus::Format` | The one wording for every bus event: label, headlines, row formats |
 | `CLIO::Bus::Store` | Durable inbox/outbox (append-only JSONL, idempotent by id) |
 | `CLIO::Bus::Config` | `bus_*` keys, identity, token resolution, peers |
 | `CLIO::Bus::Peer` | One configured peer (url, token_env, adapter, paths) |
