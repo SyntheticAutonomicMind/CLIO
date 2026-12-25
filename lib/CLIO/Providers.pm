@@ -611,7 +611,7 @@ my %PROVIDERS = (
         route_timeout => 1,  # Routes to upstream providers, extra latency from the intermediate hop
         url_detection_patterns => [ qr{api\.(?:martllm\.com|uberllm\.dev)}i ],
         # Model ids use provider/model form (e.g. deepseek/deepseek-v4-flash,
-        # deepseek/deepseek-v4-pro). The public /v1/models list is the
+        # z-ai/glm-5.3). The public /v1/models list is the
         # source of truth for the model list.
         endpoint => {
             path_suffix => '',
