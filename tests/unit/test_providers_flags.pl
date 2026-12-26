@@ -32,7 +32,7 @@ use CLIO::Core::ModelDataLoader;
 
 # Each tier name + the providers that should belong to it.
 my @LOCAL_NAMES  = qw(llama.cpp lmstudio);
-my @CLOUD_NAMES  = qw(openai anthropic google minimax zai deepseek nvidia github_copilot openrouter ollama_cloud orca kilo hyper opper cheaperinference cheapaimodel standardcompute synap uberllm);
+my @CLOUD_NAMES  = qw(openai anthropic google minimax zai deepseek nvidia github_copilot openrouter ollama_cloud orca kilo hyper opper cheaperinference cheapaimodel standardcompute synap uberllm droprouter);
 
 # ============================================================================
 # Registry must declare the flags on every named local provider
@@ -95,6 +95,7 @@ for my $name (@CLOUD_NAMES) {
                 : ($name eq 'standardcompute')  ? 200000
                 : ($name eq 'synap')            ? 65536
                 : ($name eq 'uberllm')          ? 200000
+                : ($name eq 'droprouter')       ? 128000
                 : ($name eq 'vercel')           ? 256000
                 : ($name eq 'zai')              ? 200000
                 : ($name eq 'zai_coding')       ? 200000
@@ -202,7 +203,7 @@ for my $name (@CLOUD_NAMES) {
     # Providers without a dedicated fetcher return undef so the caller
     # falls back to the generic OpenAI-compatible path (and the family
     # heuristics fill whatever the listing leaves out).
-    for my $name (qw(openai ollama_cloud openrouter orca kilo hyper opper cheaperinference cheapaimodel standardcompute synap uberllm deepseek nvidia zai zai_coding minimax minimax_token)) {
+    for my $name (qw(openai ollama_cloud openrouter orca kilo hyper opper cheaperinference cheapaimodel standardcompute synap uberllm droprouter deepseek nvidia zai zai_coding minimax minimax_token)) {
         is(capability_fetcher($name), undef,
             "$name has no dedicated fetcher -> undef (caller falls back)");
     }

@@ -2439,12 +2439,14 @@ sub _fetch_openai_compatible_capabilities {
         
         # Get max completion tokens. Check top-level first, then
         # top_provider (where OpenRouter nests per-endpoint limits),
-        # then the opper object (where Opper nests it).
+        # then the opper object (where Opper nests it), then the
+        # capabilities object (where DropRouter nests it).
         my $output_tokens = $m->{max_completion_tokens}
             || $m->{max_output_tokens}
             || $tp->{max_completion_tokens}
             || $tp->{max_output_tokens}
             || $opper_meta->{max_output_tokens}
+            || (ref($m->{capabilities}) eq 'HASH' ? $m->{capabilities}{max_output_tokens} : undef)
             || ($permuted_model ? ($permuted_model->{max_output_tokens}) : undef)
             || undef;
 

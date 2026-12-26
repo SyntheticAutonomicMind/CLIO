@@ -464,6 +464,11 @@ sub _fetch_provider_models {
             if ($resp->is_success) {
                 my $data = decode_json($resp->decoded_content);
                 for my $m (@{$data->{data} || []}) {
+                    # DropRouter lists every model it serves in one feed.
+                    # Rows that say they are not chat models cannot be used here.
+                    next if ($m->{type} // '') =~ /^(?:image|video)$/;
+                    next if ($m->{kind} // '') eq 'embedding';
+
                     # Support both OpenRouter-style (top_provider sub-object)
                     # and standard OpenAI-compatible direct fields (context_length,
                     # max_completion_tokens) -- Kilo and other OAI-compatible APIs
@@ -474,7 +479,8 @@ sub _fetch_provider_models {
                         || ($m->{top_provider} && $m->{top_provider}{context_window});
                     my $out = $m->{max_completion_tokens}
                         || $m->{max_output_tokens}
-                        || ($m->{top_provider} && $m->{top_provider}{max_completion_tokens});
+                        || ($m->{top_provider} && $m->{top_provider}{max_completion_tokens})
+                        || (ref($m->{capabilities}) eq 'HASH' && $m->{capabilities}{max_output_tokens});
                     my $arch = $m->{architecture} || {};
                     # OpenRouter nests input modalities under architecture;
                     # DeepSeek lists them at the top level.

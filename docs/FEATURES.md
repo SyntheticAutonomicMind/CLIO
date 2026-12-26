@@ -479,7 +479,7 @@ Connect to external tool servers via the Model Context Protocol. See [MCP Integr
 
 ## 3. AI Providers
 
-CLIO supports 25 AI providers out of the box. Switch between them at any time - even mid-session.
+CLIO supports 26 AI providers out of the box. Switch between them at any time - even mid-session.
 
 | Provider | Type | Authentication |
 |----------|------|---------------|
@@ -497,6 +497,7 @@ CLIO supports 25 AI providers out of the box. Switch between them at any time - 
 | **cheapaimodel** | Cloud | API key |
 | **Standard Compute** | Cloud | API key |
 | **MartLLM** | Cloud | API key |
+| **DropRouter** | Cloud | API key |
 | **Synap by Linkrra** | Cloud | API key or x402 pay-per-call |
 | **Ollama Cloud** | Cloud | API key |
 | **MiniMax** | Cloud | API key |

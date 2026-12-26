@@ -68,6 +68,7 @@ my @CASES = (
     ['https://synap402.com/v1/chat/completions',                     'synap'],
     ['https://api.martllm.com/v1/chat/completions',                  'uberllm'],
     ['https://api.uberllm.dev/v1/chat/completions',                  'uberllm'],
+    ['https://droprouter.com/v1/chat/completions',                   'droprouter'],
     ['http://localhost:1234/v1/chat/completions',                    'lmstudio'],
     ['http://localhost:8080/v1/chat/completions',                    'llama.cpp'],
 );

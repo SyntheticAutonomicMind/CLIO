@@ -38,7 +38,7 @@ Users can override any setting via /api commands, but these are the defaults.
 
 =head2 Roster
 
-The registry holds 25 providers. The display names below are what the
+The registry holds 26 providers. The display names below are what the
 registry keys map to; the key is listed first, since that is what users
 type.
 
@@ -61,6 +61,7 @@ type.
     cheapaimodel      cheapaimodel
     standardcompute   Standard Compute
     uberllm           MartLLM
+    droprouter        DropRouter
     synap             Synap by Linkrra
     minimax           MiniMax
     minimax_token     MiniMax Token Plan
@@ -613,6 +614,29 @@ my %PROVIDERS = (
         # Model ids use provider/model form (e.g. deepseek/deepseek-v4-flash,
         # anthropic/claude-sonnet-4.6). The public /v1/models list is the
         # source of truth for the model list.
+        endpoint => {
+            path_suffix => '',
+            temperature_range => [0.0, 2.0],
+            supports_tools => 1,
+        },
+    },
+
+    droprouter => {
+        name => 'DropRouter',
+        reasoning_schema => $REASONING_DISABLED,
+        api_base => 'https://droprouter.com/v1/chat/completions',
+        model => 'deepseek-v4.1-flash',
+        max_context_tokens => 128000,
+        requires_auth => 'apikey',
+        third_party_gateway => 1,
+        public_models => 1,  # Discovery is public; inference still requires auth.
+        supports_tools => 1,
+        supports_streaming => 1,
+        route_timeout => 1,  # Routes to upstream suppliers, extra latency from the intermediate hop
+        url_detection_patterns => [ qr{droprouter\.com}i ],
+        # Model ids are bare names (e.g. deepseek-v4.1-flash, glm-5.4). The
+        # public /v1/models list is the source of truth. It also carries
+        # image, video and embedding rows, which /api models leaves out.
         endpoint => {
             path_suffix => '',
             temperature_range => [0.0, 2.0],

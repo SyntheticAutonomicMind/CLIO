@@ -25,6 +25,7 @@
 | **cheapaimodel** | `cheapaimodel` | API Key | Gateway |
 | **Standard Compute** | `standardcompute` | API Key | Gateway |
 | **MartLLM** | `uberllm` | API Key | Gateway |
+| **DropRouter** | `droprouter` | API Key | Gateway |
 | **Synap by Linkrra** | `synap` | API Key | Gateway |
 | **Ollama Cloud** | `ollama_cloud` | API Key | Own |
 | **MiniMax** | `minimax` | API Key | Own |
@@ -660,6 +661,38 @@ Model ids use `provider/model` form. Keep the `uberllm/` prefix on those so CLIO
 
 ---
 
+### DropRouter
+
+**Best for:** One prepaid OpenAI-compatible API key for text models from several labs (DeepSeek, GLM, Kimi, Claude, GPT, Gemini and others)
+
+**Get API Key:**
+1. Go to [droprouter.com](https://droprouter.com/#api-keys) and create an account
+2. Create an API key
+
+**Configure CLIO:**
+```bash
+clio --new
+/api set provider droprouter
+/api set key <your-droprouter-key>
+/config save
+```
+
+For CI or non-persistent setups, export the key as `CLIO_API_KEY` (for example `export CLIO_API_KEY="$DROPROUTER_API_KEY"`).
+
+**Available models:** The default model is `deepseek-v4.1-flash`. Use `/api models` for the current list, which works before you add a key and is also public at `https://droprouter.com/v1/models`. Prices are at [droprouter.com/models](https://droprouter.com/models). Model ids are bare names:
+```bash
+/api set model deepseek-v4.1-flash
+/api set model glm-5.4
+```
+
+**Data path and retention:** DropRouter does not run the models. It passes each request to a third-party supplier, so the supplier and the model provider receive your prompts and code. Its [privacy page](https://droprouter.com/#privacy) says it stores hashed API keys and records of the model, usage and charges. That page does not give a retention period for prompts and answers, so treat it as unstated and do not send anything you need a retention guarantee for.
+
+**Features:**
+- Supports tools/function calling
+- Streaming responses
+
+---
+
 ### Synap by Linkrra
 
 **Best for:** Open-weight coding and agent models on dedicated GPUs at per-million prices, with a keyless pay-per-call option
@@ -1121,7 +1154,7 @@ CLIO applies a tiered `--max-time` to provider requests so a slow upstream does 
 | Tier | `--max-time` | When it applies |
 |------|--------------|------------------|
 | Cloud | **300 s** | Direct provider connections (OpenAI, Anthropic, Google, DeepSeek, NVIDIA, MiniMax, Z.AI, GitHub Copilot, Ollama Cloud, KiloCode) |
-| Route-based | **300 s** | Multi-hop providers that add an intermediate proxy (OpenRouter, OrcaRouter, Opper, Cheaper Inference, cheapaimodel, Standard Compute, MartLLM, Vercel AI Gateway) |
+| Route-based | **300 s** | Multi-hop providers that add an intermediate proxy (OpenRouter, OrcaRouter, Opper, Cheaper Inference, cheapaimodel, Standard Compute, MartLLM, DropRouter, Vercel AI Gateway) |
 | Local | **900 s** | Inference servers running on this machine (llama.cpp, gufo, LM Studio) |
 
 The tier is selected per provider via two flags propagated through `build_endpoint_config()`:

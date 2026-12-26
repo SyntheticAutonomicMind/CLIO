@@ -91,6 +91,11 @@ is(_derive_models_url('https://api.martllm.com/v1/chat/completions'),
    'https://api.martllm.com/v1/models',
    'uberllm: /v1/chat/completions -> /v1/models');
 
+# Test 3g2: droprouter
+is(_derive_models_url('https://droprouter.com/v1/chat/completions'),
+   'https://droprouter.com/v1/models',
+   'droprouter: /v1/chat/completions -> /v1/models');
+
 # Test 3h: synap
 is(_derive_models_url('https://synap402.com/v1/chat/completions'),
    'https://synap402.com/v1/models',

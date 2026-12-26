@@ -57,6 +57,8 @@ subtest 'standard API providers' => sub {
         'MartLLM detected');
     is(provider_from_url('https://api.uberllm.dev/v1/chat/completions'), 'uberllm',
         'legacy UberLLM URL still detected');
+    is(provider_from_url('https://droprouter.com/v1/chat/completions'), 'droprouter',
+        'DropRouter detected');
 };
 
 # =============================================================================
