@@ -31,9 +31,11 @@ use CLIO::Compat::HTTP;
 # Mock HTTP client: capture the URL and return a fake /v1/models response.
 my $captured_url;
 my $mock_response_body = '{"object":"list","data":['
-    . '{"id":"deepseek-v4.1-flash","name":"DeepSeek V4.1 Flash","kind":"text","type":"chat","context_length":128000,"capabilities":{"tools":true,"max_output_tokens":128000}},'
+    . '{"id":"deepseek-v4.1-flash","name":"DeepSeek V4.1 Flash","kind":"text","type":"chat","context_length":128000,"capabilities":{"tools":true,"max_output_tokens":128000,"default_max_output_tokens":32768}},'
     . '{"id":"small-output","kind":"text","type":"chat","context_length":128000,"capabilities":{"tools":true,"max_output_tokens":4096}},'
+    . '{"id":"gpt-oss-120b","kind":"text","type":"chat","context_length":128000,"capabilities":{"tools":true,"max_output_tokens":117964,"default_max_output_tokens":32768}},'
     . '{"id":"an-image-model","type":"image"},'
+    . '{"id":"an-image-model-by-kind","kind":"image"},'
     . '{"id":"a-video-model","type":"video"},'
     . '{"id":"an-embedding-model","kind":"embedding"}'
     . ']}';
@@ -123,14 +125,14 @@ my $models = $cmd->_fetch_provider_models('droprouter', $provider_def, 'test-key
 is($captured_url, 'https://droprouter.com/v1/models',
    'droprouter models URL uses the generic /v1/models endpoint');
 ok($models && @$models, 'droprouter models are returned (not empty)');
-is_deeply([ map { $_->{id} } @$models ], ['deepseek-v4.1-flash', 'small-output'],
+is_deeply([ map { $_->{id} } @$models ], ['deepseek-v4.1-flash', 'small-output', 'gpt-oss-120b'],
    'Only chat models are listed; image, video and embedding rows are left out');
 is($models->[1]{_output_tokens}, 4096, 'Output limit is read from capabilities');
 ok((grep { $_->{id} eq 'deepseek-v4.1-flash' } @$models), 'Default deepseek-v4.1-flash model is listed');
 
 # The model list is public, so discovery works before a key is set.
 $models = $cmd->_fetch_provider_models('droprouter', $provider_def, undef, 1);
-is(scalar(@$models), 2, 'Public discovery works without a key');
+is(scalar(@$models), 3, 'Public discovery works without a key');
 
 # ============================================================================
 # Resolved capabilities (what the prompt budget is computed from)
@@ -150,20 +152,21 @@ require CLIO::Memory::TokenEstimator;
     my $small = $mcm->_sanitize_token_limits(
         $mcm->_fetch_openai_compatible_capabilities('droprouter', 'small-output'));
     is($small->{context_window}, 128000, 'Context window comes from context_length');
-    is($small->{max_output_tokens}, 4096, 'Output limit comes from capabilities.max_output_tokens');
+    is($small->{max_output_tokens}, 4096, 'Falls back to capabilities.max_output_tokens when there is no default');
 
-    # The default model publishes the same number for both limits. The
-    # output reserve must still leave room for the prompt.
-    my $caps = $mcm->_sanitize_token_limits(
-        $mcm->_fetch_openai_compatible_capabilities('droprouter', 'deepseek-v4.1-flash'));
-    is($caps->{context_window}, 128000, 'Default model context window resolves');
-    cmp_ok($caps->{max_output_tokens}, '<', $caps->{context_window},
-       'Output reserve is below the context window');
-    my $budget = CLIO::Memory::TokenEstimator::compute_prompt_budget({
-        max_context_window_tokens => $caps->{context_window},
-        max_output_tokens         => $caps->{max_output_tokens},
-    });
-    cmp_ok($budget, '>', 50000, 'Default model keeps a usable prompt budget');
+    # Real rows carry a ceiling and a lower working default. The default is
+    # the output reserve, so the prompt keeps most of the window.
+    for my $id ('deepseek-v4.1-flash', 'gpt-oss-120b') {
+        my $caps = $mcm->_sanitize_token_limits(
+            $mcm->_fetch_openai_compatible_capabilities('droprouter', $id));
+        is($caps->{context_window}, 128000, "$id context window resolves");
+        is($caps->{max_output_tokens}, 32768, "$id reserves default_max_output_tokens");
+        my $budget = CLIO::Memory::TokenEstimator::compute_prompt_budget({
+            max_context_window_tokens => $caps->{context_window},
+            max_output_tokens         => $caps->{max_output_tokens},
+        });
+        cmp_ok($budget, '>', 50000, "$id keeps a usable prompt budget");
+    }
 }
 
 done_testing();

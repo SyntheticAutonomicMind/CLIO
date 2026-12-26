@@ -464,10 +464,10 @@ sub _fetch_provider_models {
             if ($resp->is_success) {
                 my $data = decode_json($resp->decoded_content);
                 for my $m (@{$data->{data} || []}) {
-                    # DropRouter lists every model it serves in one feed.
-                    # Rows that say they are not chat models cannot be used here.
+                    # Skip rows from any feed that say they are not chat
+                    # models. DropRouter lists every type in one feed.
                     next if ($m->{type} // '') =~ /^(?:image|video)$/;
-                    next if ($m->{kind} // '') eq 'embedding';
+                    next if ($m->{kind} // '') =~ /^(?:embedding|image|video)$/;
 
                     # Support both OpenRouter-style (top_provider sub-object)
                     # and standard OpenAI-compatible direct fields (context_length,

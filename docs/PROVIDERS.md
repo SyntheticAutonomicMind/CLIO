@@ -690,6 +690,7 @@ For CI or non-persistent setups, export the key as `CLIO_API_KEY` (for example `
 **Features:**
 - Supports tools/function calling
 - Streaming responses
+- Text input only through CLIO: DropRouter lists image input for some models on its Messages endpoint, which CLIO does not use here
 
 ---
 
