@@ -48,8 +48,10 @@ use CLIO::Util::JSON qw(encode_json decode_json);
     sub send_message {
         my ($self, %args) = @_;
         push @{ $self->{sent} }, \%args;
+        return undef if $self->{fail};
         return 42;
     }
+    sub set_fail { $_[0]{fail} = $_[1]; return }
     sub sent { return $_[0]->{sent} }
 }
 
@@ -383,6 +385,73 @@ sub inbox_req {
     $s->add(new_message(id => 'out-3', from => 'clio-test', to => 'ghost', text => 'hello?'));
     is($svc2->outbox_once(), 0, 'unknown peer is not delivered');
     like($s->get('out-3')->{last_error}, qr/unknown peer/, 'last_error names the unknown peer');
+    is($s->get('out-3')->{attempts}, 1, 'one attempt recorded');
+    $svc2->outbox_once();
+    is($s->get('out-3')->{attempts}, 1, 'a configuration error is not retried');
+}
+
+{
+    # a self-addressed message is refused once, not retried forever
+    my $s = CLIO::Bus::Store->new(path => "$dir/self.jsonl");
+    my $svc4 = CLIO::Bus::Service->new(bus_config => $bus_cfg, store => $s);
+    $s->add(new_message(id => 'out-self', from => 'clio-test', to => 'clio-test', text => 'self', kind => 'ack'));
+    is($svc4->outbox_once(), 0, 'a self-addressed message is not delivered');
+    like($s->get('out-self')->{last_error}, qr/cannot send to self/, 'error says why');
+    is($s->get('out-self')->{attempts}, 1, 'one attempt recorded');
+    $svc4->{_outbox_peer_retry_at}{'clio-test'} = 0;
+    $svc4->outbox_once();
+    is($s->get('out-self')->{attempts}, 1, 'and it is not retried');
+}
+
+{
+    # a failed delivery backs off instead of rewriting a row every pass,
+    # and stops at the attempt ceiling
+    my $bad_cfg = CLIO::Bus::Config->new(
+        config => TestBusConfigStub->new(bus_enabled => 1),
+        identity => 'clio-test', token => 'our-secret',
+        peers => { 'peer-a' => { url => 'http://127.0.0.1:1' } },
+    );
+    my $bs = CLIO::Bus::Store->new(path => "$dir/backoff.jsonl");
+    my $bad_svc = CLIO::Bus::Service->new(bus_config => $bad_cfg, store => $bs);
+    $bs->add(new_message(id => 'out-backoff', from => 'clio-test', to => 'peer-a', text => 'retry me'));
+
+    is($bad_svc->outbox_once(), 0, 'first attempt fails');
+    is($bs->get('out-backoff')->{attempts}, 1, 'one attempt recorded');
+    is($bad_svc->outbox_once(), 0, 'a second pass right away does not retry');
+    is($bs->get('out-backoff')->{attempts}, 1, 'still one attempt: the backoff holds');
+
+    for my $n (2 .. 20) {
+        $bad_svc->{_outbox_peer_retry_at}{'peer-a'} = 0;
+        $bad_svc->outbox_once();
+    }
+    is($bs->get('out-backoff')->{attempts}, 20, 'attempts stop at the ceiling');
+
+    $bad_svc->{_outbox_peer_retry_at}{'peer-a'} = 0;
+    is($bad_svc->outbox_once(), 0, 'a terminal row is not retried');
+    is($bs->get('out-backoff')->{attempts}, 20, 'no further attempt appended');
+}
+
+{
+    # an inbound row whose relay failed is retried, with backoff
+    my $fbroker = TestFakeBrokerClient->new;
+    $fbroker->set_fail(1);
+    my $s = CLIO::Bus::Store->new(path => "$dir/retry-in.jsonl");
+    my $svc3 = CLIO::Bus::Service->new(bus_config => $bus_cfg, store => $s, broker_client => $fbroker);
+    $s->add(new_message(id => 'in-pending-1', from => 'peer-a', to => 'clio-test',
+        text => 'waiting', kind => 'question', direction => 'in', sent_at => time()));
+
+    is($svc3->retry_pending_inbound(), 0, 'a failed relay leaves the row pending');
+    ok(!defined $s->get('in-pending-1')->{delivered_at}, 'not marked delivered');
+    is(scalar(@{ $fbroker->sent }), 1, 'the broker was asked once');
+
+    is($svc3->retry_pending_inbound(), 0, 'the row is backed off for a moment');
+    is(scalar(@{ $fbroker->sent }), 1, 'no second broker call while backed off');
+
+    $fbroker->set_fail(0);
+    $svc3->{_inbound_retry_at}{'in-pending-1'} = 0;
+    is($svc3->retry_pending_inbound(), 1, 'the pending row is relayed once the broker is back');
+    ok(defined $s->get('in-pending-1')->{delivered_at}, 'and marked delivered');
+    is(scalar(@{ $fbroker->sent }), 2, 'the broker was called for the retry');
 }
 
 # --- Service: lock -------------------------------------------------------

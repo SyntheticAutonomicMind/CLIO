@@ -174,4 +174,46 @@ my $bus_config = CLIO::Bus::Config->new(config => $config, session_id => $sessio
     like($r->{error} // '', qr/No message with id/, 'error names the id');
 }
 
+# --- inbox/history return the NEWEST rows, not the oldest -------------------
+
+{
+    my $store = CLIO::Bus::Store->new(path => $bus_config->store_path);
+    my $now   = time();
+    $store->add(new_message(id => 'in-older', from => 'peer-a', to => 'clio-tooltest',
+        text => 'older inbound row', kind => 'message', direction => 'in', sent_at => $now - 30));
+    $store->add(new_message(id => 'in-newest', from => 'peer-a', to => 'clio-tooltest',
+        text => 'newest inbound row', kind => 'message', direction => 'in', sent_at => $now + 5));
+    $store->add(new_message(id => 'in-middle', from => 'peer-a', to => 'clio-tooltest',
+        text => 'middle inbound row', kind => 'message', direction => 'in', sent_at => $now + 2));
+
+    my $r = $tool->execute({ operation => 'inbox', limit => 2 }, $ctx);
+    ok($r->{success}, 'inbox with a limit succeeds');
+    like($r->{output}, qr/newest inbound row/, 'inbox shows the newest message');
+    like($r->{output}, qr/middle inbound row/, 'inbox shows the next newest');
+    unlike($r->{output}, qr/older inbound row/, 'inbox does not fall back to the oldest rows');
+    is($r->{action_description}, 'inbox: 2 messages', 'headline counts the rows actually returned');
+
+    my $h = $tool->execute({ operation => 'history', limit => 2 }, $ctx);
+    ok($h->{success}, 'history with a limit succeeds');
+    like($h->{output}, qr/newest inbound row/, 'history shows the newest rows');
+    unlike($h->{output}, qr/older inbound row/, 'history does not fall back to the oldest rows');
+}
+
+# --- an ack to this instance is refused before it is queued -----------------
+
+{
+    my $store = CLIO::Bus::Store->new(path => $bus_config->store_path);
+    $store->add(new_message(id => 'in-self', from => 'clio-tooltest', to => 'clio-tooltest',
+        text => 'self-addressed row', kind => 'message', direction => 'in', sent_at => time() + 7));
+
+    my $before = scalar @{ $store->pending('out') };
+    my $r = $tool->execute({ operation => 'acknowledge', id => 'in-self' }, $ctx);
+    ok(!$r->{success}, 'acknowledge of a self-addressed message fails');
+    like($r->{error} // '', qr/from this instance/, 'error says the sender is this instance');
+
+    my $store2 = CLIO::Bus::Store->new(path => $bus_config->store_path);
+    is(scalar @{ $store2->pending('out') }, $before,
+        'no outbound ack row was queued for the refused ack');
+}
+
 done_testing();

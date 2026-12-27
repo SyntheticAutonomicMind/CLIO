@@ -289,8 +289,10 @@ sub handle_inbox {
     my $store = $self->{_store};
     $store->refresh;
 
+    # recent() is newest-first; keep the first $limit rows, not the last
+    # ones (the tail is the oldest traffic).
     my @in = grep { ($_->{direction} || '') eq 'in' } @{ $store->recent(500) };
-    @in = @in[-$limit .. -1] if @in > $limit;
+    @in = @in[0 .. $limit - 1] if @in > $limit;
 
     unless (@in) {
         return { success => 1, output => 'No inbound bus messages.',
@@ -300,7 +302,7 @@ sub handle_inbox {
     my @lines;
     my $total = scalar @in;
     my $index = 0;
-    for my $m (reverse @in) {
+    for my $m (@in) {
         $index++;
         my $text = $m->{text};
         $text = substr($text, 0, 400) . '...' if length($text) > 400;
@@ -334,6 +336,14 @@ sub handle_acknowledge {
     }
 
     my $bus = $self->{_bus};
+    # Validate the peer before queueing anything: an ack row for a peer
+    # that does not exist stays pending forever.
+    if (defined $m->{from} && $m->{from} eq $bus->identity) {
+        return $self->error_result("Cannot acknowledge a message from this instance ('$m->{from}').");
+    }
+    my $peer = $bus->peer($m->{from});
+    return $self->error_result("Peer '$m->{from}' is not configured (cannot ack).") unless $peer;
+
     my $ack = new_message(
         from        => $bus->identity,
         to          => $m->{from},
@@ -344,9 +354,6 @@ sub handle_acknowledge {
     );
 
     $store->add($ack) unless $store->get($ack->{id});
-
-    my $peer = $bus->peer($m->{from});
-    return $self->error_result("Peer '$m->{from}' is not configured (cannot ack).") unless $peer;
 
     my $adapter = CLIO::Bus::Adapter->for_peer($peer, timeout => 10);
     my $result = $adapter ? eval { $adapter->send($ack) } : { ok => 0, error => 'no adapter' };
@@ -379,11 +386,12 @@ sub handle_history {
 
     my $store = $self->{_store};
     $store->refresh;
+    # recent() is newest-first: keep the newest $limit rows.
     my @rows = @{ $store->recent(500) };
     if (defined $peer && length $peer) {
         @rows = grep { $_->{from} eq $peer || $_->{to} eq $peer } @rows;
     }
-    @rows = @rows[-$limit .. -1] if @rows > $limit;
+    @rows = @rows[0 .. $limit - 1] if @rows > $limit;
 
     unless (@rows) {
         return { success => 1, output => 'No bus traffic.',
@@ -393,7 +401,7 @@ sub handle_history {
     my @lines;
     my $total = scalar @rows;
     my $index = 0;
-    for my $m (reverse @rows) {
+    for my $m (@rows) {
         $index++;
         my $text = $m->{text};
         $text = substr($text, 0, 200) . '...' if length($text) > 200;

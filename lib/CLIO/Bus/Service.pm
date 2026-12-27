@@ -48,6 +48,7 @@ acknowledged and does not become a second turn.
 my $IDLE_TIMEOUT   = 1.0;   # select timeout; one outbox pass per wake
 my $OUTBOX_BACKOFF = 2.0;   # first retry delay after a failed pass
 my $OUTBOX_BACKOFF_MAX = 60.0;
+my $OUTBOX_MAX_ATTEMPTS = 20;   # give up on an outbound row after this many tries
 
 sub new {
     my ($class, %args) = @_;
@@ -64,8 +65,13 @@ sub new {
         debug         => $args{debug} || 0,
         listener      => undef,
         _stopped      => 0,
-        _outbox_failures => 0,
         _outbox_retry_at => 0,
+        _outbox_terminal => {},
+        _outbox_peer_retry_at => {},
+        _outbox_peer_failures => {},
+        _outbox_failures => {},
+        _inbound_retry_at => {},
+        _inbound_failures => {},
         _lock_file    => $args{lock_file},
         last_error    => '',
         # The watch cursor starts when the service does: messages already in
@@ -369,6 +375,7 @@ sub run_bound {
             $conn->close if ref($conn) && $conn->can('close') && !$@;
         }
         $self->outbox_once();
+        $self->retry_pending_inbound();
 
         # Peers that do not push to this listener: read their bus views.
         if (time() >= $next_watch) {
@@ -593,23 +600,49 @@ Re-attempt the broker relay for inbound rows that were stored but never
 handed to the session (e.g. the broker was down at the moment the message
 arrived). Called on each outbox pass.
 
+Each row backs off on its own schedule (2s doubling to 60s) so a broker
+that is down is not hammered and the log does not grow by one record per
+row per pass. A row is never dropped here: the session also reads the
+store directly, and the relay is just the copy into the broker inbox.
+
 =cut
 
 sub retry_pending_inbound {
     my ($self) = @_;
 
+    my $now = time();
     $self->{store}->refresh;
+    my $pending = $self->{store}->pending('in');
+    return 0 unless @$pending;
+
+    # A disconnected client never recovers by itself. Try once per pass,
+    # throttled by the client's own reconnect interval.
+    my $client = $self->{broker_client};
+    my $disconnected = $client ? eval { $client->{_disconnected} } : 0;
+    if ($client && $disconnected && $client->can('reconnect')) {
+        eval { $client->reconnect() };
+    }
+
     my $relayed = 0;
-    for my $m (@{ $self->{store}->pending('in') }) {
+    for my $m (@$pending) {
         last if $relayed >= 20;
-        last if ($m->{attempts} || 0) >= 5;
+
+        my $id = $m->{id};
+        my $retry_at = $self->{_inbound_retry_at}{$id} || 0;
+        next if $retry_at > $now;
+
         my $ok = $self->_relay_inbound($m);
-        if (!$ok) {
-            # Not a turn failure - the broker was not there. Back off on the
-            # next pass rather than burning the attempt ceiling immediately.
+        if ($ok) {
+            delete $self->{_inbound_retry_at}{$id};
+            delete $self->{_inbound_failures}{$id};
+            $relayed++;
             next;
         }
-        $relayed++;
+
+        my $failures = $self->{_inbound_failures}{$id} = ($self->{_inbound_failures}{$id} || 0) + 1;
+        my $delay = $OUTBOX_BACKOFF * (2 ** ($failures - 1));
+        $delay = $OUTBOX_BACKOFF_MAX if $delay > $OUTBOX_BACKOFF_MAX;
+        $self->{_inbound_retry_at}{$id} = $now + $delay;
     }
     return $relayed;
 }
@@ -697,21 +730,37 @@ sub outbox_once {
     $self->{store}->refresh;
     my $delivered = 0;
     my %failed;
+    my $now = time();
 
     for my $message (@{ $self->{store}->pending('out') }) {
+        my $id = $message->{id};
+        next if $self->{_outbox_terminal}{$id};
+
         my $peer_id = $message->{to};
         next if $failed{$peer_id};
+        next if ($self->{_outbox_peer_retry_at}{$peer_id} || 0) > $now;
+
+        # A message addressed to this instance has no peer to reach. Refuse
+        # it once instead of retrying it forever.
+        if (defined $peer_id && $peer_id eq ($self->{identity} // '')) {
+            $self->{store}->mark_attempt($id, "cannot send to self ('$peer_id')");
+            $self->{_outbox_terminal}{$id} = 1;
+            $failed{$peer_id} = 1;
+            next;
+        }
 
         my $peer = $self->{bus_config}->peer($peer_id);
         unless ($peer) {
-            $self->{store}->mark_attempt($message->{id}, "unknown peer '$peer_id'");
+            $self->{store}->mark_attempt($id, "unknown peer '$peer_id'");
+            $self->{_outbox_terminal}{$id} = 1;
             $failed{$peer_id} = 1;
             next;
         }
 
         my $adapter = CLIO::Bus::Adapter->for_peer($peer, timeout => 10);
         unless ($adapter) {
-            $self->{store}->mark_attempt($message->{id}, "no adapter '$peer->{adapter}'");
+            $self->{store}->mark_attempt($id, "no adapter '$peer->{adapter}'");
+            $self->{_outbox_terminal}{$id} = 1;
             $failed{$peer_id} = 1;
             next;
         }
@@ -720,10 +769,27 @@ sub outbox_once {
         $result = { ok => 0, error => "$@" } if $@ || !$result;
 
         if ($result->{ok}) {
-            $self->{store}->mark_delivered($message->{id});
+            $self->{store}->mark_delivered($id);
+            delete $self->{_outbox_peer_retry_at}{$peer_id};
+            delete $self->{_outbox_failures}{$id};
+            $self->{_outbox_peer_failures}{$peer_id} = 0;
             $delivered++;
         } else {
-            $self->{store}->mark_attempt($message->{id}, $result->{error} || 'delivery failed');
+            my $error = $result->{error} || 'delivery failed';
+            my $attempts = $self->{_outbox_failures}{$id} = ($self->{_outbox_failures}{$id} || 0) + 1;
+            my $peers_failed = $self->{_outbox_peer_failures}{$peer_id}
+                = ($self->{_outbox_peer_failures}{$peer_id} || 0) + 1;
+            $self->{store}->mark_attempt($id, $error);
+
+            if ($attempts >= $OUTBOX_MAX_ATTEMPTS) {
+                $self->{_outbox_terminal}{$id} = 1;
+                log_warning('Bus', "giving up on outbound $id after $attempts attempts: $error");
+            }
+            else {
+                my $delay = $OUTBOX_BACKOFF * (2 ** ($peers_failed - 1));
+                $delay = $OUTBOX_BACKOFF_MAX if $delay > $OUTBOX_BACKOFF_MAX;
+                $self->{_outbox_peer_retry_at}{$peer_id} = $now + $delay;
+            }
             $failed{$peer_id} = 1;
         }
     }

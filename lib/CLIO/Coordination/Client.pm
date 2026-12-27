@@ -274,7 +274,10 @@ sub poll_user_inbox {
         return $result->{messages} || [];
     }
     
-    return [];
+    # Undef (not []) when the broker could not be asked: "no messages" and
+    # "the connection is dead" are different answers, and a caller that
+    # cannot tell them apart goes quietly deaf.
+    return undef;
 }
 
 sub acknowledge_messages {
@@ -673,10 +676,12 @@ sub reconnect {
     eval { $self->connect() };
     if ($@) {
         $self->{_disconnected} = 1;
+        CLIO::Core::Logger::log_debug("BrokerClient", "Reconnect failed: $@");
         return 0;
     }
     
     $self->{_disconnected} = 0;
+    delete $self->{_reconnect_retry_at};
     CLIO::Core::Logger::log_debug("BrokerClient", "Reconnected to broker");
     return 1;
 }
@@ -686,8 +691,15 @@ sub send_and_wait {
     
     $timeout ||= 5;
     
-    # Circuit breaker: don't attempt if known disconnected
-    return undef if $self->{_disconnected};
+    # A failed read disconnects us. Try to reconnect rather than staying
+    # down for the life of the process - the broker may have been
+    # restarted. Throttled so a caller polling every second does not
+    # hammer a broker that is truly gone.
+    if ($self->{_disconnected}) {
+        return undef if ($self->{_reconnect_retry_at} || 0) > time();
+        $self->{_reconnect_retry_at} = time() + 5;
+        return undef unless $self->reconnect();
+    }
     
     $self->send($msg) or return undef;
     

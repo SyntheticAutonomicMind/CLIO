@@ -731,8 +731,9 @@ sub cmd_inbox {
     $n = 20 unless defined $n && $n =~ /^\d+$/;
 
     my $store = $self->_store;
+    # recent() is newest-first: keep the newest $n rows, not the oldest.
     my @in = grep { ($_->{direction} || '') eq 'in' } @{ $store->recent(500) };
-    @in = @in[-$n .. -1] if @in > $n;
+    @in = @in[0 .. $n - 1] if @in > $n;
 
     unless (@in) {
         $self->display_system_message("No inbound messages.");
@@ -740,7 +741,7 @@ sub cmd_inbox {
     }
 
     $self->display_command_header('BUS INBOX');
-    for my $m (reverse @in) {
+    for my $m (@in) {
         my $state = defined $m->{delivered_at} ? 'delivered' : 'pending';
         my $text = $m->{text};
         $text = substr($text, 0, 100) . '...' if length($text) > 100;
@@ -811,11 +812,12 @@ sub cmd_history {
     $peer_id = normalize_id($peer_id) if defined $peer_id && length $peer_id;
 
     my $store = $self->_store;
+    # recent() is newest-first: keep the newest $n rows.
     my @rows = @{ $store->recent(500) };
     if (defined $peer_id && length $peer_id) {
         @rows = grep { ($_->{from} eq $peer_id || $_->{to} eq $peer_id) } @rows;
     }
-    @rows = @rows[-$n .. -1] if @rows > $n;
+    @rows = @rows[0 .. $n - 1] if @rows > $n;
 
     unless (@rows) {
         $self->display_system_message("No traffic.");
@@ -823,7 +825,7 @@ sub cmd_history {
     }
 
     $self->display_command_header('BUS HISTORY');
-    for my $m (reverse @rows) {
+    for my $m (@rows) {
         my $arrow = ($m->{direction} || '') eq 'out' ? '->' : '<-';
         my $state = defined $m->{delivered_at} ? '' : ' [pending]';
         my $text = $m->{text};

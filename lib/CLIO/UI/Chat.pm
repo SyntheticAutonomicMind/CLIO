@@ -248,6 +248,19 @@ sub _get_broker_client {
     return undef;
 }
 
+=head2 preserve_input_prefill($text)
+
+Keep text the user had typed when a prompt was broken by an event, so the
+next prompt restores it instead of dropping what they wrote.
+
+=cut
+
+sub preserve_input_prefill {
+    my ($self, $text) = @_;
+    $self->{_input_prefill} = $text if defined $text && length $text;
+    return;
+}
+
 =head2 _set_bus_tool($on)
 
 Register or unregister the bus_operations tool for this session.
@@ -396,13 +409,18 @@ sub _start_bus_service {
     # connects before the orchestrator built its registry).
     eval { $self->_set_bus_tool(1) };
 
+    # Mark what is already in the store as seen now, at connect time, so a
+    # message that arrives while this session runs is surfaced while the
+    # older rows are not replayed. Rows that were never relayed stay
+    # eligible - they are still waiting.
+    eval { $self->_bootstrap_bus_seen() };
+
     if ($result->{joined}) {
         # Another session already serves this identity's bus: this session
         # joined it rather than binding a second listener.
         $self->{_bus_joined}      = 1;
         $self->{_bus_join_pid}    = $result->{host_pid};
         $self->{_bus_service_pid} = undef;
-        $self->{_bus_cursor}      = time();
         $self->display_system_message(
             "bus: joined $result->{identity} on $result->{listen} (already served by pid "
             . ($result->{host_pid} || '?') . ")");
@@ -1935,6 +1953,18 @@ sub get_input {
     
     # Check if running in --input mode (non-interactive)
     if (!-t STDIN) {
+        # A non-interactive session has no readline event loop to poll the
+        # broker. Poll once before blocking on stdin so a waiting message
+        # still reaches the model instead of sitting unseen until exit.
+        $self->poll_agent_events();
+        if ($self->has_pending_agent_alerts()) {
+            return {
+                source => 'agent_event',
+                input  => undef,
+                alerts => $self->consume_agent_alerts(),
+            };
+        }
+
         # Display simple prompt for non-interactive mode
         print $self->colorize(": ", 'PROMPT');
         my $input = <STDIN>;
@@ -1956,12 +1986,15 @@ sub get_input {
         # If broker is active, poll for agent messages during readline
         my $input;
         my $broker_client = $self->_get_broker_client();
+        # Text typed before an agent event broke the prompt. Restored on the
+        # next prompt instead of being discarded.
+        my $prefill = delete $self->{_input_prefill} // '';
         # ReadLine returns a hash ref { type => '__AGENT_EVENT__' } when an
         # agent event requires AI attention. Loop until we get real string
         # input - never leak control signals to the caller as if they were
         # user input.
         while (1) {
-            if ($broker_client && !$self->{_broker_dead}) {
+            if ($broker_client || $self->{_bus_started}) {
                 my @pending;
                 my $event_cb = sub {
                     my $events = $self->_poll_broker_events($broker_client);
@@ -1993,12 +2026,18 @@ sub get_input {
                     return 'BREAK' if $self->has_pending_agent_alerts();
                     return ($events && @$events) ? 1 : 0;
                 };
-                $input = $self->{readline}->readline($prompt, event_callback => $event_cb);
+                $input = $self->{readline}->readline($prompt,
+                    event_callback => $event_cb,
+                    prefill => $prefill,
+                );
+                $prefill = '';
 
                 if (ref $input eq 'HASH' && ($input->{type} || '') eq '__AGENT_EVENT__') {
                     # An agent reported in while the prompt was idle. Hand
                     # control back to the main loop so the manager can
                     # review it.
+                    my $partial = $input->{partial_input} || '';
+                    $self->{_input_prefill} = $partial if length $partial;
                     return {
                         source => 'agent_event',
                         input => undef,
@@ -2007,7 +2046,8 @@ sub get_input {
                     };
                 }
             } else {
-                $input = $self->{readline}->readline($prompt);
+                $input = $self->{readline}->readline($prompt, prefill => $prefill);
+                $prefill = '';
             }
 
             # Defensive: ReadLine should only return undef (EOF) or a string here.
@@ -2518,48 +2558,52 @@ sub request_collaboration {
     if ($listen_broker && !$broker_client) {
         $broker_client = $self->_get_broker_client();
     }
-    
-    if ($listen_broker && $broker_client) {
+
+    if ($listen_broker && ($broker_client || $self->{_bus_started} || $self->{_bus_joined})) {
         $event_callback = sub {
             # Poll broker for events (request-response, not push)
             my $events = $self->_poll_broker_events($broker_client);
-            return 0 unless $events && @$events;
-            
+
             my $need_redraw = 0;
             my $needs_ai_attention = 0;
-            for my $event (@$events) {
-                push @accumulated_events, $event;
-                
-                # Authorization requests need special interactive handling
-                if (($event->{message_type} || '') eq 'authorization_request') {
-                    # Clear readline, handle auth prompt, then redraw
-                    print "\r\e[K";
-                    $self->_handle_agent_authorization($event->{_raw_msg}, $broker_client);
-                    $need_redraw = 1;
-                } else {
-                    my $rendered = $self->_render_broker_event($event);
-                    if ($rendered) {
-                        print "\r\e[K";  # Clear current line
-                        print $rendered;
+            if ($events && @$events) {
+                for my $event (@$events) {
+                    push @accumulated_events, $event;
+
+                    # Authorization requests need special interactive handling
+                    if (($event->{message_type} || '') eq 'authorization_request') {
+                        # Clear readline, handle auth prompt, then redraw
+                        print "\r\e[K";
+                        $self->_handle_agent_authorization($event->{_raw_msg}, $broker_client);
                         $need_redraw = 1;
-                    }
-                    
-                    # Actionable agent messages should interrupt readline
-                    # so the AI can process them without waiting for user input
-                    if ((($event->{type} || '') eq 'agent_message')
-                        || (($event->{type} || '') eq 'peer_message')) {
-                        my $mt = $event->{message_type} || '';
-                        if ($mt eq 'question' || $mt eq 'complete' || $mt eq 'completion'
-                            || $mt eq 'blocked' || $mt eq 'discovery'
-                            || $mt eq 'peer_message') {
-                            $needs_ai_attention = 1;
+                    } else {
+                        my $rendered = $self->_render_broker_event($event);
+                        if ($rendered) {
+                            print "\r\e[K";  # Clear current line
+                            print $rendered;
+                            $need_redraw = 1;
+                        }
+
+                        # Actionable agent messages should interrupt readline
+                        # so the AI can process them without waiting for user input
+                        if ((($event->{type} || '') eq 'agent_message')
+                            || (($event->{type} || '') eq 'peer_message')) {
+                            my $mt = $event->{message_type} || '';
+                            if ($mt eq 'question' || $mt eq 'complete' || $mt eq 'completion'
+                                || $mt eq 'blocked' || $mt eq 'discovery'
+                                || $mt eq 'peer_message') {
+                                $needs_ai_attention = 1;
+                            }
                         }
                     }
                 }
             }
-            
-            # Return 'BREAK' to abort readline when agent needs AI attention
-            return 'BREAK' if $needs_ai_attention;
+
+            # A message that was already polled while the model was busy is
+            # recorded as a pending alert, not as a fresh event. The prompt
+            # must break on that too - otherwise an interact call swallows a
+            # peer message that is still waiting for the manager.
+            return 'BREAK' if $needs_ai_attention || $self->has_pending_agent_alerts();
             return $need_redraw;
         };
     }
@@ -3067,15 +3111,153 @@ sub _display_agent_event {
     return;
 }
 
+=head2 _claim_peer_message($bus_id)
+
+Claim a bus message id for this session. Returns 1 the first time an id
+is claimed, 0 after that. The broker relay and the store read carry the
+same bus message id, so this is what keeps one message from arriving (or
+raising an alert) twice.
+
+=cut
+
+sub _claim_peer_message {
+    my ($self, $bus_id) = @_;
+
+    return 0 unless defined $bus_id && length $bus_id;
+    my $seen = $self->{_peer_message_seen} ||= {};
+    return 0 if $seen->{$bus_id};
+    $seen->{$bus_id} = 1;
+    return 1;
+}
+
+=head2 poll_agent_events()
+
+Poll the broker and the bus store once without consuming anything. The
+caller reads pending_agent_alerts() / consume_agent_alerts() itself.
+
+=cut
+
+sub poll_agent_events {
+    my ($self) = @_;
+
+    my $broker_client = $self->_get_broker_client();
+    if ($broker_client) {
+        eval { $self->_poll_broker_events($broker_client) };
+        log_debug('Chat', "poll_agent_events failed: $@") if $@;
+    }
+    elsif ($self->{_bus_started} || $self->{_bus_joined}) {
+        eval { $self->_poll_bus_inbound() };
+        log_debug('Chat', "poll_agent_events (bus) failed: $@") if $@;
+    }
+    return;
+}
+
+=head2 drain_pending_agent_alerts()
+
+Show the waiting events and return the pointer text the model should
+receive, consuming the alerts. Used where the model is about to make
+another request (the tool loop) so a message that arrived mid-turn is not
+left waiting for a prompt.
+
+Returns: pointer text, or undef when nothing is pending.
+
+=cut
+
+sub drain_pending_agent_alerts {
+    my ($self) = @_;
+
+    my $alerts = $self->pending_agent_alerts;
+    return undef unless @$alerts;
+
+    my $pointer = $self->_agent_event_pointer($alerts);
+    return undef unless defined $pointer && length $pointer;
+
+    $self->_display_agent_event($alerts);
+    $self->consume_agent_alerts;
+    return $pointer;
+}
+
+=head2 poll_and_drain_agent_alerts()
+
+Poll for broker / bus events, then show and return the pointer for
+whatever is waiting. The one call a caller needs before asking the model
+to continue.
+
+Returns: pointer text, or undef.
+
+=cut
+
+sub poll_and_drain_agent_alerts {
+    my ($self) = @_;
+    $self->poll_agent_events();
+    return $self->drain_pending_agent_alerts();
+}
+
+=head2 _bus_store_for_poll()
+
+The cached store handle used for polling inbound rows. Cache the Store
+object so each poll only reads what was appended since the last one
+instead of re-parsing the whole file.
+
+=cut
+
+sub _bus_store_for_poll {
+    my ($self) = @_;
+
+    return undef unless $self->{_bus_config};
+
+    my $path = $self->{_bus_config}->store_path;
+    my $store = $self->{_bus_store};
+    if (!$store || ($self->{_bus_store_path} || '') ne $path) {
+        $store = eval {
+            require CLIO::Bus::Store;
+            CLIO::Bus::Store->new(path => $path);
+        };
+        return undef unless $store;
+        $self->{_bus_store} = $store;
+        $self->{_bus_store_path} = $path;
+        $self->{_bus_seen_bootstrapped} = 0;
+    }
+    $store->refresh;
+    return $store;
+}
+
+=head2 _bootstrap_bus_seen()
+
+Capture the store's existing inbound rows as seen at connect time.
+Messages that were already delivered before this session started are not
+replayed; a message that was never relayed (`delivered_at` undef) stays
+eligible because it is still waiting.
+
+=cut
+
+sub _bootstrap_bus_seen {
+    my ($self) = @_;
+
+    return 0 if $self->{_bus_seen_bootstrapped};
+    my $store = $self->_bus_store_for_poll or return 0;
+    $self->{_bus_seen_bootstrapped} = 1;
+
+    my $seen = $self->{_peer_message_seen} ||= {};
+    for my $m (@{ $store->recent(2000) }) {
+        next unless ($m->{direction} || '') eq 'in';
+        next unless defined $m->{delivered_at};
+        $seen->{ $m->{id} } = 1 if defined $m->{id} && length $m->{id};
+    }
+    return 1;
+}
+
 =head2 _poll_bus_inbound()
 
-Read inbound peer messages from the shared bus store for a session that
-JOINED an existing bus (another CLIO session owns the listener and relays to
-its own session; a joined session sees the same store and picks up the rows
-itself).
+Read inbound peer messages from the bus store.
 
-Only messages newer than the cursor set when the session joined are
-delivered, and each message id is delivered once.
+Works for any bus-connected session. The store is the record; the broker
+relay is a best-effort copy. The owning session and a session that joined
+an existing bus both read the same rows, and C<_claim_peer_message> keeps
+a message delivered once across the two paths.
+
+Rows are matched by message id, not by time: a peer's clock can be behind
+ours, and two processes can write in the same second.
 
 Returns: arrayref of peer_message events.
 
@@ -3084,23 +3266,16 @@ Returns: arrayref of peer_message events.
 sub _poll_bus_inbound {
     my ($self) = @_;
 
-    return [] unless $self->{_bus_joined} && $self->{_bus_config};
+    return [] unless ($self->{_bus_started} || $self->{_bus_joined})
+        && $self->{_bus_config};
 
-    my $store = eval {
-        require CLIO::Bus::Store;
-        CLIO::Bus::Store->new(path => $self->{_bus_config}->store_path);
-    };
-    return [] unless $store;
-    $store->refresh;
-
-    my $cursor = $self->{_bus_cursor} || 0;
-    my $seen   = $self->{_bus_seen_ids} ||= {};
+    my $store = $self->_bus_store_for_poll or return [];
+    $self->_bootstrap_bus_seen();
 
     my @events;
-    for my $m (reverse @{ $store->recent(200) }) {   # oldest first
+    for my $m (reverse @{ $store->recent(2000) }) {   # oldest first
         next unless ($m->{direction} || '') eq 'in';
-        next unless ($m->{sent_at} || 0) > $cursor;
-        next if $seen->{ $m->{id} }++;
+        next unless $self->_claim_peer_message($m->{id});
 
         my $event = {
             type         => 'peer_message',
@@ -3130,22 +3305,38 @@ Returns an arrayref of event hashrefs.
 
 sub _poll_broker_events {
     my ($self, $broker_client) = @_;
-    
+
     my @events;
-    
-    # Track consecutive failures to avoid hammering a dead broker
+
+    # Track consecutive failures and retry the connection on a slow cadence.
+    # Stopping the poll makes the session deaf to every peer and sub-agent
+    # message for the rest of its life, and a disconnected client never
+    # recovers by itself.
     $self->{_broker_poll_failures} //= 0;
-    if ($self->{_broker_poll_failures} > 3) {
-        # After 3 failures, stop polling entirely until reconnect or new agent spawn
-        return \@events;
+    if ($broker_client && $self->{_broker_poll_failures} >= 3
+        && $broker_client->can('reconnect')
+        && ($self->{_broker_retry_at} || 0) <= time()) {
+        $self->{_broker_retry_at} = time() + 15;
+        my $ok = eval { $broker_client->reconnect() };
+        if ($ok) {
+            $self->{_broker_poll_failures} = 0;
+            log_debug('Chat', "Broker reconnected after poll failures");
+        }
     }
-    
+
     my $had_error = 0;
-    
+
     # Poll user inbox for agent messages
     my @message_ids;
+    if ($broker_client) {
     eval {
         my $messages = $broker_client->poll_user_inbox();
+        if (!defined $messages) {
+            # Transport failure, not "no messages": count it so the
+            # reconnect above can fire.
+            $had_error = 1;
+            $messages = [];
+        }
         my $fresh = $self->_filter_undisplayed_messages($messages);
         for my $msg (@$fresh) {
             my $msg_type = $msg->{type} || $msg->{message_type} || 'generic';
@@ -3156,6 +3347,10 @@ sub _poll_broker_events {
             # a peer_message event so it renders with peer provenance and
             # wakes the prompt like any other participant message.
             if ($msg_type eq 'peer_message' && ref($content) eq 'HASH') {
+                my $bus_id = $content->{id} || $msg->{id};
+                # The same bus message can also be read from the store.
+                # Claim it once so it becomes one event, one alert.
+                next unless $self->_claim_peer_message($bus_id);
                 my $peer_event = {
                     type         => 'peer_message',
                     agent_id     => $content->{from} || $msg->{from} || 'unknown',
@@ -3166,7 +3361,7 @@ sub _poll_broker_events {
                     thread       => $content->{thread},
                     in_reply_to  => $content->{in_reply_to},
                     timestamp    => $content->{sent_at} || $msg->{timestamp} || time(),
-                    id           => $content->{id} || $msg->{id},
+                    id           => $bus_id,
                 };
                 $self->_note_agent_alert($peer_event);
                 push @events, $peer_event;
@@ -3194,6 +3389,7 @@ sub _poll_broker_events {
         log_debug('Chat', "Error polling broker user inbox: $@");
         $had_error = 1;
     }
+    }
 
     # Only authorization requests are acknowledged here. They are
     # resolved interactively by the caller and the response goes back
@@ -3207,11 +3403,12 @@ sub _poll_broker_events {
     if (@message_ids) {
         eval { $broker_client->acknowledge_messages(@message_ids) };
     }
-    
+
     # Poll for status updates (agent state transitions).
     # The broker records the state under 'state' and the tool currently
     # running under 'tool'. Reading 'status' here always came back
     # empty, so agent status lines rendered blank.
+    if ($broker_client) {
     eval {
         if ($broker_client->can('poll_status_updates')) {
             my $updates = $broker_client->poll_status_updates();
@@ -3236,8 +3433,10 @@ sub _poll_broker_events {
         log_debug('Chat', "Error polling broker status updates: $@");
         $had_error = 1;
     }
-    
+    }
+
     # Poll for activity stream events
+    if ($broker_client) {
     eval {
         if ($broker_client->can('poll_activity')) {
             my $activities = $broker_client->poll_activity();
@@ -3257,18 +3456,21 @@ sub _poll_broker_events {
         log_debug('Chat', "Error polling broker activity: $@");
         $had_error = 1;
     }
-    
-    # Track failures for backoff
-    if ($had_error && !@events) {
+    }
+
+    # Track failures for reconnect. A poll failure is a dead connection even
+    # when other sources (the bus store) still produced events.
+    if ($had_error) {
         $self->{_broker_poll_failures}++;
     } else {
         $self->{_broker_poll_failures} = 0;
     }
 
-    # A session that joined an existing bus reads inbound from the shared
-    # store (the host relays to its own session; this one picks up the same
-    # rows itself).
-    if ($self->{_bus_joined}) {
+    # Every bus-connected session reads inbound from the store as well as
+    # from the broker relay. The relay is best-effort (it fails when the
+    # broker is down); the store is the record. The two paths share the
+    # message id, so a message delivered both ways still arrives once.
+    if ($self->{_bus_started} || $self->{_bus_joined}) {
         my $bus_events = eval { $self->_poll_bus_inbound() };
         push @events, @$bus_events if $bus_events && @$bus_events;
     }

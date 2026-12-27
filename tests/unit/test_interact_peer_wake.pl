@@ -133,4 +133,47 @@ sub run_interact {
     like($result->{output}, qr/USER REPLY/, 'and the reply is enveloped');
 }
 
+# === 5: a pending alert returned with a user reply is not swallowed ==========
+{
+    my ($result) = run_interact(
+        next_result => {
+            source => 'user',
+            input  => 'yes, go ahead',
+            events => [],
+            alerts => [
+                { id => 'bus-1', message_type => 'peer_message', agent_id => 'mandy',
+                  kind => 'question', text => 'the peer was still waiting' },
+            ],
+        },
+        params => { listen_broker => 1 },
+    );
+
+    like($result->{output}, qr/\[USER REPLY to your question above\]/,
+        'the user reply is still enveloped');
+    like($result->{output}, qr/\[MESSAGE BUS\] new from mandy \(question\)/,
+        'a pending alert not in the event list is included');
+    like($result->{output}, qr/the peer was still waiting/, 'with its text');
+}
+
+# === 6: an alert already represented by an event is not repeated ============
+{
+    my ($result) = run_interact(
+        next_result => {
+            source => 'agent_event', input => undef,
+            events => [
+                { type => 'peer_message', agent_id => 'mandy', kind => 'question',
+                  content => 'once only', id => 'bus-2' },
+            ],
+            alerts => [
+                { id => 'bus-2', message_type => 'peer_message', agent_id => 'mandy',
+                  kind => 'question', text => 'once only' },
+            ],
+        },
+    );
+
+    my $count = () = $result->{output} =~ /\[MESSAGE BUS\]/g;
+    is($count, 1, 'an alert already in the event list is not repeated');
+    like($result->{output}, qr/once only/, 'the text is there');
+}
+
 done_testing();

@@ -57,12 +57,21 @@ sub check_agent_messages {
 
     return 1 unless $messages && @$messages;
 
+    # Peer bus messages have their own provenance and alert shape, built by
+    # Chat::_poll_broker_events from the bus id inside content. Leave them
+    # untouched here (not marked displayed, not alerted) so that poll still
+    # sees them fresh; this path handles sub-agent messages only.
+    my @other = grep {
+        (($_->{type} || $_->{message_type} || '') ne 'peer_message')
+    } @$messages;
+    return 1 unless @other;
+
     # Skip messages already shown to the user. The broker does not clear
     # the inbox on read, so without this every tool call would reprint
     # the same message.
     my $fresh = $chat->can('_filter_undisplayed_messages')
-        ? $chat->_filter_undisplayed_messages($messages)
-        : $messages;
+        ? $chat->_filter_undisplayed_messages(\@other)
+        : \@other;
 
     return 1 unless $fresh && @$fresh;
 

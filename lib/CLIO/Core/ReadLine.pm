@@ -1349,13 +1349,13 @@ sub readline {
 
                 my $cb_result = $event_callback->();
                 if ($cb_result && $cb_result eq 'BREAK') {
-                    if (length $input) {
-                        $self->_redraw_line_external($prompt, \$input, \$cursor_pos);
-                    } else {
-                        $self->_emit_newline();
-                        ReadMode('restore');
-                        return { type => '__AGENT_EVENT__', partial_input => '' };
-                    }
+                    # The caller needs the event now. Whatever the user had
+                    # typed is returned with it and can be restored on the
+                    # next prompt - holding the break back until Enter would
+                    # leave the message unseen for as long as they type.
+                    $self->_emit_newline();
+                    ReadMode('restore');
+                    return { type => '__AGENT_EVENT__', partial_input => $input };
                 }
                 if ($cb_result) {
                     $self->_redraw_line_external($prompt, \$input, \$cursor_pos);

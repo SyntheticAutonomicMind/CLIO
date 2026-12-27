@@ -784,7 +784,14 @@ sub process_input {
             # Don't count this iteration - interrupt handling is free
             $iteration--;
         }
-        
+
+        # Messages that arrived while the model was working (a peer on the
+        # inter-agent bus, a sub-agent reporting in) are recorded by the UI
+        # as pending alerts. The model must see them before the next
+        # request: a long autonomous turn must not run deaf, and the idle
+        # and interact prompts only cover the moments the model stops.
+        $self->_drain_pending_agent_alerts($session, \@messages);
+
         # Proactive trim: keep @messages within context budget on EVERY
         # iteration, including iteration 1. The projection in _build_turn_context
         # uses heuristic token estimates that can be inaccurate (especially for
@@ -3492,6 +3499,68 @@ sub _poll_agent_activity {
     if ($@) {
         log_debug('WorkflowOrchestrator', "Agent activity poll failed: $@");
     }
+}
+
+=head2 _drain_pending_agent_alerts($session, $messages_ref)
+
+Surface the agent / peer messages that are waiting for the manager and
+inject the pointer into the conversation as a user message so the next
+request carries it.
+
+The idle prompt and the interact prompt wake on the same alerts. This is
+the third stop point - the tool loop - where the model would otherwise
+keep working without ever hearing about a message that arrived mid-turn.
+The pointer is persisted so the history stays paired with the model's
+reply.
+
+Arguments:
+- $session: Session object (may be undef)
+- $messages_ref: Reference to the messages array (modified in place)
+
+Returns: 1 when a pointer was injected, 0 otherwise.
+
+=cut
+
+sub _drain_pending_agent_alerts {
+    my ($self, $session, $messages_ref) = @_;
+
+    return 0 unless $self->{ui} && $messages_ref;
+
+    # Collect what arrived while the model was working. With a broker,
+    # poll_agent_activity renders activity and records alerts for messages;
+    # without one the UI's own poll still reads the bus store.
+    $self->_poll_agent_activity();
+    if ($self->{ui}->can('poll_agent_events') && !$self->_session_broker_client()) {
+        eval { $self->{ui}->poll_agent_events() };
+        log_debug('WorkflowOrchestrator', "Agent event poll failed: $@") if $@;
+    }
+
+    return 0 unless $self->{ui}->can('drain_pending_agent_alerts');
+
+    my $pointer = eval { $self->{ui}->drain_pending_agent_alerts() };
+    if ($@) {
+        log_debug('WorkflowOrchestrator', "Agent alert drain failed: $@");
+        return 0;
+    }
+    return 0 unless defined $pointer && length $pointer;
+
+    push @$messages_ref, {
+        role    => 'user',
+        content => $pointer,
+    };
+
+    if ($session && $session->can('add_message')) {
+        eval {
+            $session->add_message('user', $pointer,
+                { collaboration => 'agent_event' });
+        };
+        log_debug('WorkflowOrchestrator',
+            "Persisted agent event pointer to session history") unless $@;
+    }
+
+    log_debug('WorkflowOrchestrator',
+        "Injected pending agent event pointer into the conversation");
+    return 1;
 }
 
 =head2 _check_and_handle_interrupt

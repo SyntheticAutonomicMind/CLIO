@@ -267,7 +267,10 @@ sub request_input {
     my $forced_listen = 0;
     if (!$listen_broker && $ui->can('_get_broker_client')) {
         my $bc = eval { $ui->_get_broker_client() };
-        if ($bc) {
+        # A bus-connected session listens even when the broker did not
+        # come up: the bus store is read directly in that case.
+        my $bus_on = eval { ($ui->{_bus_started} || $ui->{_bus_joined}) ? 1 : 0 };
+        if ($bc || $bus_on) {
             $listen_broker = 1;
             $forced_listen = 1;
         }
@@ -289,7 +292,14 @@ sub request_input {
         # Result is a hashref with source, input, and events
         if (ref($result) eq 'HASH') {
             $user_response = $result->{input};
-            
+
+            # A prompt broken by an event returns whatever the user had
+            # typed. Hand it back to the UI so the next prompt restores it.
+            if (defined $result->{partial_input} && length $result->{partial_input}
+                && $ui->can('preserve_input_prefill')) {
+                eval { $ui->preserve_input_prefill($result->{partial_input}) };
+            }
+
             # Build output with agent events context for the AI.
             # The user-input portion is wrapped in an attribution envelope
             # (question echo + reply) so the model binds it to the pending
@@ -298,7 +308,42 @@ sub request_input {
             my $output = '';
             my @events = @{$result->{events} || []};
             my $source = $result->{source} || 'user';
-            
+
+            # A message that was polled while the model was busy is recorded
+            # as a pending alert, not as a fresh event for this prompt. The
+            # prompt is a stop point: a user reply must not swallow it. Add
+            # every alert that is not already represented in the event list.
+            my %seen_event;
+            for my $evt (@events) {
+                my $eid = $evt->{id};
+                $seen_event{$eid} = 1 if defined $eid && length $eid;
+            }
+            for my $alert (@{ $result->{alerts} || [] }) {
+                my $aid = $alert->{id};
+                next if defined $aid && length $aid && $seen_event{$aid};
+                if (($alert->{message_type} || '') eq 'peer_message') {
+                    push @events, {
+                        type         => 'peer_message',
+                        agent_id     => $alert->{agent_id} || 'peer',
+                        peer_id      => $alert->{agent_id} || 'peer',
+                        message_type => 'peer_message',
+                        kind         => $alert->{kind} || 'message',
+                        content      => $alert->{text} // '',
+                        id           => $aid,
+                    };
+                }
+                else {
+                    push @events, {
+                        type         => 'agent_message',
+                        agent_id     => $alert->{agent_id} || 'unknown',
+                        message_type => $alert->{kind}
+                            || $alert->{message_type} || 'message',
+                        content      => $alert->{text} // '',
+                        id           => $aid,
+                    };
+                }
+            }
+
             if (defined $user_response && length $user_response && $source ne 'agent_event') {
                 $output = $self->_frame_user_reply($message, $user_response);
             }

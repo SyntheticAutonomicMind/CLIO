@@ -270,17 +270,38 @@ needs nothing pointed at CLIO to be heard.
 
 ### When the manager is woken
 
-A peer message is relayed into the session's broker inbox as `peer_message`
-and the manager is interrupted wherever it is waiting for the user:
+An inbound peer message reaches the session on two paths, and the message
+id keeps them from becoming two deliveries:
 
-- **Idle prompt** - the readline event callback polls the broker and breaks
-  the prompt; the manager gets the peer message inline with `bus_send` /
-  `bus_acknowledge` instructions.
+- the service relays it into the broker's user inbox as `peer_message`,
+  which is what a session polls through the broker;
+- the session reads the bus store directly, which is what still works when
+  the broker is down, restarted, or the store row was never relayed.
+
+The manager is informed at every point where it stops or continues:
+
+- **Idle prompt** - the readline event callback polls the broker and the
+  store and breaks the prompt; the manager gets the peer message inline with
+  `bus_send` / `bus_acknowledge` instructions. Text the user had typed is
+  preserved and restored on the next prompt.
 - **`interact` prompt** - the same poll runs while the tool waits for the
   user. The model does not pass `listen_broker` for this to happen: when the
   session has a broker (the bus started one), the prompt multiplexes it.
-  A peer message breaks the prompt and is rendered into the tool result; an
-  empty answer or EOF still cancels, as before.
+  The prompt breaks on a waiting peer message even when it was already
+  polled during the turn (a pending alert, not a fresh event), and the
+  alert is merged into the tool result. An empty answer or EOF still
+  cancels, as before.
+- **Tool loop** - before each request the orchestrator polls the broker and
+  the store and injects any waiting pointer as a user message. A long
+  autonomous turn therefore cannot run for hours without hearing about a
+  message that arrived mid-turn; the pointer is persisted with the turn.
+- **Non-interactive input** - a scripted session polls once before blocking
+  on stdin, so a waiting message becomes a turn instead of sitting unseen.
+
+What is done with a message the session has already seen is never done
+twice: the broker relay and the store read share one claim per bus message
+id. On session start the rows that were already delivered are marked seen;
+rows that were never relayed stay eligible and are surfaced.
 
 ### Tokens
 
@@ -303,14 +324,22 @@ and the manager is interrupted wherever it is waiting for the user:
 `~/.clio/bus/<identity>.jsonl`:
 
 - an inbound message is stored before the 200 is returned, and marked
-  delivered when relayed to the session;
+  delivered when relayed to the session (the session also reads the store
+  directly, so a relay failure does not lose the message);
 - an outbound message is stored before the first delivery attempt and stays
   pending until the peer acknowledges it;
 - delivery is idempotent by message id.
 
 A message sent while this instance is offline stays pending on the peer and
 arrives when a session listens again. A message queued outbound while a peer
-is down is retried by the service (2s, doubling to 60s).
+is down is retried by the service (2s, doubling to 60s), with a ceiling of
+20 attempts; an unknown peer, a missing adapter, or a message addressed to
+this instance is recorded once and not retried. An inbound row whose relay
+failed is retried on the same backoff and is never dropped.
+
+A broker connection that fails is reconnected (throttled to one try per
+5 seconds) rather than a one-way switch. A dead broker therefore does not
+make a session deaf: the store read still delivers peer messages.
 
 ---
 
