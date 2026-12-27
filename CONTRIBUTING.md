@@ -122,11 +122,11 @@ The test suite has ~126 tests across unit, integration, and e2e categories. All 
 
 ### New Provider
 
-CLIO does not gatekeep providers. A user can already point CLIO at any
-OpenAI-compatible endpoint today through a custom provider, so refusing a
-registry entry does not stop anyone from using the service. It only removes the
-discovery and the disclosure. What we do instead is hold every entry to the same
-bar, and make sure users can see what they are choosing.
+CLIO does not gatekeep what a user can connect to. A user can already point
+CLIO at any OpenAI-compatible endpoint today through a custom provider, so
+refusing a registry entry does not stop anyone from using the service. What a
+registry entry adds is discovery and disclosure. Every entry is held to the
+same bar, and users can see what they are choosing.
 
 **Every provider is a data destination.** CLIO sends prompts, source code, and
 tool results to whichever provider is selected. Treat adding one as adding a
@@ -146,10 +146,18 @@ data path, not as adding a row to a table.
 4. **Gateway classification is correct.** Set `third_party_gateway` explicitly.
    `tests/unit/test_provider_gateway_disclosure.pl` fails if it is missing, and
    fails if a gateway is classified as first-party.
-5. **Longevity is noted, not required.** Domain age, a status page, and an
-   operational track record are not merge blockers, but they belong in the review
-   so the risk is on the record. A provider that disappears leaves a dead entry
-   and broken configs behind.
+5. **The provider is established and at least six months old.** The provider
+   must have been in business for at least six months and must be established:
+   a verifiable legal entity behind the service, an operating track record for
+   the service itself, and terms of service and privacy policy that resolve.
+   Measure age from the newest verifiable date - domain registration (RDAP),
+   corporate registration, product launch or general availability. A founder's
+   earlier company, or the same team running an unrelated product, does not
+   establish this service. A provider under six months old or not established
+   is declined rather than weighed: a provider that disappears leaves a dead
+   entry and broken configs behind. The requirement applies to new entries
+   going forward; existing entries are not retroactively affected. A
+   contributor can resubmit once the operating record exists.
 
 **Affiliated contributions are welcome and expected.** If you work for the
 provider you are adding, say so in the issue and the PR. Disclosed affiliation is
