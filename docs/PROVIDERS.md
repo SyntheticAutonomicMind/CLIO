@@ -629,7 +629,7 @@ Pinned model ids use `provider/model` form. Keep the `standardcompute/` prefix o
 
 ### MartLLM
 
-**Best for:** One OpenAI-compatible API key for text models from many labs (DeepSeek, Gemini, Kimi, Qwen, GLM and others), usually below list price, prepaid with no monthly fee
+**Best for:** One OpenAI-compatible API key for text models from many labs (DeepSeek, GPT, Gemini, Kimi, Qwen, GLM and others), usually below list price, prepaid with no monthly fee
 
 **Get API Key:**
 1. Go to [martllm.com/signup](https://martllm.com/signup) and create an account
