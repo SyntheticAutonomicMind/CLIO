@@ -7523,15 +7523,32 @@ sub _send_native_streaming {
             my $reason = eval { $response->message } // 'Connection error';
             my $subtype = eval { $response->{connection_subtype} };
             my $elapsed = eval { $response->{elapsed} };
-            $result->{error} = "Connection error: $reason";
-            $result->{retryable} = 1;
-            $result->{retry_after} = 3;
-            $result->{error_type} = 'connection_error';
-            $result->{connection_subtype} = $subtype if defined $subtype;
-            $result->{elapsed} = $elapsed if defined $elapsed;
-            $result->{user_message} = defined $subtype && $subtype eq 'connect_timeout'
-                ? "Could not open a connection to the provider in time."
-                : "The connection to the provider failed before a response arrived.";
+            if (CLIO::Core::API::ResponseHandler::is_local_write_subtype($subtype)) {
+                # Local disk failure: the request payload could not be written
+                # to its temp file, or curl could not write/read its scratch
+                # files. Nothing reached the network, and retrying cannot free
+                # the disk - classify it as a non-retryable local I/O error
+                # instead of a connection error with an unbounded budget.
+                $result->{error} = "Local disk error: $reason. The request was not sent. "
+                                 . "Free space in the temporary directory ("
+                                 . (length($ENV{TMPDIR} // '') ? $ENV{TMPDIR} : '/tmp')
+                                 . ") and try again.";
+                $result->{retryable} = 0;
+                $result->{error_type} = 'local_io_error';
+                $result->{connection_subtype} = $subtype;
+                $result->{elapsed} = $elapsed if defined $elapsed;
+            }
+            else {
+                $result->{error} = "Connection error: $reason";
+                $result->{retryable} = 1;
+                $result->{retry_after} = 3;
+                $result->{error_type} = 'connection_error';
+                $result->{connection_subtype} = $subtype if defined $subtype;
+                $result->{elapsed} = $elapsed if defined $elapsed;
+                $result->{user_message} = defined $subtype && $subtype eq 'connect_timeout'
+                    ? "Could not open a connection to the provider in time."
+                    : "The connection to the provider failed before a response arrived.";
+            }
         }
 
         if ($status == 429) {

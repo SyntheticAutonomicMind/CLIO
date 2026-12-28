@@ -121,6 +121,10 @@ sub check_shell_syntax {
 
     my ($rh, $wh);
     pipe($rh, $wh) or do {
+        # Remove the script now: UNLINK => 1 only defers this to program
+        # exit, and a session that runs thousands of commands collects
+        # thousands of files in /tmp - same lifetime as the process.
+        unlink $tfile;
         log_debug('ShellSyntax', "pipe() failed - skipping check: $!");
         return undef;
     };
@@ -128,6 +132,7 @@ sub check_shell_syntax {
     my $pid = fork();
     unless (defined $pid) {
         close $rh; close $wh;
+        unlink $tfile;
         log_debug('ShellSyntax', "fork() failed - skipping check: $!");
         return undef;
     }
@@ -178,6 +183,7 @@ sub check_shell_syntax {
         }
         if ($w < 0) {
             close $rh;
+            unlink $tfile;
             log_debug('ShellSyntax', "waitpid failed - skipping check: $!");
             return undef;
         }
@@ -188,11 +194,16 @@ sub check_shell_syntax {
     unless (defined $status) {
         eval { POSIX::kill(SIGKILL, $pid) };
         waitpid($pid, 0);
+        unlink $tfile;
         log_debug('ShellSyntax', "Syntax check timed out after ${CHECK_TIMEOUT}s - allowing command");
         return undef;
     }
 
     my $exit_code = $status >> 8;
+
+    # The parser has finished with its script; remove it now rather than
+    # leaving it in /tmp until the process exits.
+    unlink $tfile;
 
     if ($exit_code == 0) {
         # The parser accepted the command. A heredoc running to end-of-input

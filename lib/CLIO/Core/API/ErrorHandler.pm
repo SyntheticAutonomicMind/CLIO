@@ -222,6 +222,11 @@ sub _routing_should_skip {
     # times and buries the actual instruction under routing noise.
     return 1 if $error_type eq 'credential_egress_blocked';
 
+    # Local disk failures (request payload could not be written to the temp
+    # dir, curl could not write its scratch files) describe this machine's
+    # filesystem, not any model. Cycling the route cannot free the disk.
+    return 1 if $error_type eq 'local_io_error';
+
     # Weekly/monthly usage caps - per-account, not per-model, and
     # the wait would be hours/days, not seconds.
     return 1 if $rl_code =~ /user_weekly_rate_limited|user_monthly_rate_limited/i;
@@ -342,6 +347,13 @@ my %CONNECT_DETAIL = (
     send_error         => 'request could not be sent',
     http2_stream       => 'HTTP/2 stream error',
     redirect_limit     => 'redirect limit reached',
+    # Local disk failures (see ResponseHandler::is_local_write_subtype).
+    # These are classified as local_io_error and never reach the retry
+    # path; the entries exist so that a subtype that slips through still
+    # names its cause instead of printing a bare "Connection error".
+    local_write_failed => 'request payload could not be written to disk',
+    write_error        => 'curl could not write to disk',
+    read_error         => 'curl could not read the request payload file',
 );
 
 =head2 _retry_config_number($wo, $key, $default)
@@ -1383,6 +1395,22 @@ sub handle_api_error {
     # retrying or model cycling restores it.
     if (defined($api_response->{error_type}) && $api_response->{error_type} eq 'quota_exceeded') {
         log_debug('ErrorHandler', "Quota exceeded - returning error immediately");
+        return {
+            success         => 0,
+            error           => $api_response->{error},
+            iterations      => $iteration,
+            tool_calls_made => $tool_calls_made,
+        };
+    }
+
+    # Local disk failure (temporary directory full, etc.) - non-retryable.
+    # Retrying cannot free the disk, and each attempt stages another temp
+    # payload file behind. Report the message and hand control back so the
+    # user can free space and continue; do not return through the generic
+    # non-retryable path, which would inject a "SYSTEM ERROR" user message
+    # into the history for a condition the conversation has nothing to do with.
+    if (defined($api_response->{error_type}) && $api_response->{error_type} eq 'local_io_error') {
+        log_debug('ErrorHandler', "Local I/O error - returning error immediately without retry");
         return {
             success         => 0,
             error           => $api_response->{error},

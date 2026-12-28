@@ -29,10 +29,18 @@ BEGIN {
 # and "connection refused" and "TLS handshake failed" are three different
 # problems with three different fixes, and reporting all of them as
 # "Connection error" hides that.
+#
+# 23 and 26 are not transport failures at all: curl could not write to, or
+# read from, the local disk. The request payload temp file and curl's own
+# header dump live in the temporary directory, so a full /tmp produces one
+# of these. Retrying cannot free the disk - the API layer classifies these
+# subtypes as a local I/O error and stops instead of looping.
 my %CURL_EXIT_SUBTYPE = (
     6  => 'dns_failure',
     7  => 'connection_refused',
     18 => 'partial_transfer',
+    23 => 'write_error',
+    26 => 'read_error',
     35 => 'tls_handshake',
     47 => 'redirect_limit',
     52 => 'empty_reply',
@@ -45,6 +53,8 @@ my %CURL_EXIT_DESCRIPTION = (
     6  => 'DNS resolution failed',
     7  => 'connection refused',
     18 => 'partial transfer',
+    23 => 'could not write to disk (is the temporary directory full?)',
+    26 => 'could not read the request payload file',
     35 => 'TLS handshake failed',
     47 => 'too many redirects',
     52 => 'empty reply from server',
@@ -417,6 +427,87 @@ sub _classify_curl_failure {
     );
 }
 
+=head2 _local_write_failure($reason)
+
+Build the 599 response returned when a local disk operation behind the
+request fails.
+
+The request payload is staged in a temp file before curl runs, and curl
+writes its header dump there too. When that write fails (ENOSPC, EDQUOT,
+EACCES) the failure is local, not a transport failure: nothing ever
+reached the network. It carries the C<local_write_failed> subtype so the
+API layer can classify it as a non-retryable local I/O error. Without
+that, it surfaced as "Connection error" with an unbounded retry budget -
+a loop that could never succeed while the disk was full, and that made
+things worse by creating more temp files on every attempt.
+
+Returns: HTTP::Tiny-shaped response hash.
+
+=cut
+
+sub _local_write_failure {
+    my ($reason) = @_;
+    return {
+        success            => 0,
+        status             => 599,
+        reason             => $reason,
+        headers            => {},
+        content            => '',
+        connection_subtype => 'local_write_failed',
+    };
+}
+
+=head2 _request_body_file($content)
+
+Stage one request body in a private temporary file for curl's
+C<--data-binary @file>.
+
+Returns: ($path, undef) on success, or (undef, $failure) where $failure is
+the 599 response from C<_local_write_failure>. Checking the write here is
+the point: a full disk used to be detected only by curl (exit 23), after
+CLIO had already handed it an empty payload file.
+
+The caller unlinks the file when the request completes. File::Temp's
+C<UNLINK =E<gt> 1> is a program-exit safety net, not per-request cleanup -
+a long-running session made thousands of requests and leaked one payload
+per request.
+
+=cut
+
+sub _request_body_file {
+    my ($self, $content) = @_;
+
+    my $bytes = length($content);
+
+    my ($fh, $file) = eval { tempfile(UNLINK => 1) };
+    if (!$file) {
+        my $errno = $@ || $! || 'unknown error';
+        chomp $errno;
+        return (undef, _local_write_failure(
+            "could not create a temporary file for the $bytes-byte request payload: $errno"));
+    }
+
+    my $dir = $file;
+    $dir =~ s{[^/]*$}{};
+    $dir = 'the temporary directory' unless length $dir;
+
+    # print() to a buffered handle can "succeed" while the data only makes
+    # it to disk at close(). Check both, and keep the errno from whichever
+    # call actually failed.
+    my $write_ok  = print {$fh} $content;
+    my $write_err = $write_ok ? '' : "$!";
+    my $close_ok  = close $fh;
+    if (!$write_ok || !$close_ok) {
+        my $errno = length($write_err) ? $write_err : "$!";
+        $errno = 'unknown error' unless length $errno;
+        unlink $file;
+        return (undef, _local_write_failure(
+            "could not write the $bytes-byte request payload to $dir: $errno"));
+    }
+
+    return ($file, undef);
+}
+
 sub _request_via_curl {
     my ($self, $method, $uri, $headers, $content) = @_;
     
@@ -429,7 +520,7 @@ sub _request_via_curl {
     # curl's diagnostics are the only way to tell a connect timeout from a
     # request timeout when the two ceilings are the same number. -s silences
     # stderr, so it is redirected to a file this process can read back.
-    my ($err_fh, $err_file) = tempfile();
+    my ($err_fh, $err_file) = tempfile(UNLINK => 1);
     close $err_fh;
     push @cmd, '--stderr', $err_file;
     
@@ -451,12 +542,14 @@ sub _request_via_curl {
     }
     
     # Add request body for POST/PUT (use stdin to avoid shell escaping issues)
-    my $content_fh;
     my $content_file;
     if (defined $content && length($content) > 0) {
-        ($content_fh, $content_file) = tempfile();
-        print $content_fh $content;
-        close $content_fh;
+        my $write_failure;
+        ($content_file, $write_failure) = $self->_request_body_file($content);
+        if ($write_failure) {
+            unlink $err_file if $err_file && -e $err_file;
+            return $write_failure;
+        }
         push @cmd, '--data-binary', "\@$content_file";
     }
     
@@ -476,6 +569,7 @@ sub _request_via_curl {
         close($curl_fh);
     } else {
         unlink $err_file if $err_file && -e $err_file;
+        unlink $content_file if $content_file && -e $content_file;
         return {
             success => 0,
             status => 599,
@@ -599,7 +693,13 @@ sub _request_via_curl_streaming {
     my @cmd = ('curl', '-sS', '-N', '-X', $method);
     
     # Write headers to a temp file so we can parse them
-    my ($hdr_fh, $hdr_file) = tempfile(UNLINK => 1);
+    my ($hdr_fh, $hdr_file) = eval { tempfile(UNLINK => 1) };
+    if (!$hdr_file) {
+        my $errno = $@ || $! || 'unknown error';
+        chomp $errno;
+        return _local_write_failure(
+            "could not create a temporary file for the response headers: $errno");
+    }
     close $hdr_fh;
     push @cmd, '-D', $hdr_file;  # Dump headers to file
     
@@ -608,7 +708,14 @@ sub _request_via_curl_streaming {
 
     # Diagnostics go to a file: they are the only reliable way to name the
     # failure (connect timeout vs request deadline vs TLS) after the fact.
-    my ($err_fh, $err_file) = tempfile(UNLINK => 1);
+    my ($err_fh, $err_file) = eval { tempfile(UNLINK => 1) };
+    if (!$err_file) {
+        my $errno = $@ || $! || 'unknown error';
+        chomp $errno;
+        unlink $hdr_file if $hdr_file && -e $hdr_file;
+        return _local_write_failure(
+            "could not create a temporary file for curl diagnostics: $errno");
+    }
     close $err_fh;
     push @cmd, '--stderr', $err_file;
     
@@ -632,10 +739,13 @@ sub _request_via_curl_streaming {
     # Add request body
     my $content_file;
     if (defined $content && length($content) > 0) {
-        my $content_fh;
-        ($content_fh, $content_file) = tempfile(UNLINK => 1);
-        print $content_fh $content;
-        close $content_fh;
+        my $write_failure;
+        ($content_file, $write_failure) = $self->_request_body_file($content);
+        if ($write_failure) {
+            unlink $hdr_file if $hdr_file && -e $hdr_file;
+            unlink $err_file if $err_file && -e $err_file;
+            return $write_failure;
+        }
         push @cmd, '--data-binary', "\@$content_file";
     }
     
@@ -651,12 +761,16 @@ sub _request_via_curl_streaming {
     my $curl_pid = open(my $curl_fh, '-|', @cmd);
     
     if (!$curl_pid) {
+        my $exec_error = $!;
+        unlink $hdr_file     if $hdr_file     && -e $hdr_file;
+        unlink $err_file     if $err_file     && -e $err_file;
+        unlink $content_file if $content_file && -e $content_file;
         return {
             success => 0,
             status => 599,
             reason => 'Internal Exception',
             headers => {},
-            content => "Failed to execute curl for streaming: $!",
+            content => "Failed to execute curl for streaming: $exec_error",
             connection_subtype => 'exec_failed',
         };
     }
@@ -759,6 +873,17 @@ sub _request_via_curl_streaming {
     } else {
         log_debug('HTTP::curl_streaming', "Failed to open header file $hdr_file: $!");
     }
+
+    # The payload, header dump and stderr files are per-request scratch.
+    # UNLINK => 1 only removes them at program exit, and an interactive
+    # session makes thousands of requests over hours: each request leaked
+    # its payload (multi-MB for a long context) into /tmp until the tmpfs
+    # filled up. The next request then failed at the payload write with
+    # ENOSPC, which curl reported as exit 23 and CLIO retried forever as a
+    # "Connection error". Unlink them as soon as they have been read.
+    unlink $content_file if $content_file && -e $content_file;
+    unlink $hdr_file     if $hdr_file     && -e $hdr_file;
+    unlink $err_file     if $err_file     && -e $err_file;
 
     # Classify a non-zero exit once, using whether the peer ever sent a
     # status line. A request that never got headers and died at the connect

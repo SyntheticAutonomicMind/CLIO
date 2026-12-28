@@ -93,6 +93,36 @@ sub _get_current_model {
     return 'unknown';
 }
 
+=head2 is_local_write_subtype($subtype)
+
+True when a 599 connection_subtype describes a local disk failure rather
+than a transport failure.
+
+These subtypes mean the request payload (or curl's own scratch file) could
+not be written to - or read from - the temporary directory: ENOSPC, EDQUOT,
+EACCES. The request never reached the network, and an unbounded retry
+budget turns a full disk into a loop that can never succeed. Classifying
+them separately lets ErrorHandler stop and tell the user what to free.
+
+Arguments:
+- $subtype: connection_subtype string from the HTTP response (may be undef)
+
+Returns: 1 if the subtype is a local disk failure, 0 otherwise.
+
+=cut
+
+my %LOCAL_WRITE_SUBTYPE = map { $_ => 1 } qw(
+    local_write_failed
+    write_error
+    read_error
+);
+
+sub is_local_write_subtype {
+    my ($subtype) = @_;
+    return 0 unless defined $subtype;
+    return $LOCAL_WRITE_SUBTYPE{$subtype} ? 1 : 0;
+}
+
 sub new {
     my ($class, %opts) = @_;
     return bless {
@@ -992,14 +1022,33 @@ sub _handle_error_response_impl {
     }
     # Handle connection errors (599 = curl/HTTP::Tiny internal failure)
     elsif ($status == 599 || $status < 100) {
-        $is_retryable_error = 1;
-        $retryable = 1;
-        $retry_after = 3;
-        $error_type = 'connection_error';
-        my $reason = eval { $resp->message } // 'unknown';
-        # Same split as the 5xx branch above: state the failure, leave the
-        # retry promise to the code that actually schedules the retry.
-        $error = "Connection error: $reason";
+        my $reason  = eval { $resp->message } // 'unknown';
+        my $subtype = ref($resp) ? eval { $resp->{connection_subtype} } : undef;
+        if (is_local_write_subtype($subtype)) {
+            # A local disk failure, not a transport failure: the request
+            # payload could not be written to its temp file (ENOSPC, EDQUOT,
+            # EACCES) or curl could not write/read its own scratch files.
+            # The request never left this machine, so retrying cannot help -
+            # the retry budget for connection_error is unbounded, which turned
+            # a full /tmp into "Connection error. Retrying... (attempt N/∞)"
+            # forever, each attempt creating more temp files.
+            $is_retryable_error = 0;
+            $retryable = 0;
+            $error_type = 'local_io_error';
+            $error = "Local disk error: $reason. The request was not sent. "
+                   . "Free space in the temporary directory ("
+                   . (length($ENV{TMPDIR} // '') ? $ENV{TMPDIR} : '/tmp')
+                   . ") and try again.";
+        }
+        else {
+            $is_retryable_error = 1;
+            $retryable = 1;
+            $retry_after = 3;
+            $error_type = 'connection_error';
+            # Same split as the 5xx branch above: state the failure, leave the
+            # retry promise to the code that actually schedules the retry.
+            $error = "Connection error: $reason";
+        }
     }
     # Handle token limit exceeded (400). Covers multiple provider formats:
     # - Anthropic: model_max_prompt_tokens_exceeded
