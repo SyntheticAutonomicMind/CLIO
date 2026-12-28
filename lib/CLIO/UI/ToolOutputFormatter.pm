@@ -450,18 +450,19 @@ Only applies in inline tool format.
 
 =cut
 
-sub display_hrule {
+=head2 hrule_string()
+
+The horizontal rule display_hrule() prints, as a string: theme indent plus
+box_char('horizontal') to the terminal width (or the theme's
+separator_repeat). Callers that build a block before printing it - the bus
+message block in Chat - use this so their rules match a tool's.
+
+Returns: the rule line, no trailing newline.
+
+=cut
+
+sub hrule_string {
     my ($self) = @_;
-
-    # Non-interactive mode: emit a simple separator
-    if ($self->_is_non_interactive()) {
-        print "\n";
-        STDOUT->flush() if STDOUT->can('flush');
-        return;
-    }
-
-    my $tool_format = $self->get_tool_format();
-    return unless $tool_format eq 'inline';
 
     my ($term_cols) = GetTerminalSize();
     $term_cols ||= 80;
@@ -478,12 +479,28 @@ sub display_hrule {
     $rule_len = 20 if $rule_len < 20;
 
     my $hz = box_char('horizontal');
-    my $rule = $hz x $rule_len;
+    return $indent . ($hz x $rule_len);
+}
+
+sub display_hrule {
+    my ($self) = @_;
+
+    # Non-interactive mode: emit a simple separator
+    if ($self->_is_non_interactive()) {
+        print "\n";
+        STDOUT->flush() if STDOUT->can('flush');
+        return;
+    }
+
+    my $tool_format = $self->get_tool_format();
+    return unless $tool_format eq 'inline';
+
+    my $rule = $self->hrule_string();
 
     if ($self->{ui} && $self->{ui}->can('colorize')) {
-        print $self->{ui}->colorize("$indent$rule", 'DIM') . "\n";
+        print $self->{ui}->colorize($rule, 'DIM') . "\n";
     } else {
-        print "$indent$rule\n";
+        print "$rule\n";
     }
     STDOUT->flush() if STDOUT->can('flush');
 }

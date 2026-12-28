@@ -188,7 +188,7 @@ like($rendered, qr/Please look at the provenance question\./, 'renders the text'
     });
 
     my $out = '';
-    open my $sink, '>', \$out;
+    open my $sink, '>:encoding(UTF-8)', \$out;
     my $processed = do { local *STDOUT = $sink; $sec_chat->{security}->check_agent_messages($client) };
     close $sink;
 
@@ -230,7 +230,7 @@ like($rendered, qr/Please look at the provenance question\./, 'renders the text'
     ok($busy_chat->has_pending_agent_alerts(), 'the alert survives the activity poll');
 
     my $out = '';
-    open my $sink, '>', \$out;
+    open my $sink, '>:encoding(UTF-8)', \$out;
     my $drained = do { local *STDOUT = $sink; $busy_chat->drain_pending_agent_alerts() };
     close $sink;
     like($drained // '', qr/\[MESSAGE BUS\] new from mandy \(question\)/,
@@ -344,7 +344,7 @@ like($rendered, qr/Please look at the provenance question\./, 'renders the text'
     };
 
     my $out = '';
-    open my $sink, '>', \$out;
+    open my $sink, '>:encoding(UTF-8)', \$out;
     local *STDOUT = $sink;
     my $result = $wake_chat->request_collaboration('Waiting on Mandy - continue?', 'context',
         { listen_broker => 1, empty_cancels => 1 });

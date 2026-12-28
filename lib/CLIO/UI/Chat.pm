@@ -3045,11 +3045,15 @@ sub _agent_event_blocks {
 
 =head2 _bus_event_block($headline, $text)
 
-The transcript rendering of one bus event: the MESSAGE BUS label and its
-headline on one line, the content indented under it.
+The transcript rendering of one bus event, in the shape every tool result
+with a body takes: the three-color header line (bullet, label, separator,
+headline) and the content indented below it between the dim hrules.
 
 This is the display half of CLIO::Bus::Format - the headline comes from
-there, so the person sees the words the model was given.
+there, so the person sees the words the model was given. The bullet and
+separator come from the theme (the same keys the tool header path reads),
+already resolved to a capability-appropriate character, so an arriving
+message cannot be drawn with a placeholder glyph.
 
 Arguments:
 - $headline: the headline from CLIO::Bus::Format
@@ -3063,9 +3067,10 @@ sub _bus_event_block {
     my ($self, $headline, $text) = @_;
 
     require CLIO::Bus::Format;
+    require CLIO::UI::ToolOutputFormatter;
 
-    my $bullet = ui_char('tool_bullet');
-    my $sep    = ui_char('tool_separator');
+    my $bullet = $self->_ui_char('tool_bullet');
+    my $sep    = $self->_ui_char('tool_separator');
 
     my $header = $self->colorize($bullet, 'DIM')
         . $self->colorize(' ' . CLIO::Bus::Format::label() . ' ', 'ASSISTANT')
@@ -3075,7 +3080,51 @@ sub _bus_event_block {
     my $body = $self->render_markdown($text // '');
     my @lines = map { length($_) ? "    $_" : '' } split /\n/, $body;
 
-    return "\n$header\n" . (@lines ? join("\n", @lines) . "\n" : '');
+    return "\n$header\n" unless @lines;
+
+    # A piped transcript carries no box-drawing chrome (display_hrule() draws
+    # a bare blank line there); interactive output is framed like a tool's
+    # expanded content.
+    if ($self->{non_interactive}) {
+        return "\n$header\n" . join("\n", @lines) . "\n";
+    }
+
+    my $formatter = CLIO::UI::ToolOutputFormatter->new(ui => $self);
+    my $hrule = $self->colorize($formatter->hrule_string(), 'DIM');
+
+    return "\n$header\n$hrule\n" . join("\n", @lines) . "\n$hrule\n";
+}
+
+=head2 _ui_char($name)
+
+Resolve a UI symbol for this session: the active theme's override when it
+defines one, the capability-aware Terminal default otherwise.
+
+The names are the theme's (C<tool_bullet>, C<tool_separator>) - the same
+keys CLIO::UI::ToolOutputFormatter and CLIO::UI::Display ask for - not the
+terminal's symbol names. Passing a theme key straight to C<ui_char()> falls
+through to its unknown-name placeholder, which is how a bus line ended up
+drawn with C<?> instead of the bullet and arrow.
+
+Arguments:
+- $name: theme key (tool_bullet, tool_separator, footer_separator, ...)
+
+Returns: the character(s) to print.
+
+=cut
+
+sub _ui_char {
+    my ($self, $name) = @_;
+
+    if ($self->{theme_mgr} && $self->{theme_mgr}->can('get_ui_char')) {
+        return $self->{theme_mgr}->get_ui_char($name);
+    }
+
+    # Theme.pm's key map, for a session with no theme manager.
+    return ui_char($name eq 'tool_bullet'      ? 'bullet'
+                 : $name eq 'tool_separator'   ? 'separator'
+                 : $name eq 'footer_separator' ? 'footer_sep'
+                 : $name);
 }
 
 =head2 _display_agent_event($alerts)

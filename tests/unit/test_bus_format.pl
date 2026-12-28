@@ -129,6 +129,8 @@ sub _display_capture {
         local *STDOUT = $fh;
         $chat->_display_agent_event($alerts);
     }
+    # The handle encoded to UTF-8 bytes; compare characters from here on.
+    utf8::decode($buf);
     return $buf;
 }
 
@@ -150,6 +152,21 @@ unlike($one, qr/Peer message \(not the user\)/,
     'the reply hint is addressed to the model, not printed for the person');
 unlike($one, qr/SYSTEM/, 'a peer message is not printed as a system message');
 
+# The line is a tool header line, so it is drawn with the same symbol the
+# tool header path asks the theme for - not with ui_char()'s placeholder for
+# a name it does not know.
+my $bullet = CLIO::UI::Terminal::ui_char('bullet');
+my $sep    = CLIO::UI::Terminal::ui_char('separator');
+my $hz     = CLIO::UI::Terminal::box_char('horizontal');
+
+like($one, qr/^\Q$bullet\E MESSAGE BUS \Q$sep\E new from mandy \(question\)$/m,
+    'the transcript line uses the tool header bullet and separator');
+unlike($one, qr/\?/, 'no placeholder glyph stands in for a symbol');
+
+# A tool result with a body is framed by the dim hrules; so is this one.
+my $rule = $hz x 20;
+like($one, qr/^    \Q$rule\E/m, 'the body is framed with the dim hrule');
+
 my $two = _display_capture($chat, [
     { message_type => 'peer_message', agent_id => 'mandy', kind => 'message',
       text => 'first' },
@@ -159,6 +176,17 @@ my $two = _display_capture($chat, [
 
 like($two, qr/MESSAGE BUS.*new from mandy \(message\) 1\/2/, 'a batch keeps its order');
 like($two, qr/MESSAGE BUS.*new from mandy \(message\) 2\/2/, 'and its count');
+
+# A piped transcript carries no box-drawing chrome: the header and the
+# indented text only.
+my $piped_chat = CLIO::UI::Chat->new(debug => 0, config => undef, session => undef,
+    ai_agent => undef, no_color => 1, non_interactive => 1);
+my $piped = _display_capture($piped_chat, [
+    { message_type => 'peer_message', agent_id => 'mandy', kind => 'message',
+      text => 'piped answer' },
+]);
+like($piped, qr/^    piped answer$/m, 'a piped transcript keeps the indented text');
+unlike($piped, qr/\Q$hz\E/, 'and leaves the hrule chrome to interactive output');
 
 my $agent_out = _display_capture($chat, [
     { message_type => 'agent_message', agent_id => 'AGENT-1', kind => 'completion' },

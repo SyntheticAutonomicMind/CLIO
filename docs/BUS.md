@@ -68,8 +68,19 @@ A message from a peer arrives unprompted:
 
 ```
 ∙ MESSAGE BUS -> new from mandy (guidance)
+    ────────────────────────────────────
     <the message text>
+    ────────────────────────────────────
 ```
+
+The line is the tool header line every other tool uses: the theme's bullet,
+the `MESSAGE BUS` label, the theme's separator, and the headline. The body is
+indented and framed with the hrules a tool's expanded content gets, so an
+arriving message and the `bus_*` call that answers it are the same shape.
+The bullet and separator are resolved through the theme
+(`get_ui_char('tool_bullet')` / `get_ui_char('tool_separator')`); passing a
+theme key straight to `ui_char()` falls through to its `?` placeholder, which
+is not what a transcript line should ever show.
 
 The same headline is what the model receives, tagged `[MESSAGE BUS]` and
 followed by the reply hint:
@@ -106,7 +117,9 @@ the headline wording, so an exchange reads as one conversation:
 
 ```
 ∙ MESSAGE BUS -> new from mandy (question)
+    ────────────────────────────────────
     what does the gap line mean?
+    ────────────────────────────────────
 ∙ MESSAGE BUS -> sent to mandy (delivered)
 ∙ MESSAGE BUS -> inbox: 1 message
 ```

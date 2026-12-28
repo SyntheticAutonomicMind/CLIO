@@ -1241,8 +1241,12 @@ sub _render_preview_sample {
         # Section 4: Tool header (inline format)
         $self->writeline("", markdown => 0);
         $self->writeline($self->colorize("[ TOOL CALL ]", 'ASSISTANT'), markdown => 0);
-        my $tool_bullet = box_char('bullet') . ' ';
-        my $tool_sep    = ' -> ';
+        # Ask the theme for the tool header symbols, as the tool header
+        # path does. box_char() has no 'bullet' entry, so asking it for one
+        # printed its '?' placeholder, and a literal ' -> ' ignored the
+        # separator the theme (and the terminal) use.
+        my $tool_bullet = $theme_mgr->get_ui_char('tool_bullet') . ' ';
+        my $tool_sep    = $theme_mgr->get_ui_char('tool_separator') . ' ';
         $self->writeline(
             "${bullet_color}${tool_bullet}${name_color}FILE OPERATIONS${reset} " .
             "${bullet_color}${tool_sep}${data_color}reading lib/CLIO/Core/Config.pm (1247 bytes)${reset}",
