@@ -84,6 +84,12 @@ OPTIONS:
     --exit             Exit after processing (with --input)
     --model <name>     Use specific model (temporary, not persisted)
     --model "m1 m2 m3" Use multiple models with automatic fallback routing
+    --temperature <n>  Sampling temperature for this run (0-2, not persisted)
+    --top-p <n>        Top-p sampling for this run (0-1, not persisted)
+    --top-k <n>        Top-k sampling for this run (integer, not persisted)
+    --min-p <n>        Min-p sampling for this run (0-1, not persisted)
+    --presence-penalty <n>    Presence penalty for this run (-2 to 2, not persisted)
+    --repetition-penalty <n>  Repetition penalty for this run (0+, not persisted)
     --route <name>     Use a saved model routing profile
     --prompt <name>    Use specific system prompt (see /prompt list)
     --enable <tools>   Only enable these tools (comma-separated, or 'none')
@@ -123,6 +129,8 @@ EXAMPLES:
     clio --theme compact --new    # Start with a specific output theme
     clio --model gpt-4.1 --new    # Start with specific model
     clio --model "openrouter/foo kilo/bar" --new  # Model routing with fallback
+    clio --temperature 0.2 --top-p 0.9 --new     # Sampling overrides for this run
+    clio --temperature 0.7 --top-k 40 --min-p 0.05 --new
     clio --route my-route --new   # Use a saved routing profile
     clio --prompt minimal --new   # Start with a custom system prompt
     clio --enable file_operations,terminal_operations --input "list files"
@@ -176,6 +184,8 @@ HELP
         --prompt --enable --disable
         --sandbox-net --sandbox-net-port --sandbox-read
         --sandbox-write-dir --sandbox-read-dir
+        --temperature --top-p --top-k --min-p --presence-penalty --repetition-penalty
+        --top_p --top_k --min_p --presence_penalty --repetition_penalty
     );
     my %KNOWN = map { $_ => 1 } qw(
         --bus-connect
@@ -188,6 +198,8 @@ HELP
         --sandbox-net-port --sandbox-os --sandbox-os-confined
         --sandbox-read --sandbox-read-dir --sandbox-write-dir --sessions
         --style --theme
+        --temperature --top-p --top-k --min-p --presence-penalty --repetition-penalty
+        --top_p --top_k --min_p --presence_penalty --repetition_penalty
     );
 
     my $unknown;
@@ -470,6 +482,24 @@ my $route_name;                # --route: named routing profile to activate
 my $route_role;               # --route-role: active role for role-aware routes (sub-agent propagation)
 my $style_override = undef;  # --style: one-shot terminal style override
 my $theme_override = undef;  # --theme: one-shot output theme override
+
+# Sampling flags accepted under both spellings: kebab-case (CLI convention)
+# and the underscore form used by /api set.
+my %SAMPLING_FLAGS = (
+    '--temperature'        => 'temperature',
+    '--top-p'              => 'top_p',
+    '--top_p'              => 'top_p',
+    '--top-k'              => 'top_k',
+    '--top_k'              => 'top_k',
+    '--min-p'              => 'min_p',
+    '--min_p'              => 'min_p',
+    '--presence-penalty'   => 'presence_penalty',
+    '--presence_penalty'   => 'presence_penalty',
+    '--repetition-penalty' => 'repetition_penalty',
+    '--repetition_penalty' => 'repetition_penalty',
+);
+my %cli_sampling;  # param => raw string, validated after the parse loop
+
 for (my $i = 0; $i < @ARGV; $i++) {
     if ($ARGV[$i] eq '--input' && defined $ARGV[$i+1]) {
         $input = $ARGV[$i+1];
@@ -575,6 +605,74 @@ for (my $i = 0; $i < @ARGV; $i++) {
     }
     if ($ARGV[$i] eq '--list-spinners') {
         $mode = 'list_spinners';
+    }
+    if (my $param = $SAMPLING_FLAGS{$ARGV[$i]}) {
+        my $raw = $ARGV[$i+1];
+        if (!defined $raw || $raw =~ /^--/) {
+            print STDERR "Error: $ARGV[$i] requires a numeric value\n";
+            exit 1;
+        }
+        $cli_sampling{$param} = $raw;
+    }
+}
+
+# Apply sampling flags as run-only overrides. set_transient overlays get()
+# for this process only: nothing is written to config.json, model_configs,
+# or the session file, so the value is gone when the process exits.
+{
+    my %rules = (
+        temperature        => { min => 0,  max => 2 },
+        top_p              => { min => 0,  max => 1 },
+        top_k              => { min => 0,  integer => 1 },
+        min_p              => { min => 0,  max => 1 },
+        presence_penalty   => { min => -2, max => 2 },
+        repetition_penalty => { min => 0 },
+    );
+    my %flag_for = (
+        temperature        => '--temperature',
+        top_p              => '--top-p',
+        top_k              => '--top-k',
+        min_p              => '--min-p',
+        presence_penalty   => '--presence-penalty',
+        repetition_penalty => '--repetition-penalty',
+    );
+
+    for my $param (qw(temperature top_p top_k min_p presence_penalty repetition_penalty)) {
+        next unless defined $cli_sampling{$param};
+        my $raw  = $cli_sampling{$param};
+        my $rule = $rules{$param};
+        my $flag = $flag_for{$param};
+
+        unless ($raw =~ /^-?\d+(?:\.\d+)?$/) {
+            print STDERR "Error: $flag requires a number (got '$raw')\n";
+            exit 1;
+        }
+        my $num = $raw + 0;
+
+        my $bounds;
+        if (defined $rule->{min} && defined $rule->{max}) {
+            $bounds = "between $rule->{min} and $rule->{max}";
+        }
+        elsif (defined $rule->{min}) {
+            $bounds = "at least $rule->{min}";
+        }
+
+        if ($rule->{integer} && $num != int($num)) {
+            print STDERR "Error: $flag must be a whole number"
+                . ($bounds ? " $bounds" : '') . " (got '$raw')\n";
+            exit 1;
+        }
+        if (defined $rule->{min} && $num < $rule->{min}) {
+            print STDERR "Error: $flag must be a number $bounds (got '$raw')\n";
+            exit 1;
+        }
+        if (defined $rule->{max} && $num > $rule->{max}) {
+            print STDERR "Error: $flag must be a number $bounds (got '$raw')\n";
+            exit 1;
+        }
+
+        $config->set_transient("sampling_$param", $num);
+        log_debug('Main', "Sampling override (this run only): $param=$num");
     }
 }
 

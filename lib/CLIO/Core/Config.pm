@@ -38,8 +38,10 @@ Config file location: ~/.clio/config.json (or ~/Documents/.clio on iOS)
 
 Only user-explicitly-set values are saved to config file.
 Provider defaults come from CLIO::Providers and are applied dynamically.
+Run-only overrides (set_transient, used by CLI flags such as --temperature)
+are never saved and win over stored values for this process only.
 
-Priority: User-set values > Provider defaults > System defaults
+Priority: Run-only overrides > User-set values > Provider defaults > System defaults
 
 =cut
 
@@ -57,6 +59,7 @@ use constant MODEL_SCOPED_KEYS => [
     qw(cap_context_window cap_max_output cap_max_prompt
        show_thinking thinking_effort thinking_mode
        sampling_temperature sampling_top_p sampling_top_k
+       sampling_min_p sampling_presence_penalty sampling_repetition_penalty
        force_tools force_vision force_reasoning)
 ];
 
@@ -151,6 +154,9 @@ use constant DEFAULT_CONFIG => {
     sampling_temperature => '',  # Override temperature (e.g. 0.7); empty = use provider default
     sampling_top_p => '',        # Override top_p (e.g. 0.9); empty = use provider default
     sampling_top_k => '',        # Override top_k (e.g. 40); empty = use provider default
+    sampling_min_p => '',        # Override min_p (e.g. 0.05); empty = use provider default
+    sampling_presence_penalty => '',   # Override presence_penalty (e.g. 0.5); empty = provider default
+    sampling_repetition_penalty => '', # Override repetition_penalty (e.g. 1.1); empty = provider default
     # In-flight reasoning loop recovery for llama.cpp endpoints: arm the
     # server-side reasoning budget sampler and force reasoning_end
     # mid-stream when the streaming loop detector fires. No-op on
@@ -226,6 +232,7 @@ sub new {
         config_file => undef,  # Will be set in _get_config_path
         config => {},
         user_set => {},  # Track which values user explicitly configured
+        transient => {}, # Run-only overrides (CLI flags); overlaid by get(), never saved
         persist => 1,    # When false (test mode), config is never written to disk
     };
     
@@ -675,8 +682,67 @@ Get a configuration value
 
 sub get {
     my ($self, $key) = @_;
-    
+
+    # A transient override (set by a CLI flag such as --temperature) wins
+    # over the stored config for this process only.
+    return $self->{transient}->{$key} if exists $self->{transient}->{$key};
+
     return $self->{config}->{$key};
+}
+
+=head2 set_transient($key, $value)
+
+Record a run-only override for a configuration key.
+
+Handed out by CLI flags that must not persist: the value is visible to
+C<get()> for the life of this process but is never marked user-set, never
+written into C<model_configs>, and never reaches C<config.json> or the
+session file. Use C<set()> for anything that should be saved.
+
+Arguments: $key (string), $value (scalar)
+Example: $cfg->set_transient('sampling_temperature', 0.7);
+
+=cut
+
+sub set_transient {
+    my ($self, $key, $value) = @_;
+
+    $self->{transient} ||= {};
+    $self->{transient}->{$key} = $value;
+    return 1;
+}
+
+=head2 transient_value($key)
+
+Return the run-only override for C<$key>, or undef when none is set.
+Unlike C<get()> this ignores the stored config, so callers that need to
+tell "CLI flag" apart from "saved config" can.
+
+=cut
+
+sub transient_value {
+    my ($self, $key) = @_;
+
+    return undef unless $self->{transient};
+    return $self->{transient}->{$key};
+}
+
+=head2 clear_transient($key)
+
+Drop a run-only override. With no key, drop all of them.
+
+=cut
+
+sub clear_transient {
+    my ($self, $key) = @_;
+
+    return unless $self->{transient};
+    if (defined $key) {
+        delete $self->{transient}->{$key};
+    } else {
+        $self->{transient} = {};
+    }
+    return 1;
 }
 
 =head2 is_user_set

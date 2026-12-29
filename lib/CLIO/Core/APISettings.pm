@@ -45,6 +45,9 @@ Spec fields:
     values    - arrayref of allowed literals, when the set is closed
     session   - 1 when --session is honoured
     provider  - 1 when the setting only affects providers that send it
+    min       - minimum accepted numeric value
+    max       - maximum accepted numeric value
+    integer   - 1 when only whole numbers are accepted
     aliases   - alternate spellings accepted by /api set
 
 =cut
@@ -116,23 +119,55 @@ our @SPECS = (
     {
         name    => 'temperature',
         usage   => '<number>|reset',
-        desc    => 'Override sampling temperature',
+        desc    => 'Override sampling temperature (0 to 2)',
         group   => 'sampling',
         session => 1,
+        min     => 0,
+        max     => 2,
     },
     {
         name    => 'top_p',
         usage   => '<number>|reset',
-        desc    => 'Override top_p sampling',
+        desc    => 'Override top_p sampling (0 to 1)',
         group   => 'sampling',
         session => 1,
+        min     => 0,
+        max     => 1,
     },
     {
         name    => 'top_k',
         usage   => '<number>|reset',
-        desc    => 'Override top_k sampling',
+        desc    => 'Override top_k sampling (integer, 0 = off)',
         group   => 'sampling',
         session => 1,
+        min     => 0,
+        integer => 1,
+    },
+    {
+        name    => 'min_p',
+        usage   => '<number>|reset',
+        desc    => 'Override min_p sampling (0 to 1)',
+        group   => 'sampling',
+        session => 1,
+        min     => 0,
+        max     => 1,
+    },
+    {
+        name    => 'presence_penalty',
+        usage   => '<number>|reset',
+        desc    => 'Override presence penalty (-2 to 2)',
+        group   => 'sampling',
+        session => 1,
+        min     => -2,
+        max     => 2,
+    },
+    {
+        name    => 'repetition_penalty',
+        usage   => '<number>|reset',
+        desc    => 'Override repetition penalty (e.g. 1.1, 1.0 = off)',
+        group   => 'sampling',
+        session => 1,
+        min     => 0,
     },
     {
         name    => 'context_window',

@@ -257,8 +257,8 @@ sub build_request {
     # Sending either produces a 400. Both are dropped here rather than at
     # the caller so every code path through this provider is covered.
     my $sampling_allowed = $self->_sampling_params_allowed($effective_model);
-    if (!$sampling_allowed && (defined $options->{temperature} || defined $options->{top_p})) {
-        log_debug('Anthropic', "Dropping temperature/top_p for $effective_model "
+    if (!$sampling_allowed && (defined $options->{temperature} || defined $options->{top_p} || defined $options->{top_k})) {
+        log_debug('Anthropic', "Dropping temperature/top_p/top_k for $effective_model "
             . "(version=" . $self->_api_version . ", sampling=" . ($sampling_allowed ? 'allowed' : 'model-or-version-defaults-only') . ")");
     }
     elsif ($sampling_allowed) {
@@ -269,6 +269,17 @@ sub build_request {
         if (defined $options->{top_p}) {
             $payload->{top_p} = $options->{top_p};
         }
+
+        if (defined $options->{top_k}) {
+            $payload->{top_k} = $options->{top_k};
+        }
+    }
+
+    # The Messages API has no min_p / presence_penalty / repetition_penalty.
+    # Drop them here rather than letting them produce a 400.
+    for my $unsupported (qw(min_p presence_penalty repetition_penalty)) {
+        log_debug('Anthropic', "Ignoring $unsupported: Anthropic Messages API has no such parameter")
+            if defined $options->{$unsupported};
     }
     
     # Extended thinking support.

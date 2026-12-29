@@ -137,16 +137,29 @@ models so you get the better-quality default behavior without configuration.
 
 ### Sampling Parameters
 
-CLIO uses conservative sampling defaults tuned for reliable tool use. When working with models that benefit from different settings (e.g. creative tasks, or providers like MiniMax that recommend higher temperature), you can override them:
+CLIO uses conservative sampling defaults tuned for reliable tool use. When working with models that benefit from different settings (e.g. creative tasks, or providers like MiniMax that recommend higher temperature), you can override any of these:
 
 ```text
-/api set temperature 1.0     # Override temperature (empty = provider default)
-/api set top_p 0.95          # Override top_p
-/api set top_k 40            # Override top_k
-/api set temperature reset   # Revert to provider default
+/api set temperature 1.0          # Override temperature (0-2)
+/api set top_p 0.95               # Override top_p (0-1)
+/api set top_k 40                 # Override top_k (whole number, 0 = off)
+/api set min_p 0.05               # Override min_p (0-1)
+/api set presence_penalty 0.5     # Override presence penalty (-2 to 2)
+/api set repetition_penalty 1.1   # Override repetition penalty (0+, 1.0 = off)
+/api set temperature reset        # Revert to provider default
 ```
 
-Overrides are saved globally and visible in `/api show`. Provider-recommended defaults (e.g. MiniMax's `temperature=1.0`) are applied automatically when no override is set - you only need to set these if you want to change from the provider recommendation.
+`/api set` values are saved globally and visible in `/api show`. Add `--session` to keep a value for the current session only. Provider-recommended defaults (e.g. MiniMax's `temperature=1.0`) are applied automatically when no override is set - you only need to set these if you want to change from the provider recommendation.
+
+The same parameters can be set for a single run from the command line. These flags are never written to `config.json` or the session file:
+
+```bash
+clio --temperature 0.2 --top-p 0.9 --new
+clio --top-k 40 --min-p 0.05 --new
+clio --presence-penalty -0.5 --repetition-penalty 1.1 --new
+```
+
+The underscore spellings (`--top_p`, `--top_k`, `--min_p`, `--presence_penalty`, `--repetition_penalty`) are accepted too. What each parameter means depends on the provider: llama.cpp and OpenRouter accept all six; Anthropic accepts `temperature`, `top_p`, `top_k` (subject to its API version and model); Google accepts `temperature`, `topP`, `topK`, `presencePenalty`. Parameters a provider has no field for are dropped rather than sent.
 
 ### Capability Overrides
 
@@ -1116,9 +1129,12 @@ These send structured prompts to the AI:
 | `/api set thinking on\|off` | Show model reasoning output in UI |
 | `/api set thinking_effort low\|medium\|high\|xhigh\|max` | Set reasoning depth (xhigh/max require Anthropic 4.6+ adaptive) |
 | `/api set thinking_mode auto\|enabled\|disabled` | Set thinking mode (default: auto; auto=adaptive for Anthropic) |
-| `/api set temperature <value>` | Override sampling temperature |
-| `/api set top_p <value>` | Override top_p sampling |
-| `/api set top_k <value>` | Override top_k sampling |
+| `/api set temperature <value>` | Override sampling temperature (0-2) |
+| `/api set top_p <value>` | Override top_p sampling (0-1) |
+| `/api set top_k <value>` | Override top_k sampling (whole number, 0 = off) |
+| `/api set min_p <value>` | Override min_p sampling (0-1) |
+| `/api set presence_penalty <value>` | Override presence penalty (-2 to 2) |
+| `/api set repetition_penalty <value>` | Override repetition penalty (0+, 1.0 = off) |
 | `/api set max_iterations <value>` | Agent iteration limit (0 = unlimited) |
 | `/api models` | List available models |
 | `/api status` | Show current provider status |

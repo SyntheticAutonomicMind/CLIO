@@ -451,9 +451,12 @@ CLIO provides 35+ slash commands. Type `/help` in any session to see the full li
 | `/api set thinking on\|off` | Toggle reasoning display (UI visibility) |
 | `/api set thinking_effort low\|medium\|high\|xhigh\|max` | Set reasoning depth (default: medium) |
 | `/api set thinking_mode auto\|enabled\|disabled` | Thinking mode (default: auto; auto=adaptive for Anthropic) |
-| `/api set temperature <value>` | Override sampling temperature |
-| `/api set top_p <value>` | Override top_p sampling |
-| `/api set top_k <value>` | Override top_k sampling |
+| `/api set temperature <value>` | Override sampling temperature (0-2) |
+| `/api set top_p <value>` | Override top_p sampling (0-1) |
+| `/api set top_k <value>` | Override top_k sampling (integer, 0 = off) |
+| `/api set min_p <value>` | Override min_p sampling (0-1) |
+| `/api set presence_penalty <value>` | Override presence penalty (-2 to 2) |
+| `/api set repetition_penalty <value>` | Override repetition penalty (0+, 1.0 = off) |
 | `/api set context_window <value>` | Cap model's context window (e.g. `128k`, `256000`, `1M`) |
 | `/api set max_output <value>` | Cap max output tokens (e.g. `16k`) |
 | `/api set max_prompt <value>` | Cap max prompt tokens (e.g. `200k`) |
@@ -1846,6 +1849,9 @@ CLIO is designed to be configured **interactively** using slash commands:
 /api set temperature 1.0            # Override sampling temperature
 /api set top_p 0.95                 # Override top_p
 /api set top_k 40                   # Override top_k
+/api set min_p 0.05                 # Override min_p
+/api set presence_penalty 0.5       # Override presence penalty
+/api set repetition_penalty 1.1     # Override repetition penalty
 /api set temperature reset          # Revert to provider default
 
 /api set context_window 128k        # Cap DeepSeek's 1M context to 128k
@@ -1863,6 +1869,8 @@ Add `--session` to any `/api set` command to apply it to the current session onl
 /api set model gpt-4.1 --session      # Session-only override
 /api set provider llama.cpp --session  # Session-only override
 ```
+
+Sampling parameters (`temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `repetition_penalty`) can also be set for a single run with CLI flags. See the CLI Flags Reference for `--temperature`, `--top-p`, and the rest.
 
 ### Agent Iteration Limit
 
@@ -2347,6 +2355,12 @@ CLI flags provide one-shot session overrides for security, privacy, and audit sc
 | `--style <name>` | One-shot style override |
 | `--theme <name>` | One-shot theme override |
 | `--prompt <name>` | Override the active system prompt for this session |
+| `--temperature <n>` | Sampling temperature for this run only (0-2). Not written to config or session |
+| `--top-p <n>` | Top-p sampling for this run only (0-1). Not persisted |
+| `--top-k <n>` | Top-k sampling for this run only (whole number). Not persisted |
+| `--min-p <n>` | Min-p sampling for this run only (0-1). Not persisted |
+| `--presence-penalty <n>` | Presence penalty for this run only (-2 to 2). Not persisted |
+| `--repetition-penalty <n>` | Repetition penalty for this run only (0+, 1.0 = off). Not persisted |
 
 **`--no-system-skills` and `CLIO_SKIP_SYSTEM_SKILLS`** — When set, the `SkillManager` skips the `skills/` directory scan entirely. This is useful for:
 - Auditing which shipped instructions are influencing behavior

@@ -128,6 +128,20 @@ sub build_request {
         $payload->{generationConfig}{topP} = $options->{top_p};
     }
 
+    if (defined $options->{top_k}) {
+        $payload->{generationConfig}{topK} = $options->{top_k};
+    }
+
+    if (defined $options->{presence_penalty}) {
+        $payload->{generationConfig}{presencePenalty} = $options->{presence_penalty};
+    }
+
+    # Gemini generationConfig has no min_p / repetition_penalty equivalent.
+    for my $unsupported (qw(min_p repetition_penalty)) {
+        $self->debug("Ignoring $unsupported: Google generationConfig has no such parameter")
+            if defined $options->{$unsupported};
+    }
+
     # Extended thinking support.
     # Google's thinkingConfig takes a thinkingBudget (in tokens). -1 means
     # dynamic (the model decides), 0 disables thinking, positive integer sets

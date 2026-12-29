@@ -250,14 +250,21 @@ sub handle_set {
         }
         $self->display_system_message("Thinking mode set to '$mode'" . $self->_scope_tag($session_only));
     }
-    elsif ($setting =~ /^(temperature|top_p|top_k)$/) {
+    elsif ($setting =~ /^(temperature|top_p|top_k|min_p|presence_penalty|repetition_penalty)$/) {
         my $key = "sampling_$setting";
+
+        # An explicit /api set supersedes a CLI flag for the same parameter:
+        # the flag is a starting point, not a lock.
+        if ($self->{config} && $self->{config}->can('clear_transient')) {
+            $self->{config}->clear_transient($key);
+        }
+
         if (!defined $value || $value eq '' || $value =~ /^(reset|default|off)$/i) {
             # Clear override - revert to provider defaults. A true reset
             # must scrub stale per-model entries that would otherwise
             # shadow the cleared global value on the next load.
             if ($session_only) {
-                $self->_write_session_override($key, 0);
+                $self->_write_session_override($key, undef);
             } else {
                 $self->{config}->set($key, '');
                 $self->{config}->clear_model_scoped($key);
@@ -265,14 +272,27 @@ sub handle_set {
             }
             $self->display_system_message("$setting reset to provider default" . $self->_scope_tag($session_only));
         } else {
-            unless ($value =~ /^\d+(\.\d+)?$/) {
+            unless ($value =~ /^-?\d+(?:\.\d+)?$/) {
                 $self->display_error_message("Invalid $setting value: '$value' (must be a number)");
                 return;
             }
+            my $number = $value + 0;
+            if ($spec->{integer} && $number != int($number)) {
+                $self->display_error_message("Invalid $setting value: '$value' (must be a whole number)");
+                return;
+            }
+            if (defined $spec->{min} && $number < $spec->{min}) {
+                $self->display_error_message("Invalid $setting value: '$value' (minimum is $spec->{min})");
+                return;
+            }
+            if (defined $spec->{max} && $number > $spec->{max}) {
+                $self->display_error_message("Invalid $setting value: '$value' (maximum is $spec->{max})");
+                return;
+            }
             if ($session_only) {
-                $self->_write_session_override($key, $value + 0);
+                $self->_write_session_override($key, $number);
             } else {
-                $self->{config}->set($key, $value + 0);
+                $self->{config}->set($key, $number);
                 $self->{config}->save();
             }
             $self->display_system_message("$setting set to $value" . $self->_scope_tag($session_only));
@@ -323,7 +343,7 @@ sub _display_settable_settings {
         $self->writeline("  " . $self->colorize($group_label{$group} . ':', 'SYSTEM'), markdown => 0);
         for my $spec (@specs) {
             my $session = $spec->{session} ? '' : '  (global only)';
-            $self->writeline(sprintf("    %-16s %-28s %s%s",
+            $self->writeline(sprintf("    %-20s %-30s %s%s",
                 $spec->{name}, $spec->{usage}, $spec->{desc}, $session), markdown => 0);
         }
     }
@@ -2312,7 +2332,7 @@ sub _set_capability_cap {
 
     if (!defined $value || $value eq '' || $value =~ /^(reset|default|off|0)$/i) {
         if ($session_only) {
-            $self->_write_session_override($config_key, 0);
+            $self->_write_session_override($config_key, undef);
         } else {
             # A true cap reset must scrub stale per-model entries that
             # would otherwise shadow the cleared global value on the
@@ -2419,7 +2439,9 @@ cap and force handlers that share the api_config session namespace.
 
 Arguments:
     $config_key - The config key (e.g. 'cap_context_window', 'force_tools')
-    $value      - The override value (0 or '' to clear the override)
+    $value      - The override value; undef or '' clears the override.
+                  0 is a real value (temperature=0, presence_penalty=0)
+                  and is stored, not treated as a clear.
 
 =cut
 
@@ -2430,8 +2452,7 @@ sub _write_session_override {
     my $state = $self->{session}->state();
     $state->{api_config} ||= {};
 
-    # Treat 0 and '' as "clear the session override"
-    my $clearing = (!defined $value) || $value eq '' || $value == 0;
+    my $clearing = (!defined $value) || (!ref($value) && $value eq '');
     if ($clearing) {
         delete $state->{api_config}{$config_key};
     } else {
@@ -2461,7 +2482,7 @@ sub _set_capability_force {
     # the cleared global value on the next load.
     if ($normalized =~ /^(auto|reset|default|'')$/) {
         if ($session_only) {
-            $self->_write_session_override($config_key, 0);
+            $self->_write_session_override($config_key, undef);
         } else {
             $self->{config}->set($config_key, '');
             $self->{config}->clear_model_scoped($config_key);
@@ -2869,11 +2890,34 @@ sub display_config {
         $self->display_key_value("GitHub PAT", $display_pat, 16);
     }
 
-   # Show sampling overrides (only when set)
-    for my $param (qw(temperature top_p top_k)) {
-        my $val = $self->{config}->get("sampling_$param");
-        if (defined $val && $val ne '') {
-            $self->display_key_value(ucfirst($param), $val . " (override)", 16);
+   # Show sampling overrides (only when set). Priority matches what a
+    # request will actually use: CLI flag (this run) > session > saved.
+    my %sampling_labels = (
+        temperature        => 'Temperature',
+        top_p              => 'Top P',
+        top_k              => 'Top K',
+        min_p              => 'Min P',
+        presence_penalty   => 'Presence Penalty',
+        repetition_penalty => 'Repetition Penalty',
+    );
+    for my $param (qw(temperature top_p top_k min_p presence_penalty repetition_penalty)) {
+        my $key = "sampling_$param";
+        my ($val, $tag);
+        my $transient = $self->{config}->can('transient_value')
+            ? $self->{config}->transient_value($key)
+            : undef;
+        if (defined $transient) {
+            ($val, $tag) = ($transient, ' (this run)');
+        }
+        elsif (exists $ac->{$key} && defined $ac->{$key} && $ac->{$key} ne '') {
+            ($val, $tag) = ($ac->{$key}, ' (session)');
+        }
+        else {
+            my $saved = $self->{config}->get($key);
+            ($val, $tag) = ($saved, ' (override)') if defined $saved && $saved ne '';
+        }
+        if (defined $val) {
+            $self->display_key_value($sampling_labels{$param}, $val . $tag, 20);
         }
     }
 

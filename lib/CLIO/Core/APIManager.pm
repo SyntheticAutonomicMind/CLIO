@@ -90,6 +90,18 @@ use constant {
 # _build_payload. Add a key here when adding one to a tool_call elsewhere.
 our @INTERNAL_TOOL_CALL_KEYS = qw(_name_complete _emitted_name _display_name _parsed_args _dispatch_name _mangled_key);
 
+# Sampling parameters CLIO forwards. Wire names match the OpenAI-compatible
+# schema; provider-native modules map what they support (Anthropic: temperature,
+# top_p, top_k; Google: temperature, topP, topK, presencePenalty).
+our @SAMPLING_PARAMS = qw(
+    temperature
+    top_p
+    top_k
+    min_p
+    presence_penalty
+    repetition_penalty
+);
+
 # No external dependencies, only core Perl
 
 # Create an HTTP client with proxy config from CLIO config
@@ -959,6 +971,61 @@ sub session_config_value {
     return undef if !ref($value) && $value eq '';
 
     return $value;
+}
+
+=head2 _resolved_sampling_params($opts)
+
+Effective sampling values for the next request, one hash entry per
+parameter that has a value. Priority, highest first:
+
+    caller opts   ($opts->{$param}, e.g. a classifier forcing temperature=0)
+    CLI flag      (run-only Config transient override, e.g. --temperature)
+    session       (/api set ... --session, state->{api_config}{sampling_*})
+    config        (saved /api set sampling_* in config.json)
+    (provider sampling_defaults are applied by the caller of this helper)
+
+Zero is a valid value for every parameter (temperature=0, presence_penalty=0),
+so defined-ness - not truthiness - decides whether an override exists.
+
+Arguments: $opts (hashref, optional)
+Returns: hashref of param => value
+
+=cut
+
+sub _resolved_sampling_params {
+    my ($self, $opts) = @_;
+
+    my %resolved;
+    for my $param (@SAMPLING_PARAMS) {
+        if ($opts && ref($opts) eq 'HASH' && defined $opts->{$param}) {
+            $resolved{$param} = $opts->{$param};
+            next;
+        }
+
+        if ($self->{config} && $self->{config}->can('transient_value')) {
+            my $transient = $self->{config}->transient_value("sampling_$param");
+            if (defined $transient) {
+                $resolved{$param} = $transient;
+                next;
+            }
+        }
+
+        my $session = $self->session_config_value("sampling_$param");
+        if (defined $session) {
+            $resolved{$param} = $session;
+            next;
+        }
+
+        if ($self->{config}) {
+            my $saved = $self->{config}->get("sampling_$param");
+            if (defined $saved && $saved ne '') {
+                $resolved{$param} = $saved;
+                next;
+            }
+        }
+    }
+
+    return \%resolved;
 }
 
 =head2 _effective_provider
@@ -1838,24 +1905,23 @@ sub adapt_request_for_endpoint {
 
     # Sampling parameter priority (highest to lowest):
     #   1. Caller opts (already in $payload from _build_payload)
-    #   2. User /api set sampling_temperature|top_p|top_k config
-    #   3. Provider endpoint sampling_defaults (registry-recommended values)
-    # User config must run BEFORE provider defaults so the
+    #   2. CLI flag (run-only transient override)
+    #   3. /api set sampling_* --session (session state api_config)
+    #   4. User /api set sampling_* config (saved)
+    #   5. Provider endpoint sampling_defaults (registry-recommended values)
+    # User values must run BEFORE provider defaults so the
     # `next if exists $payload->{$param}` skip doesn't drop user values
     # that the provider default would otherwise have filled in.
-    if ($self->{config}) {
-        for my $param (qw(temperature top_p top_k)) {
-            my $val = $self->{config}->get("sampling_$param");
-            next unless defined $val && $val ne '';
-            next if exists $payload->{$param};  # caller opts win
-            $payload->{$param} = $val + 0;
-        }
+    my $sampling = $self->_resolved_sampling_params();
+    for my $param (sort keys %$sampling) {
+        next if exists $payload->{$param};  # caller opts win
+        $payload->{$param} = $sampling->{$param};
     }
 
     # Provider-recommended sampling defaults fill in any param the caller
-    # and user config both left unset.
+    # and user values both left unset.
     if (my $sd = $endpoint_config->{sampling_defaults}) {
-        for my $param (qw(temperature top_p top_k)) {
+        for my $param (@SAMPLING_PARAMS) {
             next unless defined $sd->{$param};
             next if exists $payload->{$param};
             $payload->{$param} = $sd->{$param};
@@ -3667,8 +3733,9 @@ sub _build_payload {
     # Only include sampling parameters when explicitly set. Letting the
     # provider (or the user via sampling_* config) decide avoids sending
     # unsolicited defaults like temperature=0.2 to APIs that reject them.
-    $payload->{temperature} = $opts{temperature} if defined $opts{temperature};
-    $payload->{top_p}       = $opts{top_p}       if defined $opts{top_p};
+    for my $param (@SAMPLING_PARAMS) {
+        $payload->{$param} = $opts{$param} if defined $opts{$param};
+    }
     
     # Add stream flag if streaming
     if ($stream) {
@@ -7218,15 +7285,18 @@ sub _send_native_streaming {
     # Build the request using the native provider
     # Use get_current_model() for full model ID with prefix (required by native providers like NVIDIA)
     my $full_model = $self->get_current_model();
-    # Only pass temperature when explicitly set; native providers already
-    # gate on `defined $options->{temperature}` and will omit it otherwise.
+    # Effective sampling values (caller opts > CLI flag > session > config).
+    # Resolved once for the initial request and the self-correcting retry.
+    # Native providers gate on defined-ness and drop what they cannot map.
+    my $sampling = $self->_resolved_sampling_params(\%opts);
+
     my $budget_limit = $self->_compute_budget_aware_max_output_tokens($messages);
     my %build_opts = (
         model => $full_model,
         max_tokens => $opts{max_tokens} // $budget_limit,
         ($thinking_opt ? (thinking => $thinking_opt) : ()),
+        %$sampling,
     );
-    $build_opts{temperature} = $opts{temperature} if defined $opts{temperature};
     my $request = $provider->build_request($messages, $tools, \%build_opts);
 
     # A native provider reports credential failures separately from HTTP
@@ -7672,8 +7742,8 @@ sub _send_native_streaming {
                     model      => $full_model,
                     max_tokens => $opts{max_tokens} // $budget_limit_retry,
                     thinking   => $thinking_opt_corrected,
+                    %$sampling,
                 );
-                $build_opts_retry{temperature} = $opts{temperature} if defined $opts{temperature};
                 my $request_retry = $provider->build_request($messages, $tools, \%build_opts_retry);
 
                 # Track second attempt metrics
