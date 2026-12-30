@@ -2843,7 +2843,7 @@ Delegates to CLIO::Core::API::MessageValidator.
 =cut
 
 sub validate_and_truncate_messages {
-    my ($self, $messages, $model, $tools) = @_;
+    my ($self, $messages, $model, $tools, %opts) = @_;
     
     $model ||= $self->get_current_model();
     my $caps = $self->get_model_capabilities($model);
@@ -2862,22 +2862,46 @@ sub validate_and_truncate_messages {
     }
     $self->{_request_tool_chars} = $tool_chars;
 
+    # Trim inputs carried from the caller so a trim here compresses with the
+    # same state the orchestrator's trim would: the active task, the active
+    # todos, the unresolved items and the relevant LTM entries. Without them
+    # this path built a thread summary whose "Current task:" line was empty.
+    my $trim_context = (ref($opts{trim_context}) eq 'HASH') ? $opts{trim_context} : {};
+
     # Budget record for this request. validate_and_truncate fills it in
     # place, so the numbers reported by /context and the diagnostics are
     # the ones that were actually enforced here.
-    my $plan = {};
-    my $result = validate_and_truncate(
-        messages           => $messages,
-        model_capabilities => $caps,
-        tools              => $tools,
-        token_ratio        => $self->{learned_token_ratio},
-        config             => $self->{config},
-        api_base           => $self->_effective_api_base(),
-        debug              => $self->{debug},
-        model              => $model,
-        active_task        => $self->{_active_task_for_trim} // '',
-        context_plan       => $plan,
-    );
+    my $plan = (ref($opts{context_plan}) eq 'HASH') ? $opts{context_plan} : {};
+
+    my $result;
+    if ($opts{already_validated} && %$plan) {
+        # The caller already ran validate_and_truncate on this exact array
+        # (the orchestrator trims before every API call, and alternation left
+        # the array unchanged). Re-running it here was a second full token
+        # estimate of the same bytes; the plan the caller enforced is reused.
+        $result = $messages;
+        log_debug('APIManager',
+            "validate_and_truncate_messages: reusing caller-validated plan ("
+            . scalar(@$result) . " messages, estimate "
+            . ($plan->{estimated_after} // '?') . ")");
+    } else {
+        $result = validate_and_truncate(
+            messages           => $messages,
+            model_capabilities => $caps,
+            tools              => $tools,
+            token_ratio        => $self->{learned_token_ratio},
+            config             => $self->{config},
+            api_base           => $self->_effective_api_base(),
+            debug              => $self->{debug},
+            model              => $model,
+            active_task        => $trim_context->{active_task}
+                               // $self->{_active_task_for_trim} // '',
+            active_todos       => $trim_context->{active_todos} || [],
+            unresolved         => $trim_context->{unresolved}   || [],
+            ltm_entries        => $trim_context->{ltm_entries}  || [],
+            context_plan       => $plan,
+        );
+    }
 
     $plan->{tool_chars} = $tool_chars;
 
@@ -3667,6 +3691,27 @@ sub _build_payload {
     # arrays) are copied too; string values are immutable and need no copy.
     my @cloned_messages;
     if ($messages && ref($messages) eq 'ARRAY') {
+        # Reasoning echo policy, decided once for the request.
+        #
+        # reasoning_details carries continuity material for the reasoning
+        # models that need it: signed blocks (Anthropic/Google through an
+        # OpenAI-compatible gateway) and encrypted payloads are the model's
+        # own state and must be echoed back verbatim, or tool-call
+        # continuity breaks.
+        #
+        # A plain text block ({"type":"reasoning.text","text":"..."}) is
+        # not that. It is the model's private thinking for a call that
+        # already happened, it carries no signature, and echoing it bills
+        # it as prompt tokens on every request. Measured: 54,338 tokens of
+        # a 160,280-token prompt estimate (34%) in one session, 219,386
+        # characters in a single request, 7.3M characters persisted in the
+        # session file.
+        #
+        # Providers that require interleaved reasoning inside a tool loop
+        # (MiniMax M2/M3) keep the plain text blocks; for everything else
+        # only continuity-carrying blocks stay.
+        my $echo_text_reasoning = ($endpoint_config && $endpoint_config->{minimax}) ? 1 : 0;
+        my ($reasoning_blocks_dropped, $reasoning_blocks_kept) = (0, 0);
         for my $msg (@$messages) {
             next unless ref($msg) eq 'HASH';
             my $clone = { %$msg };
@@ -3712,15 +3757,42 @@ sub _build_payload {
             # messages loaded from disk, not the ones added during the
             # turn.
             #
-            # reasoning_details is left alone: for Anthropic and Google
-            # models reached through an OpenAI-compatible gateway it also
-            # carries the signed reasoning blocks that tool-call continuity
-            # depends on.
+            # reasoning_details holds the same thinking in block form; see
+            # the echo policy above for which blocks survive.
             if (($clone->{role} // '') eq 'assistant') {
                 delete $clone->{reasoning_content};
+
+                if (ref($clone->{reasoning_details}) eq 'ARRAY' && @{$clone->{reasoning_details}}) {
+                    my @kept;
+                    for my $block (@{$clone->{reasoning_details}}) {
+                        next unless ref($block) eq 'HASH';
+                        my $load_bearing = $echo_text_reasoning
+                            || (defined $block->{signature}         && length $block->{signature})
+                            || (defined $block->{data}              && length $block->{data})
+                            || (defined $block->{encrypted_content} && length $block->{encrypted_content});
+                        if ($load_bearing) {
+                            push @kept, $block;
+                            $reasoning_blocks_kept++;
+                        } else {
+                            $reasoning_blocks_dropped++;
+                        }
+                    }
+                    if (@kept) {
+                        $clone->{reasoning_details} = \@kept;
+                    } else {
+                        delete $clone->{reasoning_details};
+                    }
+                }
             }
 
             push @cloned_messages, $clone;
+        }
+
+        if ($reasoning_blocks_dropped || $reasoning_blocks_kept) {
+            log_debug('APIManager', 'reasoning_details: kept '
+                . $reasoning_blocks_kept . ' continuity block(s), dropped '
+                . $reasoning_blocks_dropped . ' text block(s)'
+                . ($echo_text_reasoning ? ' (provider requires interleaved reasoning)' : ''));
         }
     }
 
@@ -4226,10 +4298,18 @@ sub _prepare_api_request {
         }};
     }
 
-    # Validate and truncate messages against model token limits
+    # Validate and truncate messages against model token limits. The
+    # orchestrator has already validated this array; when alternation left
+    # the message count unchanged the caller's plan is reused instead of
+    # re-estimating the same bytes (see validate_and_truncate_messages).
     my $full_model_for_caps = $self->get_current_model();
     my $pre_trim_count = scalar(@$messages);
-    $messages = $self->validate_and_truncate_messages($messages, $full_model_for_caps, $opts{tools});
+    $messages = $self->validate_and_truncate_messages(
+        $messages, $full_model_for_caps, $opts{tools},
+        already_validated => $opts{already_validated},
+        context_plan      => $opts{context_plan},
+        trim_context      => $opts{trim_context},
+    );
 
     # Store trimmed messages for orchestrator sync
     my $post_trim_count = scalar(@$messages);

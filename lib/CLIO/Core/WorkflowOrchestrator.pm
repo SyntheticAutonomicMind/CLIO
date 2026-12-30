@@ -801,11 +801,17 @@ sub process_input {
         # we trim before the API call instead of getting a 400 back.
         # validate_and_truncate pins the system prompt, first user message,
         # and last user message — it will not remove the current user input.
+        my $pre_api_plan = {};
+        my $trim_inputs = {
+            active_task  => $self->{_active_task_for_trim} // '',
+            active_todos => ($self->{_current_projection} ? $self->{_current_projection}{active_todos} : undef) || [],
+            unresolved   => ($self->{_current_projection} ? $self->{_current_projection}{unresolved} : undef) || [],
+            ltm_entries  => ($self->{_current_projection} ? $self->{_current_projection}{relevant_memory} : undef) || [],
+        };
         if ($self->{api_manager}) {
             my $pre_count = scalar(@messages);
             my $model = $self->{api_manager}->get_current_model();
             my $caps = $self->{api_manager}->get_model_capabilities($model);
-            my $pre_api_plan = {};
             my $trimmed = validate_and_truncate(
                 messages           => \@messages,
                 model_capabilities => $caps,
@@ -815,10 +821,10 @@ sub process_input {
                 api_base           => $self->{api_manager}{api_base},
                 debug              => $self->{debug},
                 model              => $model,
-                active_task        => $self->{_active_task_for_trim} // '',
-                active_todos       => ($self->{_current_projection} ? $self->{_current_projection}{active_todos} : undef) || [],
-                unresolved         => ($self->{_current_projection} ? $self->{_current_projection}{unresolved} : undef) || [],
-                ltm_entries        => ($self->{_current_projection} ? $self->{_current_projection}{relevant_memory} : undef) || [],
+                active_task        => $trim_inputs->{active_task},
+                active_todos       => $trim_inputs->{active_todos},
+                unresolved         => $trim_inputs->{unresolved},
+                ltm_entries        => $trim_inputs->{ltm_entries},
                 context_plan       => $pre_api_plan,
             );
             $self->{_pre_api_trim_plan} = ($pre_api_plan->{trimmed} ? $pre_api_plan : undef);
@@ -949,6 +955,16 @@ sub process_input {
                 on_thinking => $on_thinking,
                 reduce_thinking => $reduce_thinking,
                 max_output_tokens_override => $max_output_tokens_override,
+                # The array was validated above with this plan. Alternation
+                # rebuilds the messages; when it neither merged nor inserted
+                # (same count) the APIManager can reuse the plan instead of
+                # running the same token estimate a second time. The trim
+                # inputs travel with it so a trim inside the API manager
+                # compresses with the same task/todos/unresolved/LTM state.
+                already_validated => ($pre_api_plan && %$pre_api_plan
+                                      && scalar(@$alternated_messages) == scalar(@messages)) ? 1 : 0,
+                context_plan      => $pre_api_plan,
+                trim_context      => $trim_inputs,
             );
         };
         

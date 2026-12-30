@@ -227,21 +227,6 @@ sub build_projection {
     my ($anchor_turn, $recent_turns, $dropped_turns) =
         _select_turns($turns, $session, $history, $active_task, $budget);
 
-    # What the kept window will cost, so the compressed tail is sized
-    # against the budget that is actually free rather than a fixed fraction
-    # of the whole prompt budget. Without this a recent window that stops
-    # well below the watermark leaves its unused budget unspent while a
-    # large dropped archive compresses into a fraction of what it replaced.
-    my @kept_flattened;
-    push @kept_flattened, @$_ for grep { ref($_) eq 'ARRAY' } @$recent_turns;
-    my $kept_estimate = estimate_messages_tokens(\@kept_flattened);
-
-    # Build the compressed tail if any turns were dropped
-    my $compressed_tail = _build_compressed_tail(
-        $dropped_turns, $active_task, $context_window, $active_todos,
-        $unresolved, $ltm, $prompt_budget, $committed_tokens, $kept_estimate,
-    );
-
     my @deduped_recent = @$recent_turns;
 
     # Cross-turn dedup: collapses two adjacent pure-tool turns that
@@ -275,23 +260,33 @@ sub build_projection {
         : undef;
 
     my $anchor_list = ref($anchor_collapsed) eq 'ARRAY' ? $anchor_collapsed : [];
-    my @all_messages;
-    push @all_messages, @$anchor_list;
-    # @collapsed_recent holds one arrayref per turn. Flatten it: pushing
-    # the turn arrayrefs made every message invisible to the estimator
-    # (which skips non-hash entries), so token_estimate was always just
-    # the priming overhead.
-    push @all_messages, map { @$_ } @collapsed_recent;
-    my $token_estimate = estimate_messages_tokens(\@all_messages);
 
-    # Selection record: what the projection kept and what it archived.
-    # Without this, a turn-window change is invisible in the session —
-    # the only symptom is a smaller prompt on the next request.
+    # What the kept window will cost, so the compressed tail is sized
+    # against the budget that is actually free rather than a fixed fraction
+    # of the whole prompt budget. Without this a recent window that stops
+    # well below the watermark leaves its unused budget unspent while a
+    # large dropped archive compresses into a fraction of what it replaced.
+    #
+    # Measured AFTER the two repeat collapses above. They can remove the
+    # bulk of a long tool loop (hundreds of messages in one turn), so the
+    # pre-collapse cost of the window is not the cost the request pays:
+    # sizing the tail against the pre-collapse figure made a window the
+    # collapse had already shrunk look like it filled the budget, and the
+    # tail fell back to the floor.
+    my @kept_flattened;
+    push @kept_flattened, @$anchor_list if @$anchor_list;
+    push @kept_flattened, map { @$_ } @collapsed_recent;
+    my $kept_estimate = estimate_messages_tokens(\@kept_flattened);
+
+    # Cost of the archived turns, measured once: the tail cap sizes against
+    # it and the selection record reports it.
+    my @dropped_messages_flat;
     my ($dropped_messages, $dropped_chars) = (0, 0);
     for my $turn (@$dropped_turns) {
         next unless ref($turn) eq 'ARRAY';
         for my $msg (@$turn) {
             next unless ref($msg) eq 'HASH';
+            push @dropped_messages_flat, $msg;
             $dropped_messages++;
             $dropped_chars += message_character_count($msg->{content});
             if (ref($msg->{tool_calls}) eq 'ARRAY') {
@@ -303,12 +298,24 @@ sub build_projection {
             }
         }
     }
-    my @dropped_messages_flat;
-    for my $turn (@$dropped_turns) {
-        push @dropped_messages_flat, grep { ref($_) eq 'HASH' } @$turn
-            if ref($turn) eq 'ARRAY';
-    }
+    my $dropped_estimate = estimate_messages_tokens(\@dropped_messages_flat);
 
+    # Build the compressed tail if any turns were dropped
+    my $compressed_tail = _build_compressed_tail(
+        $dropped_turns, $active_task, $context_window, $active_todos,
+        $unresolved, $ltm, $prompt_budget, $committed_tokens, $kept_estimate,
+        $dropped_estimate,
+    );
+
+    # The kept window is the array whose cost was measured above
+    # (kept_flattened: anchor + every collapsed recent turn, flattened -
+    # pushing the turn arrayrefs themselves would be invisible to the
+    # estimator, which skips non-hash entries).
+    my $token_estimate = $kept_estimate;
+
+    # Selection record: what the projection kept and what it archived.
+    # Without this, a turn-window change is invisible in the session —
+    # the only symptom is a smaller prompt on the next request.
     my $recent_message_count = 0;
     $recent_message_count += scalar(@$_) for @collapsed_recent;
 
@@ -324,7 +331,7 @@ sub build_projection {
         dropped_turns        => scalar(@$dropped_turns),
         dropped_messages     => $dropped_messages,
         dropped_chars        => $dropped_chars,
-        dropped_estimate     => estimate_messages_tokens(\@dropped_messages_flat),
+        dropped_estimate     => $dropped_estimate,
         compressed_tail_chars => length($compressed_tail // ''),
         kept_estimate        => $token_estimate,
     };
@@ -1266,12 +1273,136 @@ sub _select_turns {
         @dropped = @{$turns}[0 .. ($start_idx - 1)];
     }
 
+    # Budget-aware floor.
+    #
+    # $RECENT_MIN_TURNS is a floor in turns, and a turn is not a unit of
+    # budget: an agentic turn is hundreds of messages. Measured on one
+    # session, the 2-turn floor produced a 568-message window costing
+    # 173,652 tokens against 168,316 available, and an earlier snapshot of
+    # the same session had 735 messages / 358,204 tokens - 2.1x the budget.
+    # A window that is over budget before a single message of the current
+    # turn is added cannot do its job: the validator trims it straight back
+    # down on the first iteration of every turn, re-compressing the same
+    # material each time.
+    #
+    # When the floor is what kept the window over the low watermark, cut
+    # the oldest kept turn instead: drop whole message units from its front
+    # (an assistant tool_call together with its tool results, or a single
+    # message) until the window fits, moving what was cut into the dropped
+    # set so the compressed tail summarizes it. The newest turn stays
+    # whole - it is the work in progress.
+    my $prompt_budget = $budget->{prompt_budget};
+    my $reserved      = $budget->{reserved} // 0;
+    if (defined $prompt_budget && $prompt_budget > 0) {
+        my $available = $prompt_budget - $reserved;
+        if ($available >= 200 && @recent > 1) {
+            my $low = int($available * $RECENT_LOW_FRACTION);
+            my $cost = 0;
+            $cost += estimate_messages_tokens($_) for @recent;
+            if ($cost > $low) {
+                my @kept = @recent;
+                my $cut_applied = 0;
+                while ($cost > $low && @kept > 1) {
+                    my $excess    = $cost - $low;
+                    my $oldest    = $kept[0];
+                    my $turn_cost = estimate_messages_tokens($oldest);
+                    if ($turn_cost <= $excess) {
+                        # The oldest turn fits inside the excess: drop it whole.
+                        shift @kept;
+                        push @dropped, $oldest;
+                        $cost -= $turn_cost;
+                        $cut_applied = 1;
+                        next;
+                    }
+                    my ($cut, $remain) = _cut_turn_front($oldest, $excess);
+                    if (@$cut) {
+                        push @dropped, $cut;
+                        $kept[0] = $remain;
+                        $cost -= estimate_messages_tokens($cut);
+                        $cut_applied = 1;
+                    } else {
+                        # One unit left: nothing to cut without dropping the
+                        # turn's last exchange, so drop the turn whole.
+                        shift @kept;
+                        push @dropped, $oldest;
+                        $cost -= $turn_cost;
+                        $cut_applied = 1;
+                    }
+                }
+                if ($cut_applied) {
+                    log_debug('ContextBuilder', sprintf(
+                        'recent window: budget floor cut %d -> %d turns (%d of %d available tokens, low=%d)',
+                        scalar(@recent), scalar(@kept), int($cost), int($available), $low));
+                    @recent = @kept;
+                    # Keep the start fixed for the next turn: the cut moved it.
+                    _remember_window_start($session, $total_turns - scalar(@recent));
+                }
+            }
+        }
+    }
+
     # An unanswered user turn inside the recent window stays there. It is
     # the user's own statement and belongs in the conversation; the
     # compressed summary is the wrong place for it, because a summary
     # reads as background rather than as an instruction.
 
     return (undef, \@recent, \@dropped);
+}
+
+# Split a turn into atomic message units: an assistant message carrying
+# tool_calls together with the tool results that follow it, or a single
+# message otherwise. A tool_call is never separated from its result.
+# Returns an arrayref of arrayrefs of messages.
+sub _split_turn_units {
+    my ($turn) = @_;
+    my @units;
+    my $i = 0;
+    my $n = scalar(@$turn);
+    while ($i < $n) {
+        my $end = $i;
+        my $msg = $turn->[$i];
+        if (ref($msg) eq 'HASH'
+            && ($msg->{role} // '') eq 'assistant'
+            && ref($msg->{tool_calls}) eq 'ARRAY'
+            && @{$msg->{tool_calls}}) {
+            while ($end + 1 < $n
+                   && ref($turn->[$end + 1]) eq 'HASH'
+                   && ($turn->[$end + 1]{role} // '') eq 'tool') {
+                $end++;
+            }
+        }
+        push @units, [ @{$turn}[$i .. $end] ];
+        $i = $end + 1;
+    }
+    return \@units;
+}
+
+# Remove whole message units from the front of a turn until at least
+# $excess estimated tokens are gone, never removing the last unit (the
+# exchange the turn ended on). Returns (cut_messages, remaining_messages);
+# cut_messages is empty when the turn cannot be shrunk.
+sub _cut_turn_front {
+    my ($turn, $excess) = @_;
+    return ([], $turn)
+        unless ref($turn) eq 'ARRAY' && @$turn > 1
+            && defined $excess && $excess > 0;
+
+    my $units = _split_turn_units($turn);
+    return ([], $turn) if @$units < 2;
+
+    my @cut;
+    my $removed = 0;
+    my $u = 0;
+    while ($u < $#$units && $removed < $excess) {
+        push @cut, @{ $units->[$u] };
+        $removed += estimate_messages_tokens($units->[$u]);
+        $u++;
+    }
+    return ([], $turn) unless @cut;
+
+    my @remaining;
+    push @remaining, @{ $units->[$_] } for $u .. $#$units;
+    return (\@cut, \@remaining);
 }
 
 # A turn counts as answered when the assistant or a tool replied to it.
@@ -1314,18 +1445,22 @@ Returns '' when there are no dropped turns.
 =cut
 
 sub _build_compressed_tail {
-    my ($dropped_turns, $active_task, $context_window, $active_todos, $unresolved, $ltm, $prompt_budget, $reserved_tokens, $kept_estimate) = @_;
+    my ($dropped_turns, $active_task, $context_window, $active_todos, $unresolved, $ltm, $prompt_budget, $reserved_tokens, $kept_estimate, $dropped_estimate) = @_;
 
     return '' unless $dropped_turns && @$dropped_turns;
 
     # Cap for the compressed tail. Proportional to how much it replaces,
-    # bounded by the caller's budget.
-    my @dropped_messages;
-    for my $turn (@$dropped_turns) {
-        push @dropped_messages, grep { ref($_) eq 'HASH' } @$turn
-            if ref($turn) eq 'ARRAY';
+    # bounded by the caller's budget. The cost of the dropped turns is
+    # passed in by build_projection (which has to report the same number);
+    # callers without it get it measured here.
+    if (!defined $dropped_estimate) {
+        my @dropped_messages;
+        for my $turn (@$dropped_turns) {
+            push @dropped_messages, grep { ref($_) eq 'HASH' } @$turn
+                if ref($turn) eq 'ARRAY';
+        }
+        $dropped_estimate = estimate_messages_tokens(\@dropped_messages);
     }
-    my $dropped_estimate = estimate_messages_tokens(\@dropped_messages);
     my $OVERALL_CAP = _compute_compressed_tail_cap(
         $context_window, $dropped_estimate, $prompt_budget,
         $reserved_tokens, $kept_estimate,
@@ -1397,18 +1532,48 @@ sub _build_compressed_tail {
 # Uses truncated content to keep the key short.
 sub _compressed_tail_sig {
     my ($dropped_turns, $active_task, $cap) = @_;
-    my $sig = 't' . scalar(@$dropped_turns) . ':c' . ($cap // 0) . ':';
+
+    # A digest of what the compressor will actually see.
+    #
+    # The key used to be the message counts plus the first 40 characters of
+    # each message's content. Two different dropped sets with the same
+    # lengths and a shared 40-character prefix (a repeated instruction
+    # opener, an empty content string on every tool-call message) produced
+    # the same key, and the cached summary of the first was returned for
+    # the second. The tool_calls were not in the key at all, so a dropped
+    # set that differed only in its arguments and results collided too.
+    #
+    # Hashing the full content and every tool call's name/arguments makes
+    # the key as specific as the input. SHA-256 over a 5MB archive is
+    # ~10ms, less than the estimate pass the same projection already pays.
+    my $sha = Digest::SHA->new(256);
+    $sha->add('t' . scalar(@$dropped_turns) . ':c' . ($cap // 0) . ':');
     for my $turn (@$dropped_turns) {
         next unless ref($turn) eq 'ARRAY';
-        $sig .= scalar(@$turn) . '|' if @$turn;
+        $sha->add('T' . scalar(@$turn) . '|');
         for my $msg (@$turn) {
             next unless ref($msg) eq 'HASH';
-            $sig .= substr($msg->{content} // '', 0, 40);
+            my $content = $msg->{content};
+            $content = '' unless defined $content && !ref($content);
+            $sha->add(($msg->{role} // '') . ':' . length($content) . ':');
+            # Digest::SHA works on bytes: a string with characters above
+            # 255 croaks ("Wide character in subroutine entry"), and the
+            # session text is UTF-8.
+            $sha->add(encode_utf8($content));
+            $sha->add("\x00");
+            if (ref($msg->{tool_calls}) eq 'ARRAY') {
+                for my $call (@{$msg->{tool_calls}}) {
+                    next unless ref($call) eq 'HASH';
+                    my $fn = $call->{function};
+                    $fn = {} unless ref($fn) eq 'HASH';
+                    $sha->add(encode_utf8(($fn->{name} // '') . "\x00"
+                            . ($fn->{arguments} // '') . "\x01"));
+                }
+            }
         }
-        $sig .= ',';
     }
-    $sig .= ':' . substr($active_task // '', 0, 40);
-    return $sig;
+    $sha->add(encode_utf8(':' . ($active_task // '')));
+    return $sha->hexdigest;
 }
 
 # Compute the character cap for the compressed tail.

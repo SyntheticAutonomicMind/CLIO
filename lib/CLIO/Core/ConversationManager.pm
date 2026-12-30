@@ -553,6 +553,13 @@ sub enforce_message_alternation {
     my $accumulated_tool_call_id = undef;
     my $accumulated_reasoning_details = undef;  # MiniMax interleaved thinking
     my $accumulated_reasoning_content = undef;  # DeepSeek reasoning_content
+    # Native-provider reasoning state. Anthropic's thinking blocks carry the
+    # signature the API requires on the next turn, and the Responses API
+    # carries encrypted_content that lets the model resume its reasoning.
+    # Rebuilding a message without these fields silently broke both, so the
+    # flush below copies them through like the rest of the message.
+    my $accumulated_reasoning_blocks = [];
+    my $accumulated_responses_reasoning_items = [];
 
     for my $msg (@$messages) {
         my $role = $msg->{role};
@@ -612,6 +619,12 @@ sub enforce_message_alternation {
                 push @$accumulated_tool_calls, @{$msg->{tool_calls}};
             }
             $accumulated_reasoning_content = $msg->{reasoning_content} if $msg->{reasoning_content};
+            if (ref($msg->{reasoning_blocks}) eq 'ARRAY') {
+                push @$accumulated_reasoning_blocks, @{$msg->{reasoning_blocks}};
+            }
+            if (ref($msg->{responses_reasoning_items}) eq 'ARRAY') {
+                push @$accumulated_responses_reasoning_items, @{$msg->{responses_reasoning_items}};
+            }
 
             log_debug('ConversationManager', "Merged consecutive $role message" . ($drop_this_content ? ' (dropped empty content)' : ''));
         } else {
@@ -638,6 +651,12 @@ sub enforce_message_alternation {
                     $flushed->{reasoning_content} = $accumulated_reasoning_content;
                 } elsif ($accumulated_reasoning_details) {
                     $flushed->{reasoning_content} = $accumulated_reasoning_details->[0]->{text};
+                }
+                if (@$accumulated_reasoning_blocks) {
+                    $flushed->{reasoning_blocks} = [ @$accumulated_reasoning_blocks ];
+                }
+                if (@$accumulated_responses_reasoning_items) {
+                    $flushed->{responses_reasoning_items} = [ @$accumulated_responses_reasoning_items ];
                 }
 
                 push @alternating, $flushed;
@@ -682,6 +701,10 @@ sub enforce_message_alternation {
             $accumulated_tool_call_id = $msg->{tool_call_id};
             $accumulated_reasoning_details = $msg->{reasoning_details};
             $accumulated_reasoning_content = $msg->{reasoning_content};
+            $accumulated_reasoning_blocks = ref($msg->{reasoning_blocks}) eq 'ARRAY'
+                ? [ @{$msg->{reasoning_blocks}} ] : [];
+            $accumulated_responses_reasoning_items = ref($msg->{responses_reasoning_items}) eq 'ARRAY'
+                ? [ @{$msg->{responses_reasoning_items}} ] : [];
         }
     }
 
@@ -707,6 +730,12 @@ sub enforce_message_alternation {
             $flushed->{reasoning_content} = $accumulated_reasoning_content;
         } elsif ($accumulated_reasoning_details) {
             $flushed->{reasoning_content} = $accumulated_reasoning_details->[0]->{text};
+        }
+        if (@$accumulated_reasoning_blocks) {
+            $flushed->{reasoning_blocks} = [ @$accumulated_reasoning_blocks ];
+        }
+        if (@$accumulated_responses_reasoning_items) {
+            $flushed->{responses_reasoning_items} = [ @$accumulated_responses_reasoning_items ];
         }
 
         push @alternating, $flushed;

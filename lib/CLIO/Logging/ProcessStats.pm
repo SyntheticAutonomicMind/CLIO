@@ -14,6 +14,9 @@ use POSIX qw(strftime);
 use Time::HiRes qw(time);
 use CLIO::Core::Logger qw(log_debug);
 
+# Seconds a snapshot is reused before a fresh reading is taken.
+our $SNAPSHOT_TTL = 2;
+
 =head1 NAME
 
 CLIO::Logging::ProcessStats - Lightweight process memory and resource tracking
@@ -167,6 +170,16 @@ Returns: Hashref with rss_kb, vsz_kb, rss_mb, vsz_mb, or undef on failure.
 sub snapshot {
     my ($self) = @_;
 
+    # Reuse a recent snapshot for a couple of seconds. On macOS the read is
+    # a ps(1) fork+exec - measured 5.3ms - and capture() runs twice per
+    # iteration (iteration_start and after_tools). A memory reading moves
+    # slowly; paying two forks per iteration for it put ~10ms on the
+    # critical path of every tool round.
+    my $now = time();
+    if ($self->{_snapshot} && ($now - ($self->{_snapshot_at} // 0)) < $SNAPSHOT_TTL) {
+        return { %{ $self->{_snapshot} } };
+    }
+
     my ($rss_kb, $vsz_kb);
 
     if ($self->{_use_proc}) {
@@ -181,12 +194,15 @@ sub snapshot {
 
     return undef unless defined $rss_kb;
 
-    return {
+    my $snap = {
         rss_kb => $rss_kb,
         vsz_kb => $vsz_kb,
         rss_mb => sprintf("%.1f", $rss_kb / 1024),
         vsz_mb => sprintf("%.1f", $vsz_kb / 1024),
     };
+    $self->{_snapshot}    = { %$snap };
+    $self->{_snapshot_at} = $now;
+    return $snap;
 }
 
 =head2 summary

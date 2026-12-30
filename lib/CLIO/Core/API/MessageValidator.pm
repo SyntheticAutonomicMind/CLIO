@@ -446,15 +446,16 @@ sub _role_based_tail_walk {
     # exhausted. Pair tool_result with its assistant tool_call so we
     # never strand either.
     #
-    # @kept_indices stays in ASCENDING order throughout the walk.
-    # Each iteration either splices (for tool_pair call_idx, which is
-    # older than the current index) or unshifts (for the current
-    # index, which is older than everything already in @kept). Both
-    # operations preserve ascending order. Without this discipline,
-    # duplicates would appear (old code pushed call_idx to the end
-    # then unshifted the tool result to the front, scattering the
-    # pair out of conversation order).
-    my @kept_indices;
+    # Accepted indices are tracked in a hash and pushed in discovery
+    # order. Walking newest->oldest, each discovered index is older than
+    # the ones already accepted (a tool result's assistant is older
+    # still), so the discovery order is descending and one sort at the
+    # end gives the ascending list. The previous version kept the list
+    # ascending by splicing at a position found with a linear grep on
+    # every message: O(n^2) in the number of kept messages (measured
+    # 611ms for 8,002 messages and 2,356ms for 16,002, at a 90% target).
+    my %kept_set;
+    my @kept_desc;
     my $kept_tokens = 0;
     for my $i (reverse 0 .. $#$messages) {
         my $msg = $messages->[$i];
@@ -475,21 +476,16 @@ sub _role_based_tail_walk {
         if (($msg->{role} // '') eq 'tool' && $msg->{tool_call_id}) {
             my $call_idx = _find_assistant_for_tool_call($messages, $msg->{tool_call_id}, $i);
             if (defined $call_idx && $call_idx >= $first_user_idx
-                && !(grep { $_ == $call_idx } @kept_indices)) {
-                # Assistant not yet in @kept_indices. If we can't fit
+                && !$kept_set{$call_idx}) {
+                # Assistant not yet kept. If we can't fit
                 # assistant + this tool_result, drop the entire batch
                 # by exiting the walk (all remaining items are older
                 # and will be skipped).
                 my $call_msg = $messages->[$call_idx];
                 my $call_tokens = _estimate_tokens([$call_msg], $ratio);
                 if ($kept_tokens + $msg_tokens + $call_tokens <= $walk_limit) {
-                    # Splice call_idx into @kept_indices at its
-                    # ascending position (call_idx is older than $i
-                    # and older than any entry already in @kept).
-                    splice(@kept_indices,
-                        (scalar grep { $_ < $call_idx } @kept_indices),
-                        0,
-                        $call_idx);
+                    push @kept_desc, $call_idx;
+                    $kept_set{$call_idx} = 1;
                     $kept_tokens += $call_tokens;
                 } else {
                     # Can't fit the assistant + this tool_result.
@@ -497,28 +493,29 @@ sub _role_based_tail_walk {
                     # yet, and all other items (including remaining
                     # tool_results from this batch) are older and
                     # would be skipped by `last`. The entire batch
-                    # stays out of @kept_indices.
+                    # stays out of the kept set.
                     last;
                 }
             } elsif (defined $call_idx && $call_idx >= $first_user_idx
-                     && grep { $_ == $call_idx } @kept_indices) {
-                # The assistant is ALREADY in @kept_indices (included
-                # by an earlier tool_result in the same batch). If
-                # this tool_result can't fit, we can't just `last` —
-                # that would leave the assistant orphaned with
-                # tool_calls whose results are missing. The model
-                # would re-issue those tool calls.
+                     && $kept_set{$call_idx}) {
+                # The assistant is ALREADY kept (included by an
+                # earlier tool_result in the same batch). If this
+                # tool_result can't fit, we can't just `last` — that
+                # would leave the assistant orphaned with tool_calls
+                # whose results are missing. The model would re-issue
+                # those tool calls.
                 #
-                # Fix: remove the assistant from @kept_indices and
+                # Fix: remove the assistant from the kept set and
                 # exit the walk. All tool_results from this batch are
                 # older than $i (walk goes newest-to-oldest), so
                 # exiting here drops them all too. The entire batch
                 # is removed atomically.
                 if ($kept_tokens + $msg_tokens > $walk_limit) {
-                    # Remove the assistant from @kept_indices.
+                    # Remove the assistant from the kept set.
                     # Its other tool_results (older, not yet walked)
                     # are implicitly dropped by the `last`.
-                    @kept_indices = grep { $_ != $call_idx } @kept_indices;
+                    delete $kept_set{$call_idx};
+                    @kept_desc = grep { $_ != $call_idx } @kept_desc;
                     $kept_tokens -= _estimate_tokens([$messages->[$call_idx]], $ratio);
                     log_debug('MessageValidator',
                         "role-based tail walk: tool batch at assistant idx "
@@ -532,30 +529,25 @@ sub _role_based_tail_walk {
             }
         }
 
-        # Skip if already in @kept_indices - the assistant tool_call
-        # might have been spliced in for a later tool_result, and we
-        # would otherwise add it twice. Without this check the same
-        # assistant message appears twice in the trimmed output -
-        # the model sees identical tool_call arrays.
-        next if grep { $_ == $i } @kept_indices;
+        # Skip if already kept - the assistant tool_call might have
+        # been added for a later tool_result, and we would otherwise
+        # add it twice. Without this check the same assistant message
+        # appears twice in the trimmed output - the model sees
+        # identical tool_call arrays.
+        next if $kept_set{$i};
 
         if ($kept_tokens + $msg_tokens <= $walk_limit) {
-            # Splice $i into @kept_indices at its ascending position.
-            # Since we walk in descending order, every entry already
-            # in @kept has value <= $i - 1; but call_idx splices from
-            # the tool_pair branch may have placed entries at value
-            # less than $i (older assistant). unshift would put $i at
-            # position 0 above those older entries, breaking ascending
-            # order and scattering tool_call/tool_result pairs.
-            splice(@kept_indices,
-                (scalar grep { $_ < $i } @kept_indices),
-                0,
-                $i);
+            push @kept_desc, $i;
+            $kept_set{$i} = 1;
             $kept_tokens += $msg_tokens;
         } else {
             last;
         }
     }
+
+    # Ascending order (oldest first) for the rest of the function. The
+    # membership hash %kept_set is already populated.
+    my @kept_indices = sort { $a <=> $b } @kept_desc;
 
     # Force-include the pinned indices (system_prompt, dynamic
     # userContext, current user_input). If their tokens push us over
@@ -563,22 +555,26 @@ sub _role_based_tail_walk {
     # Pinned indices are force-included, so evicting them is always
     # wrong - bail to return-as-is if they cannot fit alongside the
     # other kept content.
-    my %kept_set = map { $_ => 1 } @kept_indices;
     for my $idx (sort { $a <=> $b } @pinned) {
         next if $kept_set{$idx};
         my $msg = $messages->[$idx];
         my $msg_tokens = _estimate_tokens([$msg], $ratio);
         # Evict from the front (oldest non-pinned) until pinned fits.
-        while ($kept_tokens + $msg_tokens > $target && @kept_indices) {
-            my $front = $kept_indices[0];
+        # The cursor is advanced over the prefix and spliced away once:
+        # shifting one entry per iteration inside a loop is O(n^2) when
+        # the pinned set forces a long eviction.
+        my $skip = 0;
+        while ($kept_tokens + $msg_tokens > $target && $skip < @kept_indices) {
+            my $front = $kept_indices[$skip];
             # Pinned indices are force-included; evicting them would
             # defeat the pin. Stop evicting instead - the bail-out
             # below handles the over-budget case.
             last if $pinned_idx{$front};
             $kept_tokens -= _estimate_tokens([$messages->[$front]], $ratio);
-            shift @kept_indices;
             delete $kept_set{$front};
+            $skip++;
         }
+        splice(@kept_indices, 0, $skip) if $skip;
         # If we broke out of the eviction loop with over-budget, the
         # pinned message can't fit alongside any kept content. Bail to
         # return-as-is rather than silently dropping the pin.
@@ -1285,14 +1281,15 @@ sub _estimate_tokens {
         } else {
             $total += estimate_tokens($msg->{content} || '');
         }
+        # Tool call cost is measured from the text the provider tokenizes
+        # (name + arguments + envelope), the same helper the estimator uses.
+        # Encoding the tool call with safe_encode_json measured the wire
+        # escaping: an arguments string that already carries JSON escapes is
+        # escaped a second time, inflating it up to 2.4x and the trim
+        # decision by ~25K tokens on a measured request.
         if ($msg->{tool_calls} && ref($msg->{tool_calls}) eq 'ARRAY') {
             for my $tc (@{$msg->{tool_calls}}) {
-                my $json = safe_encode_json($tc);
-                if (defined $ratio) {
-                    $total += _estimate_tokens_with_ratio($json || '', $ratio);
-                } else {
-                    $total += estimate_tokens($json || '');
-                }
+                $total += CLIO::Memory::TokenEstimator::estimate_tool_call_tokens($tc, $ratio);
             }
         }
 
@@ -1300,29 +1297,11 @@ sub _estimate_tokens {
         # Without this, trim decisions ignore the token footprint of
         # thinking blocks — the largest component in sessions with
         # extended reasoning — causing under-trimming and incorrect
-        # budget calculations.
-        if (defined $msg->{reasoning_content}) {
-            if (defined $ratio) {
-                $total += _estimate_tokens_with_ratio($msg->{reasoning_content}, $ratio);
-            } else {
-                $total += estimate_tokens($msg->{reasoning_content});
-            }
-        }
-        for my $key (qw(reasoning_details reasoning_blocks responses_reasoning_items)) {
-            if (ref($msg->{$key}) eq 'ARRAY') {
-                for my $block (@{$msg->{$key}}) {
-                    next unless ref($block) eq 'HASH';
-                    my $text = $block->{text} // $block->{thinking} // $block->{content} // '';
-                    if (length $text) {
-                        if (defined $ratio) {
-                            $total += _estimate_tokens_with_ratio($text, $ratio);
-                        } else {
-                            $total += estimate_tokens($text);
-                        }
-                    }
-                }
-            }
-        }
+        # budget calculations. The representations are alternative
+        # spellings of the same thinking (reasoning_content and the
+        # details text are byte-identical when both are set), so one
+        # copy is counted - not their sum.
+        $total += CLIO::Memory::TokenEstimator::estimate_reasoning_tokens($msg, $ratio);
     }
     return $total;
 }

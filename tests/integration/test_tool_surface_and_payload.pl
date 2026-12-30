@@ -162,7 +162,8 @@ subtest 'internal tool_call keys are stripped from the payload' => sub {
         { role => 'user', content => 'go' },
         { role => 'assistant', content => 'working',
           reasoning_content => 'private chain of thought ' x 50,
-          reasoning_details => [ { type => 'reasoning.text', text => 'signed block' } ] },
+          reasoning_details => [ { type => 'reasoning.text', text => 'signed block',
+                                   signature => 'sig_1' } ] },
         { role => 'tool', tool_call_id => 'call_r', content => 'ok' },
     ];
     my $rpayload_reasoning = $api->_build_payload(
@@ -175,6 +176,21 @@ subtest 'internal tool_call keys are stripped from the payload' => sub {
         'reasoning_details is preserved (signed blocks for tool continuity)');
     ok(exists $reasoning_messages->[1]{reasoning_content},
         'the caller history is not mutated');
+
+    # Plain text reasoning blocks carry no signature and are pure weight:
+    # they must not reach the provider (see test_reasoning_details_echo.pl).
+    my $plain_reasoning_messages = [
+        { role => 'user', content => 'go' },
+        { role => 'assistant', content => 'working',
+          reasoning_content => 'private chain of thought ' x 50,
+          reasoning_details => [ { type => 'reasoning.text', text => 'unsigned text' } ] },
+    ];
+    my $plain_payload = $api->_build_payload(
+        $plain_reasoning_messages, 'gpt-4o', { endpoint => '/chat/completions', openai => 1 },
+        stream => 0,
+    );
+    ok(!exists $plain_payload->{messages}[1]{reasoning_details},
+        'unsigned text reasoning_details is not echoed');
 
     my $rpayload = $api->_build_responses_api_payload(
         $messages, 'gpt-4o',

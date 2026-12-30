@@ -13,7 +13,9 @@ use CLIO::Core::Defaults ();
 our @EXPORT_OK = qw(
     estimate_tokens estimate_messages_tokens estimate_messages_breakdown
     estimate_tools_tokens get_effective_ratio compute_prompt_budget
-    message_character_count
+    message_character_count tool_call_character_count
+    reasoning_character_count estimate_tool_call_tokens
+    estimate_reasoning_tokens
 );
 
 =encoding UTF-8
@@ -55,7 +57,12 @@ use constant DEFAULT_CHARS_PER_TOKEN => 4.0;
 use constant TOKENS_PER_MESSAGE    => 3;   # role + delimiters
 use constant TOKENS_PER_NAME       => 1;   # tool_call_id or name field
 use constant TOKENS_PER_COMPLETION => 3;   # response priming overhead
-use constant TOOL_CALL_OVERHEAD    => 10;  # JSON structure of a tool_call
+
+# Characters of JSON structure around a tool call, independent of its
+# content: {"id":"","type":"function","function":{"name":"","arguments":""}}
+# The id, name and arguments lengths are added on top (see
+# tool_call_character_count).
+use constant TOOL_CALL_ENVELOPE_CHARS => 65;
 
 # Package-level learned ratio - updated from API response feedback
 # When undef, falls back to DEFAULT_CHARS_PER_TOKEN
@@ -207,6 +214,138 @@ sub message_character_count {
     return length($content);
 }
 
+=head2 tool_call_character_count
+
+Characters a tool call costs in the prompt: the tool_call_id, the function
+name, its arguments string, and the JSON envelope that wraps them.
+
+This is the text the provider tokenizes. It is NOT the size of the encoded
+tool call on the wire: an arguments string that already carries JSON escapes
+(its own \n and \") is escaped a second time when the message is serialized,
+so safe_encode_json() of the tool call measured up to 2.4x the payload the
+model is billed for. On a measured 265-message request that inflation was
+25,524 tokens, which drove the trim decision ~30% early.
+
+Arguments:
+- $tc: tool call hashref {id, type, function => {name, arguments}}
+
+Returns: Integer character count (0 for malformed input)
+
+=cut
+
+sub tool_call_character_count {
+    my ($tc) = @_;
+    return 0 unless ref($tc) eq 'HASH';
+
+    my $function = $tc->{function};
+    $function = {} unless ref($function) eq 'HASH';
+
+    my $id = defined $tc->{id} ? $tc->{id} : '';
+    return TOOL_CALL_ENVELOPE_CHARS
+         + length($id)
+         + length($function->{name} // '')
+         + length($function->{arguments} // '');
+}
+
+=head2 reasoning_character_count
+
+Characters a message's reasoning costs in the prompt.
+
+The four fields are alternative renderings of the same thinking, not four
+separate payloads: the streaming finalize sets reasoning_content and
+reasoning_details from the same accumulated text, and native providers add
+reasoning_blocks (Anthropic thinking with signature) or
+responses_reasoning_items (Responses API reasoning items). Counting every
+field that is populated counted the same prose twice - measured 27,169
+phantom tokens in one request, where reasoning_content and the details text
+were byte-identical in all 2,172 messages that carried both.
+
+Returns the largest single representation, not their sum.
+
+Arguments:
+- $msg: message hashref
+
+Returns: Integer character count
+
+=cut
+
+sub reasoning_character_count {
+    my ($msg) = @_;
+    return 0 unless ref($msg) eq 'HASH';
+
+    my $max = defined $msg->{reasoning_content}
+        ? length($msg->{reasoning_content}) : 0;
+
+    if (ref($msg->{reasoning_details}) eq 'ARRAY') {
+        my $chars = 0;
+        for my $block (@{$msg->{reasoning_details}}) {
+            $chars += length($block->{text}) if ref($block) eq 'HASH' && defined $block->{text};
+        }
+        $max = $chars if $chars > $max;
+    }
+
+    if (ref($msg->{reasoning_blocks}) eq 'ARRAY') {
+        my $chars = 0;
+        for my $block (@{$msg->{reasoning_blocks}}) {
+            next unless ref($block) eq 'HASH';
+            $chars += length($block->{thinking} // $block->{text} // $block->{data} // '');
+        }
+        $max = $chars if $chars > $max;
+    }
+
+    if (ref($msg->{responses_reasoning_items}) eq 'ARRAY') {
+        my $chars = 0;
+        for my $item (@{$msg->{responses_reasoning_items}}) {
+            $chars += length($item->{content}) if ref($item) eq 'HASH' && defined $item->{content};
+        }
+        $max = $chars if $chars > $max;
+    }
+
+    return $max;
+}
+
+=head2 estimate_tool_call_tokens
+
+Token estimate for one tool call, using the characters the provider
+tokenizes (see L</tool_call_character_count>).
+
+Arguments:
+- $tc: tool call hashref
+- $ratio: characters per token (optional, default: effective ratio)
+
+Returns: Integer token estimate
+
+=cut
+
+sub estimate_tool_call_tokens {
+    my ($tc, $ratio) = @_;
+    $ratio = get_effective_ratio() unless defined $ratio && $ratio > 0;
+    my $chars = tool_call_character_count($tc);
+    return 0 unless $chars > 0;
+    return int(ceil($chars / $ratio));
+}
+
+=head2 estimate_reasoning_tokens
+
+Token estimate for a message's reasoning, counting one representation
+(see L</reasoning_character_count>).
+
+Arguments:
+- $msg: message hashref
+- $ratio: characters per token (optional, default: effective ratio)
+
+Returns: Integer token estimate
+
+=cut
+
+sub estimate_reasoning_tokens {
+    my ($msg, $ratio) = @_;
+    $ratio = get_effective_ratio() unless defined $ratio && $ratio > 0;
+    my $chars = reasoning_character_count($msg);
+    return 0 unless $chars > 0;
+    return int(ceil($chars / $ratio));
+}
+
 =head2 exceeds_limit
 
 Check if text would exceed a token limit.
@@ -344,13 +483,12 @@ sub estimate_messages_tokens {
         # Name/tool_call_id overhead
         $total += TOKENS_PER_NAME if $msg->{tool_call_id} || $msg->{name};
 
-        # Tool call tokens (if present)
+        # Tool call tokens (if present). Measured from the text the
+        # provider tokenizes - see tool_call_character_count for why the
+        # encoded tool call is not the right measure.
         if ($msg->{tool_calls} && ref $msg->{tool_calls} eq 'ARRAY') {
             for my $tool_call (@{$msg->{tool_calls}}) {
-                my $tool_text = ($tool_call->{function}->{name} // '') .
-                               ($tool_call->{function}->{arguments} // '');
-                $total += estimate_tokens($tool_text);
-                $total += TOOL_CALL_OVERHEAD;  # JSON structure overhead
+                $total += estimate_tool_call_tokens($tool_call);
             }
         }
 
@@ -367,30 +505,10 @@ sub estimate_messages_tokens {
         # - reasoning_blocks: arrayref of {thinking/text} hashes (Anthropic)
         # - responses_reasoning_items: arrayref of reasoning items (OpenAI
         #   Responses API native format)
-        if (defined $msg->{reasoning_content}) {
-            $total += estimate_tokens($msg->{reasoning_content});
-        }
-        if (ref($msg->{reasoning_details}) eq 'ARRAY') {
-            for my $block (@{$msg->{reasoning_details}}) {
-                if (ref($block) eq 'HASH' && defined $block->{text}) {
-                    $total += estimate_tokens($block->{text});
-                }
-            }
-        }
-        if (ref($msg->{reasoning_blocks}) eq 'ARRAY') {
-            for my $block (@{$msg->{reasoning_blocks}}) {
-                if (ref($block) eq 'HASH') {
-                    $total += estimate_tokens($block->{thinking} // $block->{text} // '');
-                }
-            }
-        }
-        if (ref($msg->{responses_reasoning_items}) eq 'ARRAY') {
-            for my $item (@{$msg->{responses_reasoning_items}}) {
-                if (ref($item) eq 'HASH' && defined $item->{content}) {
-                    $total += estimate_tokens($item->{content});
-                }
-            }
-        }
+        # The fields are alternative renderings of the same thinking, so
+        # one copy is counted - not their sum (see
+        # reasoning_character_count for the measured double count).
+        $total += estimate_reasoning_tokens($msg);
     }
 
     return $total;
@@ -480,40 +598,15 @@ sub estimate_messages_breakdown {
         if ($msg->{tool_calls} && ref $msg->{tool_calls} eq 'ARRAY') {
             for my $tool_call (@{$msg->{tool_calls}}) {
                 next unless ref $tool_call eq 'HASH';
-                my $tool_text = ($tool_call->{function}{name} // '') .
-                                ($tool_call->{function}{arguments} // '');
-                $call_chars  += length($tool_text);
-                $call_tokens += estimate_tokens($tool_text) + TOOL_CALL_OVERHEAD;
+                $call_chars  += tool_call_character_count($tool_call);
+                $call_tokens += estimate_tool_call_tokens($tool_call);
             }
         }
 
-        my ($reason_chars, $reason_tokens) = (0, 0);
-        if (defined $msg->{reasoning_content}) {
-            $reason_chars  += length($msg->{reasoning_content});
-            $reason_tokens += estimate_tokens($msg->{reasoning_content});
-        }
-        if (ref($msg->{reasoning_details}) eq 'ARRAY') {
-            for my $block (@{$msg->{reasoning_details}}) {
-                next unless ref($block) eq 'HASH' && defined $block->{text};
-                $reason_chars  += length($block->{text});
-                $reason_tokens += estimate_tokens($block->{text});
-            }
-        }
-        if (ref($msg->{reasoning_blocks}) eq 'ARRAY') {
-            for my $block (@{$msg->{reasoning_blocks}}) {
-                next unless ref($block) eq 'HASH';
-                my $text = $block->{thinking} // $block->{text} // '';
-                $reason_chars  += length($text);
-                $reason_tokens += estimate_tokens($text);
-            }
-        }
-        if (ref($msg->{responses_reasoning_items}) eq 'ARRAY') {
-            for my $item (@{$msg->{responses_reasoning_items}}) {
-                next unless ref($item) eq 'HASH' && defined $item->{content};
-                $reason_chars  += length($item->{content});
-                $reason_tokens += estimate_tokens($item->{content});
-            }
-        }
+        # One copy of the reasoning, not one per representation (see
+        # reasoning_character_count).
+        my $reason_chars  = reasoning_character_count($msg);
+        my $reason_tokens = estimate_reasoning_tokens($msg);
 
         my $name_overhead = 0;
         if ($msg->{tool_call_id} || $msg->{name}) {

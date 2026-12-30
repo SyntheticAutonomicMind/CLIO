@@ -56,17 +56,35 @@ provider treats as the active turn. Both trim paths preserve that.
 ### What is not sent
 
 Session history keeps fields for display and audit that must not reach
-the wire. The payload builder clones every message and removes:
+the wire. Two places keep them out: `load_conversation_history` rebuilds
+each message from `role`, `content`, `tool_calls`, `tool_call_id` and
+`reasoning_details`, so the session and UI bookkeeping fields named below
+are never copied into the message array at all; and the payload builder
+clones every message and removes:
 
 | Field | Why it is dropped |
 |-------|-------------------|
 | `reasoning_content` | The model's private thinking for a call that already happened. DeepSeek documents that it is rejected on input, and every provider bills it as prompt tokens. |
 | tool_call bookkeeping (`_emitted_name`, `_parsed_args`, `_name_complete`, `_dispatch_name`, `_mangled_key`) | CLIO internals. `@INTERNAL_TOOL_CALL_KEYS` is the single list; the clone loop in `_build_payload` is the choke point. |
-| `metadata`, `pre_action_description`, `action_description`, `expanded_content`, `suppressed_display` | Session and UI bookkeeping. |
 
-`reasoning_details` is deliberately preserved: for Anthropic and Google
-models reached through an OpenAI-compatible gateway it also carries the
-signed reasoning blocks that tool-call continuity depends on.
+The session and UI bookkeeping fields - `metadata`, `pre_action_description`,
+`action_description`, `expanded_content`, `suppressed_display` - stay in
+the session file and are dropped by the history rebuild above, not by the
+payload builder.
+
+`reasoning_details` is filtered block by block. A block carrying
+continuity material - `signature`, `data`, or `encrypted_content` - is
+preserved verbatim: those are the signed reasoning blocks that tool-call
+continuity depends on (Anthropic and Google models reached through an
+OpenAI-compatible gateway). A plain `{"type":"reasoning.text"}` block is
+the model's private thinking for a call that already happened, carries
+nothing the provider needs back, and is billed as prompt tokens on every
+request. MiniMax (`minimax` / `minimax_token`) is the exception: it
+requires the text reasoning inside a tool loop and keeps every block.
+
+That plain text block is the weight the rule exists for. One measured
+request carried 219,386 characters of it - 54,338 tokens of a
+160,280-token estimate, 34% - and the session file held 7.3M characters.
 
 ---
 
@@ -154,7 +172,9 @@ min turns = 2                    (RECENT_MIN_TURNS)
 
 - If every turn fits within `fill`, keep every turn.
 - Otherwise drop from the oldest end until the total is below `low`.
-- The last `min turns` always survive, whatever they cost.
+- The last `min turns` always survive, whatever they cost - but when the
+  floor is what puts the window over `low`, the *oldest kept turn* is cut
+  instead of kept whole (see "The floor is budget-aware" below).
 - With no usable budget (< 200 tokens available), keep every turn and let
   the proactive validator enforce the limit.
 
@@ -166,8 +186,33 @@ headroom after a drop.
 Selection is not a turn count. A turn is delimited by a user message, and
 in an agentic session one turn can be hundreds of tool calls. Counting
 turns either keeps far more than the budget allows or discards hundreds
-of thousands of tokens while the window is mostly empty. Both happened in
-practice; see section 7.
+of thousands of tokens while the window is mostly empty. Both happen in
+practice: one measured session held a 475-message turn, and a turn-count
+window once dropped about 130k tokens into a 9,885-character summary while
+roughly 700k tokens of budget were unused.
+
+### The floor is budget-aware
+
+`RECENT_MIN_TURNS` is a floor in turns, and a turn is not a unit of budget.
+One measured session had a 2-turn window of 568 messages costing 173,652
+tokens against 168,316 available (an earlier snapshot: 735 messages /
+358,204 tokens, 2.1x the budget). A window over budget before a single
+message of the current turn is added cannot do its job: the validator
+trims it back down on the first iteration of every turn and re-compresses
+the same material each time.
+
+So when the kept window exceeds `low` and more than one turn is kept, the
+oldest kept turn is cut instead of kept whole: whole message units are
+removed from its front (an assistant `tool_call` together with its tool
+results, or a single message) until the window fits, and what was cut moves
+into the dropped set so the compressed tail summarizes it. A
+`tool_call`/`tool_result` pair is never separated. The newest turn stays
+whole, whatever it costs - it is the work in progress, and the validator
+trims it only if it exceeds the hard limit.
+
+Turn costs for the drop decision are measured pre-collapse, so the repeat
+collapses described below do not change how many turns the selection
+keeps - they only make the window that survives cheaper.
 
 ### Incomplete turns
 
@@ -213,12 +258,16 @@ The tail cap scales with what it replaces:
 ```text
 cap_tokens = max(0.5% of context_window, 10% of dropped estimate)
 free       = prompt_budget - reserved - committed_dynamic - kept
-cap_tokens = min(cap_tokens, 15% of free)
+cap_tokens = min(cap_tokens, max(15% of free, floor))
 cap_chars  = cap_tokens * chars_per_token
 ```
 
-A fixed cap regardless of volume is what made a 130k-token archive
-compress into a 5k-token note while most of the budget was unused. Ten
+The `max(..., floor)` is what keeps the 0.5%-of-window floor a floor: a
+ceiling allowed to fall below it would starve the tail in exactly the
+case the proportional cap exists for.
+
+A fixed cap regardless of volume would compress a 130k-token archive
+into a 5k-token note while most of the budget is unused. Ten
 percent is a deliberate trade: the tail is regenerated per turn and sits
 in the last message, so it does not invalidate the cached prefix, but it
 is still prompt tokens on every request.
@@ -232,11 +281,21 @@ triggers a reactive trim. The recent window is selected against the same
 figure.
 
 The ceiling is a fraction of what is actually **free**, not of the whole
-prompt budget. Sizing it against `prompt_budget` ignored how much the
-recent window had left over: a window that stopped well below the
-watermark left its unused budget unspent while the dropped archive
+prompt budget, because a window that stops well below the watermark
+would otherwise leave its unused budget unspent while the dropped archive
 compressed into a fraction of what it replaced. `kept` is the cost of the
 selected turns, so `free` is the budget the tail can actually use.
+
+`kept` is measured **after** the two repeat collapses, on the flattened
+anchor + recent messages. A collapse can remove most of a long tool loop;
+measuring kept before it would report a filled budget for a window the
+request does not actually pay for, and pin the tail to the floor.
+
+The cache key is a SHA-256 over the dropped content, every tool call's
+name and arguments, the cap, and the active task. Message counts plus a
+content prefix cannot tell two dropped sets apart when their text shares
+that prefix, and say nothing about `tool_calls` at all - one set's summary
+would be served for another.
 
 YaRN's own summary cap for the trim paths (session and recovery) is 2.5%
 of the context window, bounded to 4,000..60,000 characters.
@@ -319,8 +378,8 @@ user message containing newlines round-trips through the parser instead
 of being cut at the first line that resembles a section header.
 
 The summary is deterministic: identical dropped turns and task produce
-byte-identical output. The projection caches it by signature (including
-the cap) so it is not regenerated on every iteration.
+byte-identical output. The projection caches it by a digest of the input
+(including the cap) so it is not regenerated on every iteration.
 
 ---
 
@@ -334,6 +393,27 @@ estimate = sum over messages of message tokens (content, tool_calls,
 if estimate <= effective_limit: return (no trim)
 otherwise: _role_based_tail_walk to trim_target
 ```
+
+The sum counts what the provider tokenizes, once:
+
+- **content** - the message text.
+- **tool_calls** - `tool_call_id` + function name + arguments string +
+  the fixed JSON envelope (`TokenEstimator::tool_call_character_count`).
+  Encoding the whole tool call instead measured the wire escaping: an
+  arguments string that already carries `\n` and `\"` is escaped a second
+  time, up to 2.4x, which was 25,524 phantom tokens on a measured
+  265-message request.
+- **reasoning** - one representation, the largest of `reasoning_content`,
+  `reasoning_details`, `reasoning_blocks`, `responses_reasoning_items`.
+  They are alternative spellings of the same thinking: the streaming
+  finalize sets `reasoning_content` and `reasoning_details` from the same
+  accumulated text (byte-identical in all 2,172 messages of a measured
+  session that carried both). Summing them counted 27,169 tokens twice.
+
+Either one alone inflates the enforcing estimate on a tool-heavy,
+reasoning session by enough to matter: a request with both was estimated
+at 185,804 against 139,546 billed, which fires the trim at ~61% of the
+window instead of ~77% and invalidates the cached prefix each time.
 
 The walk:
 
@@ -352,6 +432,17 @@ The walk:
 Post-trim verification re-estimates the result and logs a warning if the
 pinned set alone exceeds the limit. That case is not silently handed to
 the provider.
+
+### One validation per request
+
+The orchestrator validates before every API call. `_prepare_api_request`
+re-validates that array unless it is told the caller already did: when
+alternation left the message count unchanged, the API manager reuses the
+caller's plan rather than estimating the same bytes again. The trim
+inputs (active task, todos, unresolved items, relevant LTM) travel with
+it, so a trim inside the API manager compresses with the same state the
+orchestrator's trim would - otherwise its `active_task` is empty and the
+summary's "Current task:" line is empty with it.
 
 ### Reactive trim
 
@@ -409,136 +500,20 @@ so it never falls back to an optimistic constant.
 
 ---
 
-## 7. How the design got here
-
-| Date | Change | Effect |
-|------|--------|--------|
-| 2026-06-09 | Last simple state: unit-grouping trim, 50% post-trim target, standalone YaRN summaries | Coherent, if lossy |
-| 2026-08-03 | Cross-cycle carryover, post-trim target widened to ~85%, framework narration in trim notices | Trims accumulate faster; model told about the framework |
-| 2026-08-31 | Regex carryover fixes | Structural issues remain |
-| 2026-09-04 | Role-based history pipeline: projection, `_role_based_tail_walk`, no compression in the proactive path | Proactive trim lost compression |
-| 2026-10-17 | Fold thread_summary into the user message for all providers | Cache-stable prefix preserved across trims |
-| 2026-11-04 | Collapse repeated tool exchanges | Long tool loops stop re-feeding 40 copies of the same call |
-| 2026-11-06/11 | Clamp output reserves; treat a reserve that fills the window as missing | 1M models stopped reserving half their window for output |
-| 2026-11-15 | Trim to a target (0.75) instead of to the limit | Trims stopped firing every few turns |
-| 2026-11-15 | Strip tool_call bookkeeping from every payload | `_emitted_name` and friends no longer sent |
-| 2026-11-15 | Budget-driven recent window; tail scales with volume; reasoning_content not echoed; `max_tokens` no longer read as a context window; validator ratio default fixed | See below |
-| 2026-12-09 | Verbatim content (user messages, interact Q/A) is never sliced; over-cap eviction replaces tail truncation; current task rendered once | See below |
-| 2026-12-09 | Work completed recorded in the summary; completed todos included in the projection; commit extraction fixed; user-only turns kept in the conversation; summary noise filtered; tail sized against free budget | See below |
-
-### Defects found in this audit
-
-Measured against real payloads captured from OpenRouter for sessions
-`c9fbb04b` and `51b83880`.
-
-1. **The recent window was a turn count (3/5/8/10), blind to token size.**
-   On a 19-turn session, a new user message dropped 269 messages
-   (452,395 characters, about 130k tokens) into a 9,885-character summary
-   while roughly 700k tokens of budget were unused: 98% loss, performed
-   for no reason. The same rule let a 4-turn session grow to 297k tokens
-   inside "one turn" with nothing bounding it.
-   Fixed: selection fills 70% of the available budget and drops to 55%,
-   with a 2-turn floor.
-
-2. **The compressed tail was capped at 0.5% of the window regardless of
-   what it replaced.** A 130k-token archive became a 5k-token note.
-   Fixed: max(0.5% of window, 10% of dropped), capped at 4% of the prompt
-   budget.
-
-3. **`reasoning_content` was echoed back within a turn.** History loaded
-   from disk was stripped, but messages added during the current turn
-   were not. One measured request carried 365,730 characters of stale
-   thinking across 188 assistant messages, about 120k tokens.
-   Fixed: the payload builder drops it for every assistant message.
-
-4. **`max_tokens` from a model listing was read as a context window.**
-   For OpenAI-style listings that field is an output cap, so a 1M model
-   could resolve to an 8K window. Fixed.
-
-5. **The validator defaulted the chars/token ratio to 2.5** while the
-   estimator's documented default is 4.0. On the first request of every
-   session the prompt was under-estimated by about 30%, the unsafe
-   direction. Fixed: the validator defaults to the estimator's ratio.
-
-6. **`token_estimate` in the projection was always 3.** The turn arrayrefs
-   were pushed into the message list without flattening, and the estimator
-   skips non-hash entries. Cosmetic until the stats needed it; fixed.
-
-7. **Tool schema tokens were computed twice** (validator and any caller
-   that needed the number) with the same formula. Now one function,
-   `TokenEstimator::estimate_tools_tokens`.
-
-8. **Every user message and interact reply was sliced to a character cap
-   inside the summary.** User messages were cut at 600 characters, interact
-   questions and answers at 1,500. Measured on a 1,691-character request
-   with 13,104 characters of summary budget available: 1,291 characters out
-   of a 600-character prefix, the tail gone, and the same fragment emitted
-   twice (once as `Current task:`, once as a request bullet). A 3,268-char
-   sub-agent report lost its `CRITICAL FINDING` conclusion while its step
-   log survived. Across cycles the carried `[original]` request was
-   re-truncated by the same 600-char regex each time, eroding the session's
-   original task a little on every compression.
-   Fixed: verbatim content is rendered whole or evicted whole, over-cap
-   eviction replaces tail truncation, the `[original]` marker round-trips
-   without a length bound, and the current task is emitted once with the
-   marker folded onto its line when the duplicate bullet is dropped.
-
-9. **The summary recorded intent but not progress, so finished work was
-   redone.** Six defects contributed:
-
-   - **Section terminator ate every request after a multi-line message.**
-     Content was parsed with a block regex ending at any line matching
-     `^[A-Z][\w ]+:`, and multi-line user messages were rendered
-     unindented. A request that pasted a traceback, a config block, or a
-     `Notes:` line ended the section at that line, and every request after
-     it was dropped from the summary. Fixed by indenting continuation
-     lines and reading them back.
-   - **No record of completed work.** The summary captured requests,
-     decisions, paths, and commits, but nothing saying what had been done
-     and verified. Fixed with a `Work completed:` section derived from
-     each state-changing call paired with its result.
-   - **Completed todos were filtered out of the projection**, removing the
-     other durable record of finished work. Fixed: included, sorted last,
-     capped at five.
-   - **Commits were never extracted.** The pattern required the hash
-     immediately after `[`, and git emits `[main 756733e9]`,
-     `[main (root-commit) 7d3347bd]`, and `[detached HEAD abc1234]`.
-     The `Commits:` section was populated only by incidental `git log`
-     output. Fixed.
-   - **User-only turns were demoted into the summary.** An interrupted
-     turn stayed in history but was moved to the compressed set, turning
-     the user's own words into a background bullet. Fixed: only the
-     current turn is removed, earlier orphans stay in the conversation.
-   - **The tail ceiling ignored free budget.** It was 4% of the prompt
-     budget regardless of what the recent window left over, so a small
-     window left most of the budget unspent while 215k tokens of work
-     compressed into ~800 tokens. Fixed: sized against
-     `prompt_budget - reserved - kept`.
-   - **Noise harvested into blockers and discoveries.** A passing test
-     summary matched the failure keywords on its `Failed: 0` line, and
-     discovery extraction lifted process narration and remarks about the
-     context machinery out of assistant prose. Fixed with shape and
-     provenance filters.
-
-Reported symptom that was not a defect: "trims at 300k on a 1M model".
-The billing log records the provider's native prompt count, which includes
-cache accounting; the actual prompts peaked near 245k tokens in one
-session and 161k in another, and the drop at 19:12 was a cache artifact,
-not a trim.
-
----
-
-## 8. Known gaps
+## 7. Known gaps
 
 1. **Dead trim paths.** `ConversationManager::trim_conversation_for_api`
    and `trim_with_noise_dropping` have no production callers; the only
    budget authority is `MessageValidator`. `SAFE_CONTEXT_PERCENT` is
    defined and referenced only in comments. Removing them is safe but is
    an API change, so it is proposed rather than done.
-2. **`reasoning_details` policy.** Preserved for signed-block continuity.
-   For models that do not require signatures it is pure weight. A
-   per-provider decision table would recover the tokens without risking
-   tool continuity.
+2. **`reasoning_details` echo is decided by block shape, not by model.**
+   Plain text blocks are dropped and signed/encrypted blocks kept; MiniMax
+   keeps everything because it requires interleaved reasoning in a tool
+   loop, selected by the endpoint's `minimax` flag. A model that needs its
+   text reasoning echoed for continuity without signing it would lose it.
+   A per-provider decision table would make the rule explicit instead of
+   inferred from the blocks.
 3. **Per-endpoint context limits.** OpenRouter routes a model to providers
    with different real limits. The listing's `top_provider.context_length`
    is used, but the router can pick a stricter endpoint. The reactive trim
@@ -552,7 +527,7 @@ not a trim.
 
 ---
 
-## 9. Invariants
+## 8. Invariants
 
 A change to any of this must keep these true:
 
