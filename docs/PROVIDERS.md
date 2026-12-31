@@ -434,6 +434,14 @@ Models use the `provider/model` format:
 /api set model deepseek/<model-name>
 ```
 
+**Default model:** `deepseek/deepseek-v4.1-flash`
+
+This is a rolling alias: OpenRouter repoints it at each new point release, so
+the default does not go stale on its own. Dated snapshots
+(`deepseek/deepseek-v4.1-flash-1214`) and the `:batch` / `:tee` variants are
+also available. The previous default, `meta-llama/llama-3.1-405b-instruct`,
+was retired upstream and now returns 404.
+
 ---
 
 ### OrcaRouter
@@ -931,8 +939,7 @@ clio --new
 **Example models:**
 | Model | Context | Best For |
 |-------|---------|----------|
-| nvidia/nemotron-3-ultra-550b-a55b | 128K | Flagship reasoning |
-| nvidia/nemotron-3-ultra-550b-a55b | 128K | Coding, analysis |
+| nvidia/nemotron-3-ultra-550b-a55b | 128K | Flagship reasoning, coding |
 | meta/llama-3.1-405b-instruct | 128K | General purpose |
 
 ---

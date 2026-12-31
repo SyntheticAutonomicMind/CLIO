@@ -254,16 +254,18 @@ print "Test 7: OpenRouter slash-namespaced models are unaffected\n";
 my $cfg3 = CLIO::Core::Config->new();
 $cfg3->set('provider', 'openrouter');
 $cfg3->set('api_base', 'https://openrouter.ai/api/v1');
-$cfg3->set('model', 'openrouter/meta-llama/llama-3.1-405b-instruct');
+# Nested provider/model form: the model id itself contains a slash, which is
+# the case that would break if the provider prefix were stripped greedily.
+$cfg3->set('model', 'openrouter/deepseek/deepseek-v4.1-flash');
 $cfg3->set('api_key', 'dummy');
 
 my $mgr3 = CLIO::Core::APIManager->new(config => $cfg3);
 my $ep3 = $mgr3->_prepare_endpoint_config();
 
-if ($ep3 && $ep3->{model} && $ep3->{model} eq 'meta-llama/llama-3.1-405b-instruct') {
+if ($ep3 && $ep3->{model} && $ep3->{model} eq 'deepseek/deepseek-v4.1-flash') {
     pass("OpenRouter model preserved: $ep3->{model}");
 } else {
-    fail("Expected 'meta-llama/llama-3.1-405b-instruct', got '$ep3->{model}'");
+    fail("Expected 'deepseek/deepseek-v4.1-flash', got '$ep3->{model}'");
 }
 
 print "\n";

@@ -51,6 +51,7 @@ sub new {
         non_interactive => $opts{non_interactive} // 0,
         tool_registry   => $opts{tool_registry},
         mcp_manager     => $opts{mcp_manager},
+        api_manager     => $opts{api_manager},   # For the running-model id in the user context line
         prompt_override => $opts{prompt_override},  # --prompt: system prompt name override
         enable_tools    => $opts{enable_tools},     # Tool allowlist (for --chat mode)
         sandbox         => $opts{sandbox} // 0,     # Sandbox mode: project directory is the boundary
@@ -66,6 +67,7 @@ sub new {
         _skills_section_cache => undef,
         _user_context_cache => undef,
         _user_context_cache_time => 0,
+        _user_context_cache_model => undef,
         _cached_profile_mtime => 0,
         _system_prompt_cache => undef,
     }, $class;
@@ -483,6 +485,11 @@ sub generate_tools_section {
         $section .= "`agent_inbox`. The inbox gives a bounded preview; pull the full text of one ";
         $section .= "report with `agent_report` and `{\"agent_id\": \"agent-1\"}`\n";
         $section .= "5. `agent_acknowledge` marks the messages read\n\n";
+        $section .= "**Model:** omit the `model` parameter to run the child on the same model as this ";
+        $section .= "session - that is the default you want. Pass it only when the task calls for a ";
+        $section .= "different model, and then copy the id verbatim from the `Model:` field of the ";
+        $section .= "environment line rather than recalling one from memory. A guessed id is a hard ";
+        $section .= "stop: `model_not_found` is non-retryable and skips routing.\n\n";
         $section .= "**Do not wait on agents for long.** A long `agent_wait` blocks the whole session: ";
         $section .= "the user cannot interact, and nothing appears on screen while you wait. ";
         $section .= "Prefer ending your turn and letting the agent report in.\n\n";
@@ -993,9 +1000,13 @@ sub _language_name {
 =head2 get_user_context
 
 Return a cached user-context string (date/time, working directory,
-language) for concatenation with the user input message. Cached
-per-minute (60s TTL) so the date/time does NOT change between API
+language, running model) for concatenation with the user input message.
+Cached per-minute (60s TTL) so the date/time does NOT change between API
 calls within the same turn, ensuring byte stability of the user message.
+
+The cache is keyed on the running model as well as the TTL: switching
+models with C</api set model> must change this line immediately rather
+than reporting the previous model for up to a minute.
 
 The context is NOT a separate system message — it is concatenated with
 the user's input into a single user message, so it shares the user
@@ -1011,19 +1022,48 @@ sub get_user_context {
 
     my $now = time();
     my $cache_ttl = 60;  # Cache TTL in seconds (1 minute)
+    my $model = $self->_running_model;
 
-    if (!$self->{_user_context_cache} || ($now - $self->{_user_context_cache_time}) >= $cache_ttl) {
+    if (!$self->{_user_context_cache}
+        || ($now - $self->{_user_context_cache_time}) >= $cache_ttl
+        || ($self->{_user_context_cache_model} // '') ne $model) {
         $self->{_user_context_cache} = $self->_generate_user_context_section();
         $self->{_user_context_cache_time} = $now;
+        $self->{_user_context_cache_model} = $model;
         log_debug('PromptBuilder', "User context cache refreshed");
     }
 
     return $self->{_user_context_cache};
 }
 
+=head2 _running_model
+
+Internal: The full session model id (provider-prefixed) for the current
+request, via the injected api_manager. Returns an empty string when no
+api_manager is available, so the caller can omit the field rather than
+print an unknown value.
+
+Returns:
+- Model id string, or '' when unavailable
+
+=cut
+
+sub _running_model {
+    my ($self) = @_;
+
+    my $apim = $self->{api_manager};
+    return '' unless $apim && ref($apim) && $apim->can('get_current_model');
+
+    my $model = eval { $apim->get_current_model() };
+    return '' if $@ || !defined $model;
+
+    return $model;
+}
+
 =head2 _generate_user_context_section
 
-Internal: Generate the user-context section with date/time, path, and language.
+Internal: Generate the user-context section with date/time, path, language,
+and the running model.
 No seconds in the timestamp — minute-level granularity matches the
 60s cache TTL so the string is truly stable for a full minute.
 
@@ -1049,8 +1089,15 @@ sub _generate_user_context_section {
 
     my $cwd = getcwd();
     my $lang = $self->_detect_user_language();
+    my $model = $self->_running_model;
 
-    my $section = "CWD: `$cwd` | Date: $datetime_iso ($day_name, $month_name $mday, $year) | Lang: $lang->{name} ($lang->{locale}) | Respond in $lang->{name}\n";
+    # The running model is included so the model can report and inherit its
+    # own identity (sub-agent spawn defaults to it) without guessing an id.
+    # A hallucinated id is a hard stop, not a fallback: model_not_found is
+    # non-retryable and skips routing.
+    my $section = "CWD: `$cwd` | Date: $datetime_iso ($day_name, $month_name $mday, $year) | Lang: $lang->{name} ($lang->{locale})";
+    $section .= " | Model: $model" if length $model;
+    $section .= " | Respond in $lang->{name}\n";
 
     return $section;
 }

@@ -286,6 +286,7 @@ sub new {
         non_interactive => $self->{non_interactive},
         tool_registry   => $self->{tool_registry},
         mcp_manager     => $self->{mcp_manager},
+        api_manager     => $args{api_manager},  # Running-model id in the user context line
         prompt_override => $self->{prompt_override},
         enable_tools    => $self->{enable_tools},  # Tool allowlist (for --chat mode)
         sandbox         => ($self->{config} && $self->{config}->get('sandbox')) ? 1 : 0,

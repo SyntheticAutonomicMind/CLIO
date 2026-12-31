@@ -51,7 +51,7 @@ Spawn and manage sub-agents to work on tasks in parallel.
 -  spawn - Create a new sub-agent with a specific task
    Parameters: 
      task (required): Natural language description of what the agent should do
-     model (optional): AI model to use (default: current session model)
+     model (optional): AI model to use (default: current session model). Omit to inherit; pass a verbatim id only for a different model.
      persistent (optional, boolean): Keep agent alive for multiple tasks. Default is false (oneshot mode - agent exits after completing its task)
      working_dir (optional): Run agent in this directory (loads that project's .clio/ context)
    Returns: Agent ID and confirmation
@@ -135,7 +135,7 @@ sub schema {
             },
             model => {
                 type => 'string',
-                description => '[OPTIONAL] AI model to use for spawn. Default: current session model.',
+                description => '[OPTIONAL] AI model to use for spawn. Omit to run on the same model as this session (recommended). Pass only when a different model is wanted, and copy the id verbatim from the Model: field of the environment line - a guessed id fails hard, since model_not_found is non-retryable.',
             },
             persistent => {
                 type => 'boolean',

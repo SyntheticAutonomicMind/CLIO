@@ -81,4 +81,52 @@ subtest 'generate_tools_section - cache hit' => sub {
     is($section, "Cached tools section", 'Returns cached value');
 };
 
+# Test 7: running model in the user context line
+subtest 'user context - Model field' => sub {
+    my $builder = CLIO::Core::PromptBuilder->new(
+        api_manager => FakeAPIManager->new('openrouter/deepseek/deepseek-v4.1-flash'),
+    );
+    my $section = $builder->get_user_context();
+
+    like($section, qr/Model: openrouter\/deepseek\/deepseek-v4\.1-flash/,
+        'Section names the running model');
+
+    # No api_manager: omit the field rather than print an unknown value.
+    my $bare = CLIO::Core::PromptBuilder->new()->get_user_context();
+    unlike($bare, qr/Model:/, 'Model field omitted without api_manager');
+};
+
+# Test 8: switching models invalidates the cache inside the TTL
+#
+# The 60s TTL exists for byte stability within a turn, but a model switched
+# mid-session must appear immediately - otherwise the model is told the wrong
+# thing and may spawn children on the previous model.
+subtest 'user context - model switch busts the cache' => sub {
+    my $apim = FakeAPIManager->new('openrouter/deepseek/deepseek-v4.1-flash');
+    my $builder = CLIO::Core::PromptBuilder->new(api_manager => $apim);
+
+    my $first  = $builder->get_user_context();
+    my $second = $builder->get_user_context();
+    is($second, $first, 'Same model within TTL returns the cached string');
+
+    $apim->{model} = 'anthropic/claude-sonnet-4-20250514';
+    my $third = $builder->get_user_context();
+
+    isnt($third, $first, 'Model change refreshes the cached string');
+    like($third, qr/Model: anthropic\/claude-sonnet-4-20250514/,
+        'Refreshed string carries the new model');
+};
+
+# Minimal stand-in: get_user_context only needs get_current_model.
+package FakeAPIManager;
+
+sub new {
+    my ($class, $model) = @_;
+    return bless { model => $model }, $class;
+}
+
+sub get_current_model { return $_[0]->{model} }
+
+package main;
+
 done_testing();

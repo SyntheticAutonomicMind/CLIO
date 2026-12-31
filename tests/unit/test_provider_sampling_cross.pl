@@ -83,7 +83,7 @@ my @PROVIDERS = (
     [ 'llama.cpp',        'local-model' ],
     [ 'lmstudio',         'local-model' ],
     [ 'ollama_cloud',     'gemma4:31b' ],
-    [ 'openrouter',       'meta-llama/llama-3.1-405b-instruct' ],
+    [ 'openrouter',       'deepseek/deepseek-v4.1-flash' ],
     [ 'google',           'gemini-2.5-flash' ],
     [ 'minimax',          'MiniMax-M3' ],
     [ 'minimax_token',    'MiniMax-M3' ],
@@ -177,7 +177,7 @@ for my $entry (@PROVIDERS) {
 for my $entry (
     [ 'openai',       'gpt-4.1' ],
     [ 'deepseek',     'deepseek-v4-pro' ],
-    [ 'openrouter',   'meta-llama/llama-3.1-405b-instruct' ],
+    [ 'openrouter',   'deepseek/deepseek-v4.1-flash' ],
     [ 'ollama_cloud', 'gemma4:31b' ],
 ) {
     my ($provider, $model) = @$entry;

@@ -419,7 +419,12 @@ my %PROVIDERS = (
         name => 'OpenRouter',
         reasoning_schema => $REASONING_NESTED,
         api_base => 'https://openrouter.ai/api/v1/chat/completions',
-        model => 'meta-llama/llama-3.1-405b-instruct',
+        # Rolling alias, not a dated snapshot: OpenRouter repoints
+        # deepseek-v4.1-flash at each new point release, so the default does
+        # not go stale on its own. The dated form (-1214) and :batch / :tee
+        # variants are also live. meta-llama/llama-3.1-405b-instruct was
+        # retired upstream and 404s as of 2026-12.
+        model => 'deepseek/deepseek-v4.1-flash',
         max_context_tokens => 200000,
         requires_auth => 'apikey',
         third_party_gateway => 1,
