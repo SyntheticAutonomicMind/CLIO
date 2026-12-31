@@ -101,21 +101,25 @@ label content with framework metadata. Let the content speak for itself.
 
 ---
 
-## 6. User Context Merged into User Message
+## 6. Mid-Array System Message for Dynamic Context
 
-**What:** Placing dynamic user context (LTM, session goals, environment
-info) directly into the user message (role=user) instead of as a
-separate system message.
+**What:** Pushing the dynamic user context (active task, todos, LTM,
+compressed tail, context files) as a role=system message placed after
+the history and before the current user message.
 
-**Harm:** Content placed in a user message is perceived by the model as
-instructions from the user, not as system-level context. LTM entries
-injecting protocol instructions into the user message read as user
-commands to execute.
+**Harm:** A system message in the middle of the array breaks tool
+calling on OpenAI-compatible providers and is rejected outright by
+llama.cpp's Jinja chat templates ("System message must be at the
+beginning"). For cached providers it also changes position whenever a
+trim drops a different number of messages, collapsing the prefix cache
+at that point.
 
-**Correct pattern:** Keep framework context (LTM, session goals,
-environment info) in role=system messages, separate from the user's
-actual input. Use XML wrappers or clear headers to delimit sections
-within system messages.
+**Correct pattern:** Keep the system prompt at `[0]` and prepend the
+dynamic user context to the current user message as one user message,
+delimited from the user's own input by the fixed separator line. The
+context is framework-context and the model reads it in the message that
+asks the question; the position is stable, so the cached prefix
+survives.
 
 ---
 

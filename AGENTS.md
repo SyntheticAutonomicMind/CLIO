@@ -44,7 +44,7 @@ User Input -> Terminal UI (Chat.pm, SessionReplay) -> AI Agent (APIManager -> Pr
 
 Tool modules: file_operations, version_control, terminal_operations, memory_operations,
 todo_operations, web_operations, code_intelligence, interact, apply_patch,
-remote_execution, agent_operations, skill_operations [conditional],
+remote_execution, agent_operations, skill_operations, bus_operations [conditional],
 MCPBridge [dynamic], PluginBridge [dynamic]
 
 A module publishes either one callable under its own name
@@ -68,29 +68,29 @@ authority - read them, do not infer from the module name.
 | `lib/CLIO/Core/RepositoryLoader.pm` | Load skills from cached Git repositories |
 | `lib/CLIO/Code/` | Code intelligence primitives (Scanner, Extractor) |
 | `lib/CLIO/Test/` | Test infrastructure (MockAPI) |
-| `lib/CLIO/Tools/` | AI-callable tools (14 modules) + 2 infrastructure files (Registry.pm, Tool.pm) |
+| `lib/CLIO/Tools/` | AI-callable tools (15 modules) + 2 infrastructure files (Registry.pm, Tool.pm) |
 | `lib/CLIO/UI/` | Terminal UI (Chat, Markdown, Theme, Commands, SessionReplay, Multiplexer) |
 | `lib/CLIO/UI/Commands/` | Slash command handlers (22 command modules + Base.pm + 3 API sub-command modules) |
 | `lib/CLIO/UI/Multiplexer/` | Terminal multiplexer support |
-| `lib/CLIO/Session/` | Session management (Manager, State, FileVault, Lock, Export, TodoStore, ToolResultStore) |
+| `lib/CLIO/Session/` | Session management (Manager, State, FileVault, Lock, Export, Maintenance, TodoStore, ToolResultStore) |
 | `lib/CLIO/Memory/` | Context/memory system (YaRN, TokenEstimator, ShortTerm, LongTerm) |
 | `lib/CLIO/Profile/` | User personality profile (Analyzer, Manager) |
 | `lib/CLIO/Protocols/` | Complex workflows (Puppeteer) |
 | `lib/CLIO/Providers/` | Native API provider modules (Anthropic, Google, NVIDIA, Base — 4 files) |
 | `lib/CLIO/Coordination/` | Multi-agent coordination (Broker, Client, SubAgent) |
-| `lib/CLIO/Bus/` | Inter-agent bus (Wire, Store, Config, Peer, Adapter, Profile, Service, Launch) |
+| `lib/CLIO/Bus/` | Inter-agent bus (Wire, Store, Config, Peer, Adapter, Profile, Service, Launch, Format) |
 | `lib/CLIO/Sandbox/` | OS sandbox launch (OS: bwrap / sandbox-exec plan and re-exec, read policy, extra writable/read-only dirs) |
 | `lib/CLIO/MCP/` | Model Context Protocol (Manager, Client, Transport::HTTP, Transport::Stdio, Auth/OAuth) |
 | `lib/CLIO/Logging/` | Structured logging (ToolLogger, ProcessStats) |
 | `lib/CLIO/Compat/` | Compatibility layers (Terminal, HTTP) |
-| `lib/CLIO/Util/` | Utilities (PathResolver, TextSanitizer, JSON, JSONRepair, YAML, ImageAttachment, ImageDisplay, ConfigPath, AtomicWrite, DisplayWidth, RateLimit, GitIgnore, AnthropicXMLParser, CABundle, Curl, InputHelpers, Proxy, UUID) |
+| `lib/CLIO/Util/` | Utilities (PathResolver, TextSanitizer, JSON, JSONRepair, YAML, ImageAttachment, ImageDisplay, ConfigPath, AtomicWrite, DisplayWidth, RateLimit, GitIgnore, AnthropicXMLParser, CABundle, Curl, InputHelpers, Proxy, ShellSyntax, Temp, UUID) |
 | `lib/CLIO/Spec/` | OpenSpec integration (Manager) |
 | `lib/CLIO/Core/model-data/` | `heuristics.json` - model-family patterns, the only collected model data |
 | `docs/` | User/dev documentation |
 | `skills/templates/` | AGENTS.md / instructions.md templates used by `/init` (also mirrored in `docs/templates/`) |
 | `skills/` | Shipped system-install skills (init, design, explain, etc.) loaded at runtime |
 | `prompts/` | System-install prompt files (default.md, chat.md), **not shipped** - falls back to embedded heredocs when absent |
-| `styles/` | Terminal color styles (25 styles: dark, light, retro, cyberpunk, monokai, etc.) |
+| `styles/` | Terminal color styles (26 styles: dark, light, retro, cyberpunk, monokai, etc.) |
 | `themes/` | UI output themes (compact, console, default, dense, spacious, verbose) |
 | `tools/` | Repo-local tooling (assess_codebase.pl, cache_health.pl, context_inspector.pl, prompt_diff.pl, session_stats.pl, trim_dryrun.pl, etc.) |
 | `tests/unit/` | Single module tests |
@@ -225,11 +225,11 @@ If the system handles the condition (retry, reroute, fallback), use `log_debug`,
 |--------|---------|----------|
 | `CLIO::Core::` | System core | APIManager, WorkflowOrchestrator, ToolExecutor, Config, PromptManager, PromptBuilder, ContextBuilder, MessageHistory, ConversationManager, SkillManager, SkillRepository, RepositoryLoader |
 | `CLIO::Core::API::` | API sub-modules | ResponseHandler, MessageValidator, ErrorHandler, PayloadSanitizer |
-| `CLIO::Tools::` | AI-callable tools (14) | FileOperations, VersionControl, TerminalOperations, MemoryOperations, Interact, ApplyPatch, CodeIntelligence, RemoteExecution, SubAgentOperations, TodoList, WebOperations, SkillOperations, MCPBridge, PluginBridge |
+| `CLIO::Tools::` | AI-callable tools (15) | FileOperations, VersionControl, TerminalOperations, MemoryOperations, Interact, ApplyPatch, CodeIntelligence, RemoteExecution, SubAgentOperations, TodoList, WebOperations, SkillOperations, BusOperations, MCPBridge, PluginBridge |
 | `CLIO::Tools::` | Tool infrastructure | Registry (tool registration/lookup), Tool (base class for operation-based tools) |
 | `CLIO::UI::` | Terminal interface | Chat, Markdown, Theme, ANSI, CommandHandler, DiffRenderer, Display, HostProtocol, Multiplexer, PaginationManager, ProgressSpinner, SessionReplay, Spinners, StreamingController, Terminal, ToolOutputFormatter |
 | `CLIO::UI::Commands::` | Slash command handlers | AI, API, Billing, Config, Context, Device, File, Git, Log, Memory, Mux, Profile, Project, Prompt, Session, Skills, Spec, Stats, SubAgent, System, Todo, Update |
-| `CLIO::Session::` | Session management | Manager, State, FileVault, Lock, Export, TodoStore, ToolResultStore |
+| `CLIO::Session::` | Session management | Manager, State, FileVault, Lock, Export, Maintenance, TodoStore, ToolResultStore |
 | `CLIO::Memory::` | Context/memory | ShortTerm, LongTerm, YaRN, TokenEstimator |
 | `CLIO::Providers::` | Provider registry + native providers | 25 providers in `Providers.pm`: GitHub Copilot, OpenAI, Anthropic, Google, DeepSeek, llama.cpp, gufo, LM Studio, Ollama Cloud, OpenRouter, Vercel AI Gateway, OrcaRouter, KiloCode, Opper, Charm Hyper, Cheaper Inference, cheapaimodel, Standard Compute, MartLLM, Synap by Linkrra, MiniMax, MiniMax Token Plan, Z.A.I (Chat), Z.A.I (Coding), NVIDIA NIM |
 | `CLIO::Coordination::` | Multi-agent | Broker, Client, SubAgent |
@@ -240,7 +240,7 @@ If the system handles the condition (retry, reroute, fallback), use `log_debug`,
 | `CLIO::Sandbox::` | OS sandboxing | OS (bubblewrap and sandbox-exec launch, network scopes) |
 | `CLIO::Logging::` | Structured logging | ToolLogger, ProcessStats |
 | `CLIO::Compat::` | Compatibility | Terminal (ReadKey, ReadMode), HTTP |
-| `CLIO::Util::` | Utilities | PathResolver, TextSanitizer, JSON, JSONRepair, YAML, ImageAttachment, ImageDisplay, ConfigPath, AtomicWrite, DisplayWidth, RateLimit, GitIgnore, AnthropicXMLParser, CABundle, Curl, InputHelpers, Proxy, UUID |
+| `CLIO::Util::` | Utilities | PathResolver, TextSanitizer, JSON, JSONRepair, YAML, ImageAttachment, ImageDisplay, ConfigPath, AtomicWrite, DisplayWidth, RateLimit, GitIgnore, AnthropicXMLParser, CABundle, Curl, InputHelpers, Proxy, ShellSyntax, Temp, UUID |
 | `CLIO::Code::` | Code intelligence | Scanner, Extractor |
 | `CLIO::Spec::` | OpenSpec integration | Manager |
 | `CLIO::Test::` | Test infrastructure | MockAPI |
@@ -429,6 +429,11 @@ command_label (cyan), command_value (white).
 | `docs/ARCHITECTURE.md` | System design |
 | `docs/DEVELOPER_GUIDE.md` | Extension and contribution guide |
 | `docs/DEVELOPER_DOCUMENTATION_GUIDE.md` | POD, commenting, and technical writing standards |
+| `docs/DOCUMENTATION_GUIDE.md` | Writing standards for the user-facing docs (tone, structure, examples) |
+| `docs/CUSTOM_INSTRUCTIONS.md` | How `.clio/instructions.md` and `AGENTS.md` are loaded into the prompt |
+| `docs/ANTIPATTERNS.md` | Prompt-engineering antipatterns: what not to write into model-facing text |
+| `docs/FORMULA_RENDERING.md` | LaTeX-in-terminal rendering |
+| `docs/ARCHITECTURE_REMOTE_EXECUTION.md` | Remote execution architecture reference |
 | `docs/DEPENDENCIES.md` | System and Perl dependency requirements |
 | `docs/INSTALLATION.md` | Installation instructions |
 | `docs/STYLE_QUICKREF.md` | UI styling quick reference |
@@ -446,10 +451,10 @@ command_label (cyan), command_value (white).
 | `docs/AUTOMATION.md` | Automation and scripting |
 | `docs/PERFORMANCE.md` | Performance optimization guide |
 | `docs/COMMAND_OUTPUT_STANDARDS.md` | Tool output formatting standards |
-| `docs/SPECS/` | OpenSpec protocol specifications |
+| `docs/SPECS/` | Technical specifications (ARCHITECTURE, TOOLS) |
 | `docs/templates/` | AGENTS.md / instructions.md templates (legacy mirror; `skills/templates/` is canonical) |
 | `skills/` | Shipped system-install skills (init, design, explain, etc.) loaded at runtime |
-| `INSTALL.md` | Quick local install |
+| `INSTALL.md` | Pointer to `docs/INSTALLATION.md` (the canonical install guide) |
 | `CONTRIBUTING.md` | Contribution workflow |
 | `SECURITY.md` | GitHub security policy |
 

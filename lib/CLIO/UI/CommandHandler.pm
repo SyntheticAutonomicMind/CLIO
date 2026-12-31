@@ -931,7 +931,7 @@ sub _show_mcp_help {
     $chat->display_command_row("/mcp", "Show server status", 32);
     $chat->display_command_row("/mcp list", "List configured servers", 32);
     $chat->display_command_row("/mcp add <name> <command...>", "Add a local server", 32);
-    $chat->display_command_row("/mcp add <name> --url <url>", "Add a remote server", 32);
+    $chat->display_command_row("/mcp add <name> <url>", "Add a remote server", 32);
     $chat->display_command_row("/mcp remove <name>", "Remove a server", 32);
     $chat->display_command_row("/mcp auth <name>", "Run the OAuth flow for a server", 32);
     $chat->display_command_row("/mcp help", "Show this help", 32);

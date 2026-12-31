@@ -96,7 +96,7 @@ When the context window needs trimming, `compress_messages()` takes the messages
 
 **Eviction priority.** When the assembled summary exceeds its cap, whole items are evicted lowest-priority section first: files, commits, discoveries, decisions, work completed, blockers, next action, discussion, user requests. Verbatim collaboration Q/A and the next action outlast the derived work list. The `Current task` line is protected and is never evicted. If protected content alone exceeds the cap, the summary is returned oversized and a debug line records the overrun - an oversized summary is recoverable, a sliced requirement is not.
 
-**Context-aware budgeting:** The trim-path summary cap scales with the model's context window at ~2.5% of the context window in tokens (converted to characters via the TokenEstimator ratio). For 128K contexts this produces ~12,800 chars (up from the previous hardcoded 4,000). For 256K it is ~25,600 chars; for 1M it is capped at 60,000 chars. The per-turn compressed tail is sized by what it replaces rather than by the window alone: max(0.5% of the context window, 10% of the dropped tokens), bounded above by 15% of the budget that is actually free (available prompt budget minus what the recent window spends). Sizing that ceiling against the whole prompt budget instead let a small recent window leave most of the budget unspent while a large archive compressed into a fraction of what it replaced. See [Context Management](CONTEXT_MANAGEMENT.md).
+**Context-aware budgeting:** The trim-path summary cap scales with the model's context window at ~2.5% of the context window in tokens (converted to characters via the TokenEstimator ratio). For 128K contexts that is ~12,800 chars, for 256K ~25,600, and for 1M it is capped at 60,000 chars. The per-turn compressed tail is sized by what it replaces rather than by the window alone: max(0.5% of the context window, 10% of the dropped tokens), bounded above by 15% of the budget that is actually free (available prompt budget minus what the recent window spends), with the 0.5% floor as a floor. Sizing that ceiling against the whole prompt budget leaves a small recent window's unspent budget unused while a large archive compresses into a fraction of what it replaced. See [Context Management](CONTEXT_MANAGEMENT.md).
 
 **Multi-line content round-trips.** Continuation lines inside a summary item are indented two spaces, so a user message containing newlines (a pasted stack trace, an `Error: ...` line) is read back as item content rather than mistaken for the next section header.
 
@@ -433,79 +433,73 @@ AI models have a fixed context window (e.g., 128K tokens for Claude Sonnet, 200K
 The history the model sees is built by three layers:
 
 ```text
-Layer 1: PromptBuilder
-  Loads the active system prompt (default.md or chat.md), inserts the
-  dynamic tools section, the installed-skills catalog, and the user
-  profile section. Plugin instructions and the puppeteer topology are
-  appended if present. This is the [0] cache-stable prefix anchor.
+1. PromptBuilder
+   Builds the system prompt: base prompt, tools section, installed-skills
+   catalog, user profile, plugin instructions, puppeteer topology.
+   Cache-stable: it changes only when those inputs change.
 
-Layer 2: ContextBuilder (the projection)
-  Walks the role-based history, picks the anchor turn (first
-  substantive user message, >=50 chars) and the 1-2 most recent
-  complete turns, scores LTM entries against the current request,
-  collapses identical-tool-call continuation turns, and renders the
-  structured fields (active task, active todos, unresolved state,
-  relevant memory, environment, context files) into a projection
-  hashref.
+2. ContextBuilder (the projection)
+   Splits the role-based history into turns (a turn starts at a user
+   message), selects the recent window against the prompt budget, collapses
+   repeated tool exchanges, scores LTM entries against the current request,
+   and compresses the turns it drops into one <thread_summary>.
 
-Layer 3: WorkflowOrchestrator
-  Pushes system_prompt, then anchor+recent as role-based messages,
-  then renders the projection's dynamic fields as one trailing
-  system message (the dynamic userContext), then appends the
-  current user_input. The result is the messages array sent to
-  the API.
+3. WorkflowOrchestrator
+   Pushes the system prompt, the selected turn messages, then ONE user
+   message: user context (working directory, date, language) + the dynamic
+   userContext (active task, todos, unresolved state, relevant memory,
+   context files) + the compressed tail + the user's input. Tool exchanges
+   for the current turn follow as assistant/tool messages.
 ```
 
-### Two Trim Layers (not three)
+See [Context Management](CONTEXT_MANAGEMENT.md) for what each part contains
+and the budget arithmetic.
+
+### Two Trim Layers
 
 ```text
-Stage 1: Proactive Trim (before API call, every iteration after the first)
-  WorkflowOrchestrator calls validate_and_truncate on @messages
-  when iteration > 1.
-  trim_with_noise_dropping strips reasoning_content (DeepSeek,
-  Anthropic native, OpenAI o-series, MiniMax reasoning_details,
-  Anthropic reasoning_blocks) from old assistant messages first -
-  the model produced it once and doesn't need to see it again.
-  Then _role_based_tail_walk drops oldest messages while protecting
-  the system_prompt, dynamic userContext, current user_input,
-  and tool_call/tool_result pairs.
+Stage 1: Proactive trim (before every API call, including the first)
+  MessageValidator::validate_and_truncate estimates the array and, when the
+  estimate exceeds the effective limit, walks it from the newest message
+  backwards: whole tool_call/tool_result batches are kept or dropped
+  together, the system prompt, the first user message, any message carrying
+  a <thread_summary> and the last user message are pinned, and the walk
+  lands on 75% of the effective limit rather than on the limit. Dropped
+  messages are compressed into a <thread_summary> folded into the last
+  user message. Reasoning noise never reaches the wire in the first place:
+  the payload builder removes reasoning_content and unsigned
+  reasoning_details blocks.
 
-Stage 2: Reactive Trim (after API token_limit_exceeded)
-  validate_and_truncate on the oversized @messages, same code path
-  as the proactive trim. Single-pass; the proactive trim keeps the
-  array trim enough that reactive drops are small.
-
-There is no third "validation" stage. The earlier design had a
-separate stage that XML-parsed the messageHistory block, but the
-role-based history refactor made that obsolete - the trim path is
-generic over the messages array and works for any provider's wire
-format.
+Stage 2: Reactive trim (after an API token_limit_exceeded)
+  ErrorHandler::trim_for_token_limit retries in three tiers: keep the
+  messages that fit compute_prompt_budget; keep the last 25% plus the most
+  recent user message; keep the last user message and the two before it.
+  Each tier compresses what it drops into a <thread_summary>.
 ```
 
 ### Compression (Compressed Tail)
 
 When `ContextBuilder::_select_turns` drops turns that don't fit
-the budget, the dropped turns are summarized into a `# Earlier
-work` section that appears at the top of the dynamic userContext
-system message.
+the budget, `CLIO::Memory::YaRN::compress_for_context_recovery`
+compresses them into a `<thread_summary>` block that is prepended to the
+current user message. The summary records the current task, the user's
+requests (verbatim), work completed - paths created, written or deleted and
+verification runs, derived from each tool call paired with its result -
+plus decisions, commits and discoveries, and carries them forward across
+compression cycles.
 
-The current implementation concatenates user/assistant text from
-each dropped turn (`User: <200 chars>. Assistant: <200 chars>.`
-joined with ` / `). It is NOT YaRN-compressed prose. For long
-sessions dominated by short continuation turns this section can
-be mostly noise - see `scratch/optimize.md` "What gets dropped"
-for the design intent. A real compression pass (YaRN's
-`_compress_dropped_for_recovery`) is planned.
+The sections the summary records, and how its size is capped, are in
+[Context Management](CONTEXT_MANAGEMENT.md).
 
-### Anchor Recovery
+### The Active Task
 
-When `state->{history}` has been trimmed past the original
-substantive user message, `ContextBuilder::_select_turns` falls
-back to `YaRN::recover_substantive_task`, which walks the durable
-YaRN thread (never trimmed) and returns the oldest substantive
-user message. The recovered text is sanitized and synthesized into
-a one-message synthetic anchor turn so the model still sees the
-original task even after extreme state trimming.
+The projection's `active_task` field is the task the model sees in the
+dynamic user context. It comes from the current user input when that is
+substantive (>=50 chars), else the most recent substantive user message,
+else `YaRN::recover_substantive_task`, which walks the durable YaRN thread
+(never trimmed). The projection carries no anchor turn in the message
+array: the original request survives through the summary's `[original]`
+request line and the recovered active task.
 
 ### Token Estimation
 
@@ -545,13 +539,11 @@ The walk does not modify the array it is given. Messages it keeps retain their i
 When messages must be dropped, CLIO prioritizes keeping:
 
 1. **System prompt** (`messages[0]`) — never dropped; protects the cache-stable prefix anchor.
-2. **Anchor turn** — the first substantive user message, even if it pushes the budget over. If it does, the proactive trim yields and the reactive trim fires.
-3. **Dynamic userContext system message** — never dropped. The model needs the active task, todos, and relevant memory references regardless of how aggressive the trim is. Without this protection, long sessions lose the model's current focus when budget pressure hits.
-4. **Current turn's user input** — never dropped. The model has to know what the user just asked.
-5. **Recent tool exchanges** — newest first within the recent-turn range.
-6. **Tool call/result pairs** — kept together, never orphaned.
-
-Note on task continuity: the **anchor turn** is the first substantive user message, kept verbatim so long-task history survives trimming. This is independent of the **active task label** above, which tracks the most recent active goal and is meant to be live. The anchor protects history; the active task label signals current focus. The two rules are intentionally different - long sessions with multiple task transitions keep the original task visible in the anchor while the active task label moves to whatever the user is working on right now.
+2. **First user message** — never dropped, however large. If the pinned set alone exceeds the limit the validator logs the overrun and returns the array as it is; the provider's rejection then drives the reactive trim.
+3. **Last user message** — never dropped. It carries the dynamic user context (active task, todos, relevant memory) and the user's current input.
+4. **Any `<thread_summary>`** — never dropped, so cross-cycle carryover survives.
+5. **Tool call/result pairs** — kept together, never orphaned.
+6. **Recent messages** — newest first; the oldest are dropped first.
 
 ---
 

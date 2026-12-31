@@ -27,6 +27,7 @@ Styles define the color palette and visual appearance of CLIO's terminal output.
 | `forest` | Deep greens and earth tones |
 | `green-screen` | Classic green phosphor CRT |
 | `greyscale` | Monochrome grayscale |
+| `hotdog-stand` | Carnival palette - mustard yellow, ketchup red, relish green |
 | `light` | Light background theme |
 | `matrix` | Black with green highlights |
 | `monokai` | Monokai editor palette |

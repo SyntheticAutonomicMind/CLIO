@@ -126,8 +126,11 @@ docker pull ghcr.io/syntheticautonomicmind/clio:latest
 # Run a task
 docker run --rm -v $(pwd):/workspace -w /workspace \
     ghcr.io/syntheticautonomicmind/clio:latest \
-    clio --no-color --sandbox --input "analyze this project" --exit
+    --no-color --sandbox --input "analyze this project" --exit
 ```
+
+The image's entrypoint is the `clio` binary, so the arguments after the image
+name are CLIO's own flags.
 
 ### Container Features
 
@@ -135,24 +138,6 @@ docker run --rm -v $(pwd):/workspace -w /workspace \
 - CLIO pre-installed with all dependencies
 - Sandbox mode for security isolation
 - Suitable for GitHub Actions, GitLab CI, Jenkins, etc.
-
----
-
-## Migration from GitHub Actions Workflows
-
-If you were previously using CLIO's GitHub Actions workflows (`.github/workflows/issue-triage.yml`), those have been replaced by CLIO-helper, which provides:
-
-- **More monitors** - 5 monitors (discussions, issues, PRs, stale, releases) vs 1 (issues only)
-- **Better analysis** - Deep codebase investigation with local repo clone
-- **Continuous monitoring** - Daemon mode instead of event-triggered workflows
-- **No workflow maintenance** - Single daemon vs per-repo workflow configuration
-- **Lower latency** - Already running when events occur, no cold start
-
-To migrate:
-1. Remove old workflow files (`.github/workflows/issue-triage.yml`)
-2. Install CLIO-helper: `curl -sSL https://raw.githubusercontent.com/SyntheticAutonomicMind/CLIO-helper/main/install.sh | bash`
-3. Run `clio-helper --setup` and follow the prompts
-4. Start the daemon: `clio-helper`
 
 ---
 

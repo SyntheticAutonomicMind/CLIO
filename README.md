@@ -36,21 +36,21 @@ Here's the concrete list - things that happen when you use CLIO:
 
 ### Tools Available by Default
 
-CLIO exposes 9 tools to the model. Three more load conditionally based on config. MCP and plugin tools load dynamically.
+CLIO's default surface is nine tool modules. A module publishes either one callable under its own name (`terminal_operations`, `interact`, `apply_patch`) or one callable per operation (`read_file`, `grep_search`, ...) - in which case the module name itself is not callable. Four more modules load conditionally based on config, and MCP and plugin tools load dynamically.
 
-| Tool | What It Does |
-|---|---|
-| `file_operations` | Read, write, search, edit, delete, rename, list directories, grep, semantic search |
-| `version_control` | Full git: status, diff, log, commit, branch, push, pull, stash, tag, worktree, blame |
-| `terminal_operations` | Shell execution with fork+process-group isolation and risk classification |
-| `memory_operations` | Store/retrieve key-value state, LTM patterns, session recall |
-| `web_operations` | Fetch URLs, web search |
-| `todo_operations` | Create, update, complete, list multi-step tasks |
-| `code_intelligence` | Symbol references with definitions ranked first (list_usages), file outline (outline), semantic git commit search (search_history) |
-| `interact` | Checkpoint prompts - pause the agent loop to ask for your input |
-| `apply_patch` | Apply lightweight diff patches |
+| Module | Callables the model sees | What It Does |
+|---|---|---|
+| `file_operations` | `read_file`, `read_tool_result`, `write_file`, `replace_string`, `multi_replace_string`, `insert_at_line`, `delete_file`, `rename_file`, `create_directory`, `list_dir`, `file_exists`, `get_file_info`, `get_errors`, `file_search`, `grep_search`, `semantic_search` | Read, write, search, edit, delete, rename, list directories, grep, semantic search |
+| `version_control` | `status`, `log`, `diff`, `branch`, `commit`, `push`, `pull`, `blame`, `stash`, `tag`, `worktree` | Full git |
+| `terminal_operations` | `terminal_operations` | Shell execution with fork+process-group isolation and risk classification |
+| `memory_operations` | `memory_store`, `memory_retrieve`, `memory_search`, `memory_list`, `memory_delete`, `recall_sessions`, `add_discovery`, `add_solution`, `add_pattern`, `add_corroboration`, `update_ltm`, `prune_ltm`, `ltm_stats` | Store/retrieve key-value state, LTM patterns, session recall |
+| `web_operations` | `fetch_url`, `search_web` | Fetch URLs, web search |
+| `todo_operations` | `todo_write`, `todo_add`, `todo_update`, `todo_read` | Create, update, complete, list multi-step tasks |
+| `code_intelligence` | `list_usages`, `outline`, `search_history` | Symbol references with definitions ranked first, file outline, semantic git commit search |
+| `interact` | `interact` | Checkpoint prompts - pause the agent loop to ask for your input |
+| `apply_patch` | `apply_patch` | Apply lightweight diff patches |
 
-Conditional: `remote_execution`, `agent_operations`, `skill_operations`.
+Conditional: `remote_execution`, `agent_operations`, `skill_operations`, `bus_operations`.
 
 ### AI Providers
 
@@ -79,7 +79,10 @@ Conditional: `remote_execution`, `agent_operations`, `skill_operations`.
 | Opper | API Key | Most recent addition |
 | Charm Hyper | API Key | HyperCharm gateway |
 | Synap by Linkrra | API Key | Open-weight models; keyless x402 pay-per-call |
-| SAM | API Key | Use your local SAM instance |
+| cheapaimodel | API Key | Open-weight models and Grok through one gateway |
+| Cheaper Inference | API Key | One key for models from several labs |
+| Standard Compute | API Key | Open-weight and frontier models, routed default |
+| MartLLM | API Key | Models from many labs, prepaid |
 
 Run `/api models` after setup to see current model availability. Full setup instructions in [docs/PROVIDERS.md](docs/PROVIDERS.md).
 
@@ -146,7 +149,7 @@ clio --enable file_operations # Allowlist specific tools
 clio --disable web_operations # Block specific tools
 ```
 
-CLIO requires Perl 5.32+ and standard Unix tools (git, curl, stty, tput, tar). All Perl modules are core - no external dependencies. See [docs/DEPENDENCIES.md](docs/DEPENDENCIES.md) and [docs/INSTALLATION.md](docs/INSTALLATION.md) for details.
+CLIO requires Perl 5.32+ and standard Unix tools (git, curl, stty, tput, script, tar - `./check-deps` verifies them). All Perl modules are core - no external dependencies. See [docs/DEPENDENCIES.md](docs/DEPENDENCIES.md) and [docs/INSTALLATION.md](docs/INSTALLATION.md) for details.
 
 ---
 
@@ -195,14 +198,17 @@ The [website docs](https://www.syntheticautonomicmind.org/docs/CLIO/index.html) 
 - [User Guide](docs/USER_GUIDE.md) - complete usage and slash commands
 - [Architecture](docs/ARCHITECTURE.md) - system design and internals
 - [Memory](docs/MEMORY.md) - how sessions, LTM, and recovery work
+- [Context Management](docs/CONTEXT_MANAGEMENT.md) - what is sent to the model and how the budget works
 - [Providers](docs/PROVIDERS.md) - AI provider setup
 - [Sandbox Mode](docs/SANDBOX.md) - isolation options
 - [Security](docs/SECURITY.md) - full security model
 - [Remote Execution](docs/REMOTE_EXECUTION.md) - fleet deployment
 - [Multi-Agent](docs/MULTI_AGENT_COORDINATION.md) - parallel agent coordination
+- [Message Bus](docs/BUS.md) - the inter-agent bus and `bus_operations`
 - [MCP Integration](docs/MCP.md) - Model Context Protocol support
 - [Skills](docs/FEATURES.md#11-skills-system) - custom skill management
-- [OpenSpec](docs/PUPPETEER_MODE.md) - spec-driven development
+- [OpenSpec](docs/FEATURES.md#21-openspec-integration) - spec-driven development
+- [Puppeteer Mode](docs/PUPPETEER_MODE.md) - orchestration across repositories
 - [Developer Guide](docs/DEVELOPER_GUIDE.md) - contributing
 
 ---

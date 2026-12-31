@@ -78,27 +78,27 @@ Commands should use theme tokens via the `colorize()` method, never hardcode col
 |-------|---------|---------------|
 | `success_message` | Success indicators | `@BRIGHT_GREEN@` |
 | `warning_message` | Warnings | `@BRIGHT_YELLOW@` |
-| `info_message` | Informational | `@BRIGHT_CYAN@` |
+| `info_message` | Informational | `@CYAN@` |
 | `error_message` | Errors | `@BRIGHT_RED@` |
-| `system_message` | System notifications | `@BRIGHT_MAGENTA@` |
+| `system_message` | System notifications | `@CYAN@` |
 
 ### Command Output
 
 | Token | Purpose | Default Color |
 |-------|---------|---------------|
 | `command_header` | Major section headers | `@BOLD@@BRIGHT_CYAN@` |
-| `command_subheader` | Minor section headers | `@BOLD@@CYAN@` |
-| `command_label` | Labels/keys | `@CYAN@` |
-| `command_value` | Values | `@BRIGHT_WHITE@` |
-| `help_command` | Command names in help | Theme-dependent |
+| `command_subheader` | Minor section headers | `@CYAN@` |
+| `command_label` | Labels/keys | `@DIM@@WHITE@` |
+| `command_value` | Values | `@WHITE@` |
+| `help_command` | Command names in help | `@BRIGHT_CYAN@` |
 
 ### General Purpose
 
 | Token | Purpose | Default Color |
 |-------|---------|---------------|
-| `data` | Generic data display | `@BRIGHT_WHITE@` |
+| `data` | Generic data display | `@WHITE@` |
 | `dim` | Muted/secondary text | `@DIM@` |
-| `highlight` | Emphasized text | `@BRIGHT_YELLOW@` |
+| `highlight` | Emphasized text | `@BRIGHT_CYAN@` |
 | `muted` | De-emphasized text | `@DIM@@WHITE@` |
 
 ---

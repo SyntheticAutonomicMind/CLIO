@@ -17,8 +17,8 @@ CLIO's remote execution system enables a local agent to execute tasks on remote 
 
 | Module | Lines | Purpose |
 |--------|-------|---------|
-| `CLIO::Tools::RemoteExecution` | ~1670 | Tool implementation (7 operations) |
-| `CLIO::Core::DeviceRegistry` | ~540 | Device/group management with ~/.clio/devices.json |
+| `CLIO::Tools::RemoteExecution` | ~2155 | Tool implementation (7 operations) |
+| `CLIO::Core::DeviceRegistry` | ~540 | Device/group management (`devices.json`) |
 
 ---
 
@@ -43,7 +43,7 @@ Rsync excludes `.git/`, `~/.clio/projects/<uuid>/sessions/`, and other non-essen
 
 ### Credential Handling
 
-- **API key** is passed via environment variable (`SSH_CLIO_API_KEY`), never persisted on remote
+- **API key** is passed via environment variable (`CLIO_API_KEY`), never persisted on remote
 - **GitHub Copilot tokens** are auto-populated from the local session's active token
 - No `config.json` is written on the remote with credentials
 - Cleanup removes the entire CLIO installation after execution (default behavior)
@@ -51,7 +51,7 @@ Rsync excludes `.git/`, `~/.clio/projects/<uuid>/sessions/`, and other non-essen
 ### SSH
 
 - Standard SSH key authentication (uses system default or specified key)
-- `StrictHostKeyChecking=accept-new` for first-time connections
+- The connectivity probe runs `ssh -o BatchMode=yes -o ConnectTimeout=5`, so a host-key or password prompt fails fast instead of hanging
 - Port configurable (default 22)
 - Host/port validation prevents injection attacks
 
@@ -95,7 +95,7 @@ Runs the same task on multiple devices simultaneously:
 
 ## Device Registry
 
-Devices and groups are stored in `~/.clio/devices.json`:
+Devices and groups are stored in `devices.json` - project-local `.clio/devices.json` when the directory has a `.clio/`, otherwise `~/.clio/devices.json`:
 
 ```json
 {
@@ -116,8 +116,9 @@ Managed via the `/device` command:
 - `/device add <name> <host>` - Register a device
 - `/device remove <name>` - Unregister
 - `/device list` - Show all devices and groups
-- `/device group create <name>` - Create a group
-- `/device group add <group> <device>` - Add device to group
+- `/device info <name>` - Show device details
+- `/group create <name> <devices...>` - Create a group
+- `/group addto <group> <device>` - Add device to group
 
 The `execute_parallel` operation accepts group names or device names as targets.
 

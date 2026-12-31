@@ -318,6 +318,13 @@ clio --no-custom-instructions --new
 clio --incognito --new
 ```
 
+To load one specific file instead of the `.clio/instructions.md` + `AGENTS.md`
+lookup, set `CLIO_CUSTOM_INSTRUCTIONS` to its path (sub-agents use this):
+
+```bash
+export CLIO_CUSTOM_INSTRUCTIONS=/path/to/instructions.md
+```
+
 ---------------------------------------------------
 
 ## Best Practices

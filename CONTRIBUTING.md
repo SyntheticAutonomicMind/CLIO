@@ -33,9 +33,9 @@ lib/CLIO/Memory/     # Context/memory system (YaRN, TokenEstimator)
 lib/CLIO/Security/   # Auth, sandbox, secret redaction
 lib/CLIO/Util/       # Utilities (JSON, PathResolver, YAML)
 lib/CLIO/Coordination/ # Multi-agent broker/client
-tests/unit/          # Unit tests (~109 tests)
-tests/integration/   # Integration tests (~32 tests)
-tests/e2e/           # End-to-end tests (~6 tests)
+tests/unit/          # Unit tests (449 scripts)
+tests/integration/   # Integration tests (36 scripts)
+tests/e2e/           # End-to-end tests (6 scripts)
 ```
 
 ## Development Workflow
@@ -101,16 +101,16 @@ perl -I./lib tests/unit/test_your_feature.pl
 ./clio --debug --input "test query" --exit
 ```
 
-The test suite has ~126 tests across unit, integration, and e2e categories. All must pass before merging.
+The test suite is 491 scripts across unit, integration, and e2e categories. All must pass before merging.
 
 ## Adding New Features
 
 ### New Tool
 
 1. Create `lib/CLIO/Tools/YourTool.pm` extending `CLIO::Tools::Tool`
-2. Implement `get_tool_definition()` (flat format: `{name, description, parameters}`)
-3. Implement `route_operation()` returning hashrefs (not JSON strings)
-4. Register in `lib/CLIO/Tools/Registry.pm`
+2. Declare the operations in `dispatch_table()`, `operation_contract()` and `operation_summaries()`; the per-operation tool definitions the model sees are derived from those (plus `get_additional_parameters()` for shared parameters)
+3. Each operation method takes `($self, $params, $context)` and returns a result hashref - not a JSON string
+4. Register the tool's spec in `lib/CLIO/Tools/Registry.pm` (`standard_tool_specs` or `conditional_tool_specs`)
 5. Add tests in `tests/unit/test_yourtool.pl`
 
 ### New Slash Command

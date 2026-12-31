@@ -57,13 +57,25 @@ read_file, read_tool_result, write_file (create/overwrite/append), replace_strin
 status, log, diff, branch, commit, push, pull, blame, stash, tag, worktree
 
 ### Terminal
-exec (with safety validation and timeout)
+terminal_operations (exec, with safety validation and timeout)
 
 ### Memory
-store, retrieve, search, list, delete, recall_sessions, add_discovery, add_solution, add_pattern, add_corroboration, update_ltm, prune_ltm, ltm_stats
+memory_store, memory_retrieve, memory_search, memory_list, memory_delete, recall_sessions, add_discovery, add_solution, add_pattern, add_corroboration, update_ltm, prune_ltm, ltm_stats
 
 ### Multi-Agent
-spawn, list, status, wait, kill, inbox, acknowledge, send, broadcast, history
+agent_spawn, agent_list, agent_status, agent_wait, agent_kill, agent_killall, agent_inbox, agent_acknowledge, agent_send, agent_broadcast, agent_history, agent_report
+
+### Code Intelligence
+list_usages, outline, search_history
+
+### Web
+fetch_url, search_web
+
+### Todo
+todo_write, todo_add, todo_update, todo_read
+
+### Other
+interact, apply_patch
 
 ## Testing
 

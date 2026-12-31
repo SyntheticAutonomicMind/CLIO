@@ -329,6 +329,7 @@ Verify a remote system is ready for CLIO execution.
 - SSH connectivity
 - Perl availability
 - Download tools (curl/wget)
+- rsync (required to copy the CLIO tree to the remote)
 - Disk space (minimum 50MB)
 
 **Example:**
@@ -539,9 +540,9 @@ Manage named devices and groups for quick access:
 ### Device Groups
 
 ```text
-/device group create handhelds
-/device group add handhelds steam-deck
-/device group add handhelds legion-go
+/group create handhelds
+/group addto handhelds steam-deck
+/group addto handhelds legion-go
 ```
 
 ### Parallel Execution
@@ -558,7 +559,9 @@ Execute on all handhelds with minimax/minimax-m2.7: report disk space
 
 This uses `execute_parallel` internally, forking one process per target and aggregating results.
 
-Devices and groups are stored in `~/.clio/devices.json`.
+Devices and groups are stored in `devices.json` - project-local
+`.clio/devices.json` when the directory has a `.clio/`, otherwise
+`~/.clio/devices.json`.
 
 ---
 

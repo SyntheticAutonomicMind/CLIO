@@ -79,8 +79,8 @@ Terminal Output
 | Prompt Manager | `PromptManager.pm` | System prompts + custom instructions |
 | Prompt Builder | `PromptBuilder.pm` | Prompt construction utilities |
 | Instructions Reader | `InstructionsReader.pm` | Reads `.clio/instructions.md` and `AGENTS.md` |
-| **Context Builder** | `ContextBuilder.pm` | **Per-request projection: anchor turn, recent turns, LTM relevance scoring, cross-turn tool-call dedup** |
-| **Message History** | `MessageHistory.pm` | **Prose renderer for the dynamic userContext system message** |
+| **Context Builder** | `ContextBuilder.pm` | **Per-request projection: recent-window selection, repeat collapse, LTM relevance scoring, compressed tail** |
+| **Message History** | `MessageHistory.pm` | **Prose renderer for the dynamic userContext block (prepended to the user message)** |
 | Config | `Config.pm` | API keys, provider selection, model aliases |
 | ReadLine | `ReadLine.pm` | Command history & editing |
 | Editor | `Editor.pm` | Core editing functionality |
@@ -105,15 +105,28 @@ Terminal Output
 | Plugin Manager | `PluginManager.pm` | Plugin system management |
 | Defaults | `Defaults.pm` | Default configuration values |
 | Logger | `Logger.pm` | Debug and trace output |
+| Diagnostics | `Diagnostics.pm` | Diagnostics and health checks |
+| Interrupt | `Interrupt.pm` | Interrupt handling |
+| Message Fingerprinter | `MessageFingerprinter.pm` | Message fingerprinting for dedup |
+| Model Capabilities Manager | `ModelCapabilitiesManager.pm` | Model capability discovery (API first) |
+| Model Data Loader | `ModelDataLoader.pm` | Family heuristics loader |
+| Route Manager | `RouteManager.pm` | Route management and strategy |
+| Task Classifier | `TaskClassifier.pm` | Task classification |
+| Workflow Completion | `WorkflowCompletion.pm` | Workflow completion check |
+| API Settings | `APISettings.pm` | Canonical `/api set` settings table |
+| Error Handler | `API/ErrorHandler.pm` | API error handling and reactive trim |
+| Payload Sanitizer | `API/PayloadSanitizer.pm` | Payload sanitization |
+| Retry Policy | `API/RetryPolicy.pm` | Retry budgets, backoff, and message formatting |
+| Anthropic Auth | `AnthropicAuth.pm` | Anthropic credential resolution |
 
 **How it works:**
 1. APIManager connects to AI provider (GitHub Copilot, OpenAI, Google, OpenRouter, MiniMax, Z.AI, Ollama Cloud, NVIDIA NIM, DeepSeek, llama.cpp, gufo, LM Studio, etc.)
 2. PromptBuilder builds the system prompt (messages[0]) - base prompt + tools section + skills catalog + user profile + plugin instructions + puppeteer topology. Cache-stable across turns.
-3. WorkflowOrchestrator calls ContextBuilder::build_projection to select the anchor turn, recent turns, score LTM, dedup cross-turn tool calls, and read session state. Recent turns are pushed as role-based messages; the projection dynamic fields are rendered by MessageHistory::messages_to_prose_dynamic as a single trailing system message.
+3. WorkflowOrchestrator calls ContextBuilder::build_projection to select the recent turns, collapse repeated tool calls, score LTM, and compress the dropped turns into a `<thread_summary>`. The selected turns are pushed as role-based messages; the projection's dynamic fields are rendered by MessageHistory::messages_to_prose_dynamic and prepended to the user message.
 4. WorkflowOrchestrator appends the user input and any current-turn exchanges.
-5. Before each subsequent API call within the same turn, the proactive trim (MessageValidator::validate_and_truncate) keeps at messages under the model effective budget. It protects the system prompt, dynamic userContext, current user_input, and tool_call/tool_result pairs while dropping oldest tool exchanges first.
+5. Before every API call (including the first), the proactive trim (MessageValidator::validate_and_truncate) keeps the messages under the model's effective budget. It protects the system prompt, the first user message, the last user message (which carries the dynamic userContext), any `<thread_summary>`, and tool_call/tool_result pairs while dropping the oldest exchanges first.
 6. ToolExecutor invokes selected tools; results return as native role-based tool messages.
-7. On token_limit_exceeded, ErrorHandler::trim_for_token_limit fires a three-tier reactive trim (keep-budget on retry 1, last-25% on retry 2, minimal on retry 3+), each tier compressing dropped messages into a thread_summary system message injected *before* the current user message. This is a separate code path from the proactive validate_and_truncate walk, retained for its progressive-aggressiveness strategy.
+7. On token_limit_exceeded, ErrorHandler::trim_for_token_limit fires a three-tier reactive trim (keep-budget on retry 1, last-25% on retry 2, minimal on retry 3+), each tier compressing the dropped messages into a `<thread_summary>` folded into the last user message. This is a separate code path from the proactive validate_and_truncate walk, retained for its progressive-aggressiveness strategy.
 8. On 400 Bad Request: silent retry -> tool_call repair -> context trim -> error surface.
 9. On a retryable failure, ErrorHandler asks `API/RetryPolicy.pm` for the attempt budget and the wait, then builds the status line from the same numbers it sleeps on. RetryPolicy is pure: budgets, backoff, `Retry-After` handling, jitter, and message formatting take values in and return numbers and strings, so the message and the sleep cannot disagree.
 
@@ -134,7 +147,7 @@ RetryPolicy::describe ── the line the user sees, built from the same delay
 ErrorHandler::_interruptible_sleep(delay)
 ```
 
-Classification inputs come from the transport as well as the provider. `curl_exit` 28 with `connection_subtype = connect_timeout` means nothing answered, which is a different failure from a request that connected and then outran CLIO's own ceiling (`request_timeout`). Those two used to be indistinguishable at the call site, and every self-imposed deadline was retried forever as a truncated stream.
+Classification inputs come from the transport as well as the provider. `curl_exit` 28 with `connection_subtype = connect_timeout` means nothing answered, which is a different failure from a request that connected and then outran CLIO's own ceiling (`request_timeout`). Keeping the two apart at the call site matters: a self-imposed deadline is not retried as a truncated stream.
 
 #### Prompt Cache Contract
 
@@ -253,6 +266,7 @@ routing/session identity; `cached_tokens` reports the observed reuse.
 | Remote Execution | `RemoteExecution.pm` | Execute AI tasks on remote systems |
 | Apply Patch | `ApplyPatch.pm` | Apply lightweight diff patches |
 | Skill Operations | `SkillOperations.pm` | Manage AI skills |
+| Bus Operations | `BusOperations.pm` | Send/inspect inter-agent bus messages (`bus_send`, `bus_inbox`, ...) |
 | MCP Bridge | `MCPBridge.pm` | Bridge to MCP tool servers |
 | Plugin Bridge | `PluginBridge.pm` | Bridge to plugin tools |
 | Base Tool | `Tool.pm` | Abstract base class for all tools |
@@ -342,6 +356,10 @@ Tools can be restricted via `--enable` (allowlist) or `--disable` (blocklist) CL
 | Secret Redactor | `SecretRedactor.pm` | PII and secret redaction from tool output |
 | Command Analyzer | `CommandAnalyzer.pm` | Intent-based command risk classification |
 | Invisible Char Filter | `InvisibleCharFilter.pm` | Detect and strip invisible Unicode characters from user input |
+| Consent | `Consent.pm` | Shared wording for the approval prompts |
+| Grant Store | `GrantStore.pm` | Persistent approval grants |
+| Authorization Relay | `AuthorizationRelay.pm` | Routes security prompts from a headless sub-agent to the primary session |
+| Sandbox Path | `SandboxPath.pm` | Sandbox path resolution |
 
 **How it works:**
 1. User runs `/api login` → GitHub device flow
@@ -360,9 +378,14 @@ Tools can be restricted via `--enable` (allowlist) or `--disable` (blocklist) CL
 | Performance Monitor | `Core/PerformanceMonitor.pm` | Track timing |
 | Process Stats | `Logging/ProcessStats.pm` | RSS/VSZ memory and resource tracking |
 
+**How it works:**
+- Debug mode: `clio --debug`
+- Output goes to STDERR with `[DEBUG]`, `[ERROR]`, `[TRACE]` prefixes
+- Tool operations logged via ToolLogger
+
 ---------------------------------------------------
 
-### 15. Utilities
+### 9. Utilities
 **Files:** `lib/CLIO/Util/`
 
 | Component | File | Purpose |
@@ -373,7 +396,10 @@ Tools can be restricted via `--enable` (allowlist) or `--disable` (blocklist) CL
 | JSON Repair | `JSONRepair.pm` | Repair malformed JSON from AI responses |
 | Config Path | `ConfigPath.pm` | Resolve config file/directory locations (XDG-aware) |
 | Atomic Write | `AtomicWrite.pm` | Atomic file writes (temp + rename) to prevent corruption |
+| Display Width | `DisplayWidth.pm` | Terminal display width measurement |
 | Rate Limit | `RateLimit.pm` | Rate limiting utilities |
+| Shell Syntax | `ShellSyntax.pm` | Shell syntax parsing |
+| Temp | `Temp.pm` | Temporary path helpers |
 | Git Ignore | `GitIgnore.pm` | Auto-manage `.clio/` entries in `.gitignore` |
 | Input Helpers | `InputHelpers.pm` | Terminal input utilities |
 | XML Tool Parser | `AnthropicXMLParser.pm` | Parse XML-format tool calls from AI responses |
@@ -385,19 +411,14 @@ Tools can be restricted via `--enable` (allowlist) or `--disable` (blocklist) CL
 | Image Display | `ImageDisplay.pm` | Inline image rendering via kitty/iTerm/sixel protocols |
 | UUID | `UUID.pm` | UUID v4 generation |
 
-**How it works:**
-- Debug mode: `clio --debug`
-- Output goes to STDERR with `[DEBUG]`, `[ERROR]`, `[TRACE]` prefixes
-- Tool operations logged via ToolLogger
-
-### 9. Multi-Project Topology
+### 10. Multi-Project Topology
 **Files:** `lib/CLIO/Protocols/Puppeteer.pm`
 
 `Puppeteer.pm` is a helper class (not a registered protocol) called directly from `SubAgent.pm` and `PromptManager.pm` to discover child projects and load their instructions. It is not part of the tool architecture.
 
-CLIO has no other protocol modules. The earlier `Architect.pm`, `Editor.pm`, `Validate.pm`, `Recall.pm`, `Manager.pm`, and `Handler.pm` were removed in June 2026 because they were unregistered, their handler classes did not exist, and the dispatch method name (`handle` vs `process_request`) was inconsistent. The tool architecture in `lib/CLIO/Tools/` is the active, working layer.
+CLIO has no other protocol modules. The tool architecture in `lib/CLIO/Tools/` is the active, working layer.
 
-### 10. Multi-Agent Coordination
+### 11. Multi-Agent Coordination
 **Files:** `lib/CLIO/Coordination/`, `lib/CLIO/UI/HostProtocol.pm`
 
 | Component | File | Purpose |
@@ -416,7 +437,7 @@ CLIO has no other protocol modules. The earlier `Architect.pm`, `Editor.pm`, `Va
 6. Child agent status changes relay through broker to primary, then to host app via OSC events
 7. API rate limiting is shared across all agents
 
-### 11. Terminal Multiplexer Integration
+### 12. Terminal Multiplexer Integration
 **Files:** `lib/CLIO/UI/Multiplexer.pm`, `lib/CLIO/UI/Multiplexer/`
 
 | Component | File | Purpose |
@@ -435,7 +456,7 @@ CLIO has no other protocol modules. The earlier `Architect.pm`, `Editor.pm`, `Va
 5. Each driver translates CLIO's pane API to multiplexer-specific CLI commands
 6. Managed panes are tracked and can be listed/closed via `/mux` commands
 
-### 12. AI Providers
+### 13. AI Providers
 **Files:** `lib/CLIO/Providers/`, `lib/CLIO/Providers.pm`
 
 | Component | File | Purpose |
@@ -452,7 +473,7 @@ CLIO has no other protocol modules. The earlier `Architect.pm`, `Editor.pm`, `Va
 - 25 providers in `Providers.pm`: GitHub Copilot, OpenAI, Anthropic, Google Gemini, DeepSeek, llama.cpp, gufo, LM Studio, Ollama Cloud, OpenRouter, Vercel AI Gateway, OrcaRouter, KiloCode, Opper, Charm Hyper, Cheaper Inference, cheapaimodel, Standard Compute, MartLLM, Synap by Linkrra, MiniMax, MiniMax Token Plan, Z.A.I (Chat), Z.A.I (Coding), NVIDIA NIM
 - OpenAI-compatible providers (OpenAI, DeepSeek, MiniMax, Z.AI, OpenRouter, etc.) and GitHub Copilot are handled directly by APIManager
 
-### 13. OpenSpec Integration
+### 14. OpenSpec Integration
 **Files:** `lib/CLIO/Spec/`, `lib/CLIO/Util/YAML.pm`, `lib/CLIO/UI/Commands/Spec.pm`
 
 | Component | File | Purpose |
@@ -557,7 +578,7 @@ graph TD
 clio --new           # First run
 : /api login        # Authorize with GitHub Copilot
 : /config show      # View config
-: /api provider     # Check current provider
+: /api show         # Check the current provider and model
 ```
 
 ---------------------------------------------------
@@ -581,14 +602,14 @@ clio --new           # First run
 - Plus other core modules
 
 ### Optional (Non-Core, Graceful Degradation)
-- `Text::Diff` (diff visualization - has fallback if not installed)
+- `JSON::XS` / `Cpanel::JSON::XS` (faster JSON; `CLIO::Util::JSON` falls back to core JSON::PP when neither is installed)
 
 ### External Tools Required
 - System `git` (for version control operations)
 - System `perl` 5.32+ (for script execution)
 
 ### NOT Used
-- ❌ CPAN modules (except optional Text::Diff with fallback)
+- ❌ CPAN modules (except the optional JSON accelerators above, which degrade to JSON::PP)
 - ❌ External npm/pip packages  
 - ❌ Build tools like Make or Gradle
 - ❌ Term::ReadLine (not required, uses basic readline if missing)
@@ -650,13 +671,13 @@ perl -I./lib -c lib/CLIO/Core/Config.pm
 1. **Modularity** - Each component has a single, well-defined responsibility
 2. **Extensibility** - Tools and protocols can be added without modifying core
 3. **Separation of Concerns** - UI, AI, tools, and storage are independent layers
-4. **Graceful Degradation** - Optional features fail safely (e.g., Text::Diff)
+4. **Graceful Degradation** - Optional features fail safely (e.g., the JSON accelerators fall back to JSON::PP)
 
 ### Extension Points
-- **Tools**: Create new tool in `lib/CLIO/Tools/`, add to `@default_tools` in `WorkflowOrchestrator.pm`
+- **Tools**: Create the tool module in `lib/CLIO/Tools/`, add its spec to `standard_tool_specs` (or `conditional_tool_specs`) in `CLIO::Tools::Registry`
 - **Protocols**: Add a workflow protocol in `lib/CLIO/Protocols/` — see `Puppeteer.pm`
 - **UI Themes**: Add theme file in `themes/`, define color scheme
-- **AI Providers**: Add provider logic in Core/APIManager.pm
+- **AI Providers**: Add the provider entry to `lib/CLIO/Providers.pm` (see [PROVIDERS.md](PROVIDERS.md))
 
 ---------------------------------------------------
 
@@ -680,6 +701,8 @@ lib/CLIO/
       DiffRenderer.pm      # Unified diff display
       Terminal.pm          # Terminal capability detection
       HostProtocol.pm      # GUI host app protocol
+      SessionReplay.pm     # Session history visual replay
+      Spinners.pm          # Spinner sets
       Commands/            # Slash command handlers
           Base.pm          # Base class with display delegation for all command modules
           AI.pm            # AI-powered commands (/explain, /review, /doc)
@@ -688,6 +711,7 @@ lib/CLIO/
           API/Config.pm    # API configuration sub-commands
           API/Models.pm    # API model listing sub-commands
           Billing.pm       # Billing/usage commands (/billing, /usage)
+          Bus.pm           # Inter-agent bus commands (/bus)
           Config.pm        # Configuration commands (/config, /theme)
           Context.pm       # Context window commands (/context)
           Device.pm        # Device management commands (/device)
@@ -741,6 +765,8 @@ lib/CLIO/
       RateLimiter.pm       # API rate limiting
       PluginManager.pm     # Plugin system
       Defaults.pm          # Default configuration values
+      APISettings.pm       # Canonical /api set settings table
+      AnthropicAuth.pm     # Anthropic credential resolution
       Logger.pm            # Logging
       ContextBuilder.pm    # Context projection and LTM relevance
       MessageHistory.pm    # Message rendering
@@ -757,6 +783,7 @@ lib/CLIO/
           ResponseHandler.pm  # AI provider response parsing
           ErrorHandler.pm    # API error handling
           PayloadSanitizer.pm # Payload sanitization
+          RetryPolicy.pm     # Retry budgets, backoff, and message formatting
       ErrorContext.pm      # Error taxonomy and structured context
   Tools/                   # Tool implementations
       Tool.pm              # Base class
@@ -771,6 +798,9 @@ lib/CLIO/
       SubAgentOperations.pm # Multi-agent management
       RemoteExecution.pm   # Remote SSH execution
       ApplyPatch.pm        # Patch application
+      SkillOperations.pm   # Skill catalog and loading
+      BusOperations.pm     # Inter-agent bus (bus_send, bus_inbox, ...)
+      PluginBridge.pm      # Plugin tool bridge
       MCPBridge.pm         # MCP tool bridge
       WebOperations.pm     # Web operations
   Session/                 # Session management
@@ -781,6 +811,7 @@ lib/CLIO/
       FileVault.pm         # Targeted file backup for undo
       Export.pm            # Session export
       Lock.pm              # Session locking
+      Maintenance.pm       # Session retention and pruning
   Memory/                  # Memory systems
       ShortTerm.pm         # Session context
       LongTerm.pm          # Persistent storage
@@ -811,9 +842,17 @@ lib/CLIO/
       Authz.pm             # Authorization
       AuthorizationRelay.pm # Authorization relay
       CommandAnalyzer.pm   # Command risk classification
+      Consent.pm           # Shared approval prompt wording
+      GrantStore.pm        # Persistent approval grants
       PathAuthorizer.pm    # File access control
+      SandboxPath.pm       # Sandbox path resolution
       SecretRedactor.pm    # PII/secret redaction
       InvisibleCharFilter.pm # Invisible Unicode character defense
+  Bus/                     # Inter-agent bus
+      Wire.pm  Store.pm  Config.pm  Peer.pm
+      Adapter.pm  Profile.pm  Service.pm  Launch.pm  Format.pm
+  Sandbox/                 # OS sandbox launch
+      OS.pm                # bwrap / sandbox-exec plan and re-exec
   Logging/                 # Logging system
       ToolLogger.pm        # Tool operation logging
       ProcessStats.pm      # Process statistics
@@ -826,12 +865,15 @@ lib/CLIO/
       JSONRepair.pm        # JSON repair
       JSON.pm              # JSON module selection
       ConfigPath.pm        # Config path resolution
+      DisplayWidth.pm      # Terminal display width
       InputHelpers.pm      # Input helpers
       AnthropicXMLParser.pm # XML-format tool call parser
       YAML.pm              # Lightweight YAML parser (OpenSpec support)
       GitIgnore.pm         # Auto-manage .clio/ entries in .gitignore
       AtomicWrite.pm       # Atomic file writes
       RateLimit.pm         # Rate limiting
+      ShellSyntax.pm       # Shell syntax parsing
+      Temp.pm              # Temporary path helpers
       CABundle.pm          # CA bundle management
       Curl.pm              # Curl wrapper
       Proxy.pm             # Proxy configuration
@@ -872,8 +914,8 @@ lib/CLIO/
 
 ### Common Tasks
 - **Fix bug:** Find module → Read code → Fix → Test → Commit
-- **Add tool:** Create `lib/CLIO/Tools/MyTool.pm` → Register in main script
-- **Add protocol:** Create `lib/CLIO/Protocols/MyProtocol.pm` → Register in Manager
+- **Add tool:** Create `lib/CLIO/Tools/MyTool.pm` → add its spec in `CLIO::Tools::Registry`
+- **Add protocol:** Not a registration point - `lib/CLIO/Protocols/` holds helper classes called directly (see `Puppeteer.pm`)
 - **Update UI:** Modify `lib/CLIO/UI/Chat.pm` or `Theme.pm`
 
 ---------------------------------------------------

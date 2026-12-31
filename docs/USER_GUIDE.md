@@ -19,8 +19,8 @@
 8. [Configuration](#configuration)
 9. [Customization](#customization)
 10. [Skills](#skills)
-11. [Security & Sandbox Mode](#security-sandbox-mode)
-12. [Tips & Best Practices](#tips-best-practices)
+11. [Security & Sandbox Mode](#security--sandbox-mode)
+12. [Tips & Best Practices](#tips--best-practices)
 13. [Troubleshooting](#troubleshooting)
 14. [FAQ](#faq)
 
@@ -424,6 +424,19 @@ CLIO provides 35+ slash commands. Type `/help` in any session to see the full li
 | `/help`, `/h` | Display command help |
 | `/exit`, `/quit`, `/q` | Exit CLIO |
 | `/clear` | Clear screen |
+| `/reset` | Reset the terminal to a known-good state and kill orphaned child processes |
+
+### AI-Powered Commands
+
+These build a prompt from a file and send it to the AI:
+
+| Command | Purpose |
+|---------|---------|
+| `/explain <file>` | Explain what a file does |
+| `/review <file>` | Code review a file |
+| `/test <file>` | Generate tests for a file |
+| `/fix <file>` | Propose fixes for a file |
+| `/doc <file>` | Generate documentation for a file |
 
 ### Project Setup
 
@@ -464,6 +477,10 @@ CLIO provides 35+ slash commands. Type `/help` in any session to see the full li
 | `/api set vision on\|off\|auto` | Force vision support on/off |
 | `/api set reasoning on\|off\|auto` | Force reasoning support on/off |
 | `/api set max_iterations <value>` | Agent iteration limit (0 = unlimited) |
+| `/api set github_pat <token>` | GitHub PAT for extended Copilot models |
+| `/api set serpapi_key <key>` | SerpAPI key used by `web_search` |
+| `/api set search_engine google\|bing\|duckduckgo` | Search engine used by SerpAPI |
+| `/api set search_provider auto\|serpapi\|brave\|duckduckgo_direct` | Search backend for `web_search` |
 | `/api set <setting> <value> --session` | Set value for this session only |
 | `/api models` | List available models |
 | `/api alias <name> <model>` | Create a model alias |
@@ -621,7 +638,7 @@ Your profile lives at `~/.clio/profile.md` and is never stored in any git repo. 
 | `/spec archive <name>` | Archive a completed change |
 | `/spec help` | Show command help |
 
-OpenSpec integration lets you define structured requirements (proposal, specs, design, tasks) before implementation. The AI sees spec context automatically and implements against the agreed plan. See [FEATURES.md](FEATURES.md#20-openspec-integration) for the full guide.
+OpenSpec integration lets you define structured requirements (proposal, specs, design, tasks) before implementation. The AI sees spec context automatically and implements against the agreed plan. See [FEATURES.md](FEATURES.md#21-openspec-integration) for the full guide.
 
 ### Device Registry
 
@@ -630,7 +647,7 @@ OpenSpec integration lets you define structured requirements (proposal, specs, d
 | `/device add <name> <host>` | Register a named device for remote execution |
 | `/device list` | List all registered devices |
 | `/device remove <name>` | Remove a device from registry |
-| `/device show <name>` | Show device details |
+| `/device info <name>` | Show device details |
 
 **Example:**
 ```bash
@@ -646,6 +663,8 @@ OpenSpec integration lets you define structured requirements (proposal, specs, d
 | `/group create <name> <devices...>` | Create a device group for parallel execution |
 | `/group list` | List all device groups |
 | `/group remove <name>` | Remove a device group |
+| `/group addto <group> <device>` | Add a device to a group |
+| `/group removefrom <group> <device>` | Remove a device from a group |
 
 **Example:**
 ```bash
@@ -658,15 +677,17 @@ OpenSpec integration lets you define structured requirements (proposal, specs, d
 | Command | Purpose |
 |---------|---------|
 | `/mcp status` | Show connected MCP servers |
+| `/mcp list` | List tools from all connected MCP servers |
 | `/mcp add <name> <command> [args...]` | Add a new MCP server |
+| `/mcp add <name> <url>` | Add a remote MCP server |
 | `/mcp remove <name>` | Remove an MCP server |
-| `/mcp tools <name>` | List tools from an MCP server |
+| `/mcp auth <name>` | Run the OAuth flow for a server |
 
 **Example:**
 ```bash
 : /mcp add filesystem npx -y @modelcontextprotocol/server-filesystem /path/to/files
 : /mcp status
-: /mcp tools filesystem
+: /mcp list
 ```
 
 MCP servers extend CLIO's capabilities with external tools. Tools from MCP servers are available as `mcp_<server>_<tool>`. See [FEATURES.md](FEATURES.md#14-mcp-integration) for details.
@@ -681,6 +702,10 @@ MCP servers extend CLIO's capabilities with external tools. Tools from MCP serve
 | `/multiline`, `/ml` | Open editor for multi-line input |
 | `/theme <name>` | Change color theme |
 | `/theme list` | List available themes |
+| `/preview` | Preview a style or theme before applying it |
+| `/update` | Check for and install CLIO updates |
+| `/performance`, `/perf` | System performance stats |
+| `/plugin` | List and manage plugins |
 
 ### Skills & Customization
 
@@ -721,6 +746,7 @@ MCP servers extend CLIO's capabilities with external tools. Tools from MCP serve
 | `/subagent locks` | Show file/git locks held by agents |
 | `/subagent discoveries` | Show shared discoveries from agents |
 | `/subagent warnings` | Show shared warnings from agents |
+| `/bus` | Join and manage the inter-agent bus (see [BUS.md](BUS.md)) |
 
 ### Stats & Performance
 
@@ -757,16 +783,25 @@ Every CLIO conversation is a **session**. Sessions are:
 - **UUID-keyed**: Named with a unique session identifier
 
 **Session Storage:**
-Sessions are stored as JSON files in `~/.clio/projects/<uuid>/sessions/`:
+Sessions are stored as JSON files in `~/.clio/projects/<uuid>/sessions/<session-uuid>.json`. The session's identity is the file name; the file holds the conversation and the session state:
+
 ```json
 {
-  "session_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
-  "created_at": "2026-01-18T14:30:52Z",
-  "conversation": [...],
-  "model": "claude-sonnet-4",
-  "state": {...}
+  "created_at": 1795983757,
+  "selected_model": "openrouter/deepseek/deepseek-v4.1-flash",
+  "working_directory": "/home/me/project",
+  "session_name": "Fix the auth timeout",
+  "history": [ { "role": "user", "content": "..." } ],
+  "stm": [...],
+  "yarn": {...},
+  "billing": {...},
+  "context_stats": [...]
 }
 ```
+
+`history` is the role-based message array; `stm`, `yarn`, `billing`, and
+`context_stats` hold the short-term memory, YaRN thread, token accounting,
+and the per-request context budget record.
 
 ### Tools
 
@@ -904,22 +939,20 @@ CLIO: I found 3 memories related to database configuration:
 YOU: Show me the contents of src/auth.pm
 ```
 
-**write_file** - Create or overwrite a file
+**write_file** - Create or overwrite a file (`append: true` appends)
 ```bash
 YOU: Create a new file called test.txt with the content "Hello, world!"
 ```
 
-**create_file** - Create a new file with content
-```bash
-YOU: Create a Python script that prints the Fibonacci sequence
-```
+`create_file` and `append_file` are silent aliases for `write_file` (the
+latter with `append: true`), not separate operations.
 
 **delete_file** - Delete a file or directory
 ```bash
 YOU: Delete the temp/ directory
 ```
 
-**rename_file / move_file** - Rename or move files
+**rename_file** - Rename or move files (alias: `mv`)
 ```text
 YOU: Rename config.yaml to config.yaml.backup
 ```
@@ -1919,9 +1952,6 @@ clio --debug --resume
 ```bash
 # Custom session storage directory
 export CLIO_CONFIG_DIR="$HOME/.clio"  # Overrides the base config/data directory
-
-# Session auto-save interval (seconds)
-export CLIO_AUTOSAVE_INTERVAL=60
 ```
 
 **Tool Filtering:**
@@ -1967,41 +1997,30 @@ Supported proxy formats: `http://`, `https://`, `socks5://`, `socks5h://`, `sock
 
 ### Configuration File
 
-CLIO can also be configured via a config file at `~/.clio/config.yaml`:
+CLIO stores its configuration in `~/.clio/config.json` (on XDG systems
+`~/.config/clio/config.json`). It is JSON, written by `/api set` and
+`/config set`:
 
-```yaml
-# ~/.clio/config.yaml
-
-ai_provider: github_copilot
-model: claude-sonnet-4
-
-session:
-  directory: ~/.clio/projects/<uuid>/sessions
-  autosave_interval: 60
-
-tools:
-  enabled:
-    - file_operations
-    - version_control
-    - terminal
-    - memory
-    - todo
-    - web
-
-network:
-  http_proxy: ""    # HTTP/SOCKS proxy URL (empty = no proxy)
-
-logging:
-  level: info
-  file: ~/.clio/projects/<uuid>/logs/clio.log
-
-ui:
-  theme: photon
-  markdown: true
-  colors: true
+```json
+{
+  "provider": "github_copilot",
+  "model": "openrouter/deepseek/deepseek-v4.1-flash",
+  "api_keys": { "openrouter": "sk-..." },
+  "working_directory": "/home/me/project",
+  "style": "dark",
+  "theme": "default",
+  "redact_level": "standard"
+}
 ```
 
-**Note:** Environment variables take precedence over config file settings.
+`provider` and `model` name the active ones; `api_keys` holds one key per
+provider id, and `api_bases` holds per-provider base URL overrides.
+`model_configs` carries the per-model settings (`/api set` values for that
+model). The keys `/config set` accepts are listed by `/config help`.
+
+`CLIO_API_KEY` in the environment is used when the config has no key for the
+selected provider. `CLIO_CONFIG_DIR` (or `CLIO_HOME`) points CLIO at a
+different config directory.
 
 ---------------------------------------------------
 
@@ -2916,7 +2935,7 @@ GitHub Copilot authentication failed or not configured.
 # Or check if you have saved tokens
 ls ~/.clio/github_tokens.json
 
-# For other providers, use /api commands
+# For other providers, use /api set provider <name>
 : /api set provider openai
 : /api set key YOUR_KEY
 ```
@@ -2987,8 +3006,9 @@ ANSI colors disabled or not supported.
 
 **Solution:**
 - Use a better terminal emulator (see Tips section)
-- Check if colors are disabled: `export CLIO_NO_COLOR=0`
-- Try different theme: Edit `~/.clio/config.yaml`
+- Check that `NO_COLOR` is not set in your environment (`--no-color` sets it)
+- Check `NO_COLOR` is not set in the environment (`--no-color` sets it)
+- Try different theme: `/theme <name>` (stored in `~/.clio/config.json`)
 
 ### Performance Issues
 

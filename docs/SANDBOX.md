@@ -513,9 +513,11 @@ For persistent configuration:
 ### Secret redaction
 
 ```text
-/config set redact_level standard   # PII, crypto, API keys, tokens
-/config set redact_level pii        # PII only
-/config set redact_level off        # Disabled
+/config set redact_level strict         # PII, crypto, API keys, tokens
+/config set redact_level standard       # same as strict (default)
+/config set redact_level api_permissive # lets API keys through
+/config set redact_level pii            # PII only
+/config set redact_level off            # Disabled
 ```
 
 See `CLIO::Security::SecretRedactor`.

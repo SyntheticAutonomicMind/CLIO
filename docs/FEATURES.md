@@ -337,7 +337,7 @@ Non-numeric or out-of-range values fall back to the default rather than reaching
 
 **Unclassified 400** (the catch-all):
 
-- **`bad_request`** - Provider returned HTTP 400 with no recognizable pattern. The actual provider error message is preserved and shown to the user. After the configured retry limit, CLIO bails with the original message plus guidance (suggesting `/api logs` and model switch).
+- **`bad_request`** - Provider returned HTTP 400 with no recognizable pattern. The actual provider error message is preserved and shown to the user. After the configured retry limit, CLIO bails with the original message plus guidance (a different model, and the log path `/tmp/clio_api_400.log`).
 
 If you see an error message you can't interpret, check `/tmp/clio_api_400.log` for the full provider response body, and `/tmp/clio_diag_persistent_400.log` for diagnostic dumps of unclassified failures.
 
@@ -1023,10 +1023,11 @@ Built by `PromptBuilder::build_system_prompt`. Includes the base prompt, install
 Selected by `ContextBuilder::build_projection` from the role-based history:
 
 - **Selection is budget-driven, not a turn count.** Turns are added newest-first while they fit within 70% of the available prompt budget (model budget minus system prompt and tool schema). When the total exceeds that, old turns are dropped until the remainder is below 55%. The gap is headroom, so the next turn does not re-trigger a drop. The last two turns always survive.
-- **Anchor** — the first substantive user message (>=50 chars) plus the assistant's first response, when it is not already inside the selected window. Falls back to YaRN's `recover_substantive_task` when history has been trimmed past the original.
-- Turns dropped by the projection are compressed into a `<thread_summary>` block that is prepended to the current user message. The block's size scales with what it replaces: max(0.5% of the context window, 10% of the dropped tokens), capped at 4% of the prompt budget.
+- **The two-turn floor is budget-aware.** When the kept window still exceeds the 55% watermark and more than one turn is kept, the oldest kept turn is cut from its front in whole message units (an assistant `tool_call` together with its results, or a single message) until the window fits; what is cut joins the dropped set. The newest turn stays whole - it is the work in progress.
+- **The original task travels in the dynamic user context, not as an anchor turn.** The projection carries no anchor message: the `active_task` field rendered in the user context comes from the current or most recent substantive user request (>=50 chars), falling back to `YaRN::recover_substantive_task` (which walks the durable YaRN thread) when history has been trimmed past it.
+- Turns dropped by the projection are compressed into a `<thread_summary>` block that is prepended to the current user message. The block's size scales with what it replaces: max(0.5% of the context window, 10% of the dropped tokens), and never more than 15% of the budget the kept turns leave free (the 0.5% floor is a floor).
 
-This is the role-based history refactor: history was previously collapsed into a single `<messageHistory>` XML system message (which required a custom XML parser for trim and had cache-stability problems with attribute mutations). It's now structured messages the APIs expect natively.
+History is role-based: each turn is the structured assistant `tool_calls` and tool results the APIs expect natively - not a serialized XML block.
 
 #### User context block `[N+1]` (dynamic suffix)
 
@@ -1040,7 +1041,7 @@ Active todos:        (current in-progress + pending + blocked)
 
 Environment (working directory, date, language) comes from `PromptBuilder::get_user_context` and is prepended to the input, so it has a single source. The compressed tail is folded in by `WorkflowOrchestrator` rather than rendered here.
 
-No framework narration. No "After context trimming" footer. No "Use `memory_operations` to retrieve" instructions. These were removed because the model was treating them as directives and spending turns on unnecessary tool calls.
+The dynamic user context carries no framework narration - no "After context trimming" footer, no "Use `memory_operations` to retrieve" instruction. The model treats such lines as directives and spends turns on tool calls they ask for.
 
 #### Repeated tool-call collapse
 
@@ -1061,7 +1062,7 @@ The rendered marker is prefixed to the tool result:
 When the role-based tail walk has to drop messages to fit the budget, CLIO protects (in order):
 
 1. **System prompt** `[0]` — never dropped (would invalidate the cache-stable prefix anchor).
-2. **Anchor user message** (first user message) — never dropped, even if it pushes the budget over. If it does, the proactive trim aborts and reactive trim kicks in.
+2. **First user message** — never dropped, however large. If the pinned set alone exceeds the limit, the validator returns the array as-is and logs it; the provider's rejection then drives the reactive trim.
 3. **Current turn's user input** (carrying the user context block) — never dropped (the model has to know what the user just asked, and the context block rides with it).
 4. **Existing `<thread_summary>` blocks** — never dropped, so cross-cycle carryover survives.
 5. **Tool call/result pairs** — always kept together, never orphaned.
@@ -1073,15 +1074,15 @@ If the trim still exceeds budget after protecting these, the proactive trim yiel
 
 1. **Proactive trim** (before every API call, including the first iteration) — `MessageValidator::validate_and_truncate` walks the array newest-to-oldest, dropping whole tool_call/tool_result batches while pinning the system prompt `[0]`, the first user message, any message carrying a `<thread_summary>`, and the current (last) user message. It trims to a target of 75% of the effective limit, not to the limit itself, so a trim buys headroom instead of firing every few turns. Dropped messages are re-compressed into a `<thread_summary>` folded into the last user message. `compute_prompt_budget($caps)` sets the budget: context window minus output reserve minus estimation buffer; then the tool schema is subtracted.
 
-2. **Reactive trim** (after API rejection) — `ErrorHandler::trim_for_token_limit` fires when the provider returns `token_limit_exceeded`. It uses a three-tier strategy: tier 1 (retry 1) keeps messages that fit `compute_prompt_budget`; tier 2 (retry 2) keeps the last 25%; tier 3 (retry 3+) keeps the current user message + the last two messages. Each tier compresses the dropped messages into a `<thread_summary>` system message and injects it *before* the last user message — preserving the canonical topology where the final message is always the current user request.
+2. **Reactive trim** (after API rejection) — `ErrorHandler::trim_for_token_limit` fires when the provider returns `token_limit_exceeded`. It uses a three-tier strategy: tier 1 (retry 1) keeps messages that fit `compute_prompt_budget`; tier 2 (retry 2) keeps the last 25%; tier 3 (retry 3+) keeps the current user message + the last two messages. Each tier compresses what it drops into a `<thread_summary>` folded into the last user message.
 
-Both paths converge on the same canonical layout:
-`SYSTEM(system_prompt) → history → SYSTEM(thread_summary) → USER(current)`.
+Both paths fold their summary into the last user message, so the array stays
+`SYSTEM(system_prompt) → history → USER(current + thread_summary)`.
 The final message is always the current user request so the provider treats it as the active turn.
 
 ### Token Estimation
 
-CLIO estimates token counts using a learned character-to-token ratio that calibrates itself against actual API responses over time. When no observation exists yet, the estimator's default (4.0 chars/token) is used; the validator no longer falls back to a lower constant that would under-estimate prompt size.
+CLIO estimates token counts using a learned character-to-token ratio that calibrates itself against actual API responses over time. When no observation exists yet, the estimator's default (4.0 chars/token) is used, and the validator follows the estimator's ratio rather than a lower constant of its own.
 
 The budget is computed once, by `TokenEstimator::compute_prompt_budget($caps)`: context window minus the model's output reserve (clamped to 131072) minus an estimation buffer (8192 + 5% of the window, capped at 51200). The tool schema is then subtracted from that to get the effective limit, and the trim target is 75% of the effective limit.
 
@@ -1136,8 +1137,13 @@ These send structured prompts to the AI:
 | `/api set presence_penalty <value>` | Override presence penalty (-2 to 2) |
 | `/api set repetition_penalty <value>` | Override repetition penalty (0+, 1.0 = off) |
 | `/api set max_iterations <value>` | Agent iteration limit (0 = unlimited) |
+| `/api set github_pat <token>` | GitHub PAT for extended Copilot models |
+| `/api set serpapi_key <key>` | SerpAPI key used by `web_search` |
+| `/api set search_engine google\|bing\|duckduckgo` | Search engine used by SerpAPI |
+| `/api set search_provider auto\|serpapi\|brave\|duckduckgo_direct` | Search backend for `web_search` |
 | `/api models` | List available models |
-| `/api status` | Show current provider status |
+| `/api show` | Display current configuration |
+| `/api providers` | List the provider ids and setup hints |
 | `/api alias <name> <model>` | Create a model alias |
 | `/api alias` | List all model aliases |
 | `/api alias <name> --delete` | Remove a model alias |
@@ -1740,7 +1746,7 @@ CLIO separates **color** (themes) from **layout** (styles), giving you full cont
 
 ### Styles (Layout + Colors)
 
-25 built-in styles that control both colors and UI formatting:
+26 built-in styles that control both colors and UI formatting:
 
 | Style | Description |
 |-------|-------------|
@@ -1769,6 +1775,7 @@ CLIO separates **color** (themes) from **layout** (styles), giving you full cont
 | `slate` | Subdued gray-blue |
 | `photon` | Clean, modern |
 | `console` | Simple console |
+| `hotdog-stand` | Carnival/fairground palette - mustard yellow, ketchup red, relish green |
 
 ```text
 /style dracula
@@ -1977,45 +1984,6 @@ The result is an AI assistant that gets smarter with every session, works autono
 
 ---
 
-## Quick Reference
-
-### Essential Shortcuts
-
-| Action | Command |
-|--------|---------|
-| Start new session | `clio --new` |
-| Resume last session | `clio --resume` |
-| Get help | `/help` |
-| Switch provider | `/api set provider <name>` |
-| Switch model | `/api set model <name>` |
-| Change appearance | `/style <name>` |
-| Undo AI changes | `/undo` |
-| Check costs | `/billing` |
-| Exit | `/exit` |
-
-### Key Hashtags
-
-| Hashtag | Use When |
-|---------|----------|
-| `#file:path` | You want the AI to see a specific file |
-| `#codebase` | You want the AI to understand your project structure |
-| `#folder:path` | You want the AI to see what's in a directory |
-
-### Getting Started
-
-1. Install CLIO (see [INSTALLATION.md](INSTALLATION.md))
-2. Run `clio --new`
-3. Type `/api login` to authenticate with GitHub Copilot
-4. Start asking CLIO to do things!
-
----
-
-**For technical details:**
-- [Architecture](ARCHITECTURE.md) - System design internals
-- [Developer Guide](DEVELOPER_GUIDE.md) - Contributing to CLIO
-
----
-
 ## 21. OpenSpec Integration
 
 CLIO has native support for [OpenSpec](https://github.com/Fission-AI/OpenSpec), a spec-driven development framework that helps you and the AI agree on what to build before any code is written.
@@ -2116,4 +2084,45 @@ rules:
 ```
 
 The `context` is injected into every artifact's creation instructions. The `rules` are per-artifact additional guidance.
-- [User Guide](USER_GUIDE.md) - Detailed usage instructions
+
+See also: [User Guide](USER_GUIDE.md) - detailed usage instructions.
+
+---
+
+## Quick Reference
+
+### Essential Shortcuts
+
+| Action | Command |
+|--------|---------|
+| Start new session | `clio --new` |
+| Resume last session | `clio --resume` |
+| Get help | `/help` |
+| Switch provider | `/api set provider <name>` |
+| Switch model | `/api set model <name>` |
+| Change appearance | `/style <name>` |
+| Undo AI changes | `/undo` |
+| Check costs | `/billing` |
+| Exit | `/exit` |
+
+### Key Hashtags
+
+| Hashtag | Use When |
+|---------|----------|
+| `#file:path` | You want the AI to see a specific file |
+| `#codebase` | You want the AI to understand your project structure |
+| `#folder:path` | You want the AI to see what's in a directory |
+
+### Getting Started
+
+1. Install CLIO (see [INSTALLATION.md](INSTALLATION.md))
+2. Run `clio --new`
+3. Type `/api login` to authenticate with GitHub Copilot
+4. Start asking CLIO to do things!
+
+---
+
+**For technical details:**
+- [Architecture](ARCHITECTURE.md) - System design internals
+- [Developer Guide](DEVELOPER_GUIDE.md) - Contributing to CLIO
+

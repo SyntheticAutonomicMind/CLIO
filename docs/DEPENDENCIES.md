@@ -54,11 +54,12 @@ All typically pre-installed on Unix-like systems:
 | `curl` | HTTP requests, API calls, updates | curl |
 | `stty` | Terminal mode control | coreutils |
 | `tput` | Terminal capability queries | ncurses-bin |
+| `script` | PTY capture for passthrough shell commands | util-linux |
 | `tar` | Archive extraction for updates | tar |
 
 **Verify:**
 ```bash
-which git curl stty tput tar
+./check-deps      # checks perl, git, curl, stty, tput, script, tar
 ```
 
 **Install if missing:**
@@ -88,12 +89,18 @@ No installation needed - these ship with Perl 5.32+:
 | `JSON::PP` | JSON parsing (auto-upgraded to JSON::XS if available) |
 | `File::*` | File operations (Spec, Path, Basename, Copy, Find, Temp) |
 | `Time::HiRes`, `Time::Piece` | Time operations |
-| `Digest::MD5` | Checksums |
+| `Digest::MD5`, `Digest::SHA` | Checksums |
 | `Encode` | UTF-8 handling |
 | `POSIX` | System interfaces, process groups |
 | `Cwd` | Directory operations |
-| `Getopt::Long` | Command-line parsing |
-| `Term::ReadKey` | Terminal input (bundled with CLIO in `lib/`) |
+| `Fcntl`, `Scalar::Util`, `Text::ParseWords`, `Storable` | Core utilities |
+| `IO::Select`, `IO::Socket::INET`, `IO::Socket::UNIX` | Broker socket, multiplexer |
+| `HTTP::Tiny` | HTTP requests |
+| `FindBin` | Locating the checkout |
+
+`Term::ReadKey` is not used: `CLIO::Compat::Terminal` provides `ReadKey`,
+`ReadMode` and terminal-size helpers itself, without Term::ReadKey or `stty`.
+`Getopt::Long` is used only by the repo-local `tools/*.pl` scripts.
 
 ---
 
@@ -131,7 +138,7 @@ When running inside a multiplexer, CLIO executes terminal commands in a separate
 |-------------|-----------|
 | tmux | `$TMUX` environment variable |
 | GNU Screen | `$STY` environment variable |
-| Zellij | `$ZELLIJ_SESSION_NAME` environment variable |
+| Zellij | `$ZELLIJ` environment variable |
 
 ### MCP (Model Context Protocol) Support
 

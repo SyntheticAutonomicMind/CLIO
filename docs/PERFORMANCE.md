@@ -9,7 +9,7 @@ This document describes CLIO's performance characteristics and optimization stra
 
 | Metric | Typical Value | Notes |
 |--------|---------------|-------|
-| Module load time | 70-100ms | 143 modules, lazy loading where possible |
+| Module load time | 70-100ms | 196 modules, lazy loading where possible |
 | Tool execution (file ops) | 0.3-1ms | File I/O dominates |
 | Session save | 1-2ms | Atomic write pattern |
 | Session load | 20-25ms | Scales with history size |
@@ -67,7 +67,8 @@ CLIO caches computed results that don't change during a session:
 - **Theme colors** - Color lookup results (`_color_cache`)
 - **Tool definitions** - API tool schemas (`_definitions_cache`)
 - **Tools prompt** - System prompt tool section (`_tools_section_cache`)
-- **Token estimates** - Message token counts (cached after first calculation)
+- **Compressed tail** - The `<thread_summary>` for the dropped turns, keyed on a
+  digest of the dropped content (`_compressed_tail_cache` in `ContextBuilder`)
 
 Caches are invalidated when the underlying state changes (e.g., theme switch, tool registration).
 
@@ -86,7 +87,7 @@ The `MessageValidator` trims messages before each API call using a token-budget 
 
 ### Projection Selection
 
-Before the validator runs, `ContextBuilder::build_projection` selects which turns to include. Turns are added newest-first while they fit within 70% of the available budget; when the total exceeds that, old turns are dropped until it is below 55%. The compressed summary of dropped turns is capped at max(0.5% of the window, 10% of the dropped tokens), up to 4% of the prompt budget.
+Before the validator runs, `ContextBuilder::build_projection` selects which turns to include. Turns are added newest-first while they fit within 70% of the available budget; when the total exceeds that, old turns are dropped until it is below 55%. The compressed summary of dropped turns is capped at max(0.5% of the window, 10% of the dropped tokens), and never above 15% of the budget the kept turns leave free (with the 0.5% floor as a floor).
 
 See [Context Management](CONTEXT_MANAGEMENT.md) for the full pipeline and the budget arithmetic.
 
@@ -94,15 +95,15 @@ See [Context Management](CONTEXT_MANAGEMENT.md) for the full pipeline and the bu
 
 If an API call returns `token_limit_exceeded` despite proactive trimming:
 
-1. **Escalation 1:** Keep messages fitting 50% of max prompt tokens
-2. **Escalation 2:** Aggressive trim with compressed recovery context
-3. **Escalation 3:** Emergency reset to system prompt + last user message
+1. **First retry:** keep the recent messages that fit the prompt budget
+2. **Second retry:** keep the last 25% plus the most recent user message
+3. **Third retry:** keep the last user message and the two messages before it
 
 Each escalation injects a thread summary and recovery context (git state, todo state) so the agent can continue without interruption.
 
 ### Key Design Decisions
 
-- The **most recent** user message is always preserved (not the first)
+- Both the **first** and the **most recent** user message are pinned, so the original task and the live request always survive
 - Thread summaries extract file paths, git commits, and collaboration decisions
 - Recovery injection includes git recent commits and working tree status
 - The agent is instructed to continue without announcing recovery
@@ -162,14 +163,14 @@ Known performance considerations:
    - Activity-based idle timeout (default 300s) prevents hangs
    - Process groups ensure clean cleanup on timeout
 
-4. **Context trimming** - Runs every iteration after the first
-   - Token estimation is fast (cached, heuristic-based)
+4. **Context trimming** - Runs on every iteration, including the first
+   - Token estimation is a heuristic character count (no tokenizer)
    - Budget walk is O(n) over message count
    - Compression uses existing message content (no API call)
 
 ## Module Load Analysis
 
-With 143 modules, CLIO starts quickly (~70-100ms):
+With 196 modules, CLIO starts quickly (~70-100ms):
 
 | Component | Approx. Load Time |
 |-----------|-------------------|
@@ -183,7 +184,7 @@ With 143 modules, CLIO starts quickly (~70-100ms):
 Lazy loading is not implemented for core modules because:
 1. Total startup time is already excellent
 2. Core modules (APIManager, Chat, WorkflowOrchestrator) are always needed
-3. Optional features (Architect, MCP, OpenSpec) already load on demand
+3. Optional features (MCP, OpenSpec, plugins) already load on demand
 
 ## Profiling
 

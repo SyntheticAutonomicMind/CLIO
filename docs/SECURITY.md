@@ -33,7 +33,7 @@ covers keys, not source code or prompts.
 
 If you select a gateway, a second operator sits in that path and forwards your
 requests to models authored by other labs. CLIO labels these providers in
-`/api providers`, `/api provider <name>`, and on switch, so the choice is
+`/api providers`, `/api set provider <name>`, and on switch, so the choice is
 visible. Review the provider's own retention policy before using one on
 sensitive work. Local inference (`llama.cpp`, `lmstudio`) keeps everything on
 your machine if that is a requirement.
@@ -239,10 +239,10 @@ only ever sees `bash deploy.sh` or `./deploy.sh`, so a write that skipped this
 check would put a script on disk that nothing had read. The only thing standing
 between a written script and its execution is this scan.
 
-`security_level=relaxed` used to skip the scan entirely. It now scans like
-every other level and reports the same findings with everything below `critical`
-labelled `low`. Critical findings keep their severity and still block the write.
-The approval prompt states which happened:
+`security_level=relaxed` scans like every other level and reports the same
+findings with everything below `critical` labelled `low`. Critical findings
+keep their severity and still block the write. The approval prompt states which
+happened:
 
 ```text
   Security | deploy.sh
@@ -539,6 +539,7 @@ clio --sandbox --new
 | Auth | `lib/CLIO/Security/Auth.pm` | OAuth |
 | PathAuthorizer | `lib/CLIO/Security/PathAuthorizer.pm` | File access control |
 | Authz | `lib/CLIO/Security/Authz.pm` | OO interface |
+| SandboxPath | `lib/CLIO/Security/SandboxPath.pm` | Symlink-safe path containment for sandbox mode |
 | AuthorizationRelay | `lib/CLIO/Security/AuthorizationRelay.pm` | Authorization token forwarding |
 | GrantStore | `lib/CLIO/Security/GrantStore.pm` | Approval grant table: grant, check, expiry, export/restore |
 | Consent | `lib/CLIO/Security/Consent.pm` | The one approval vocabulary: options text, answer parsing, grant types |

@@ -160,7 +160,7 @@ flowchart TD
 - Additional providers configurable
 
 **Provider Configuration:**
-Configure via `/api set provider <name>` or environment variables. Run `/api list` to see available providers. Model selection is provider-specific - use `/api set model <model>` to choose.
+Configure via `/api set provider <name>` or environment variables. Run `/api providers` to see available providers. Model selection is provider-specific - use `/api set model <model>` to choose.
 
 **Note:** Specific models vary by provider and change over time. Configure the model that fits your needs after selecting a provider.
 
@@ -203,23 +203,33 @@ $registry->register_tool(CLIO::Tools::TerminalOperations->new());
 ```
 
 **Tool Definition Format:**
+
+Each operation is published as its own callable, so the model never has to
+nest an `operation` field inside another tool's arguments. For example:
+
 ```json
 {
   "type": "function",
   "function": {
-    "name": "file_operations",
-    "description": "Perform file operations...",
+    "name": "read_file",
+    "description": "Read file content with optional line range",
     "parameters": {
       "type": "object",
       "properties": {
-        "operation": {...},
-        "path": {...}
+        "path": {...},
+        "start_line": {...},
+        "end_line": {...}
       },
-      "required": ["operation"]
+      "required": ["path"]
     }
   }
 }
 ```
+
+The grouping module name (`file_operations`) is not callable in that case -
+the registry derives the per-operation definitions from the tool's dispatch
+table and contract. A module that has a single operation keeps its own name
+(`terminal_operations`, `interact`, `apply_patch`).
 
 #### 4. Session Manager (`lib/CLIO/Session/Manager.pm`)
 
@@ -232,10 +242,10 @@ $registry->register_tool(CLIO::Tools::TerminalOperations->new());
 **Session Structure:**
 ```json
 {
-  "id": "sess_20260118_143052",
-  "created_at": "2026-01-18T14:30:52Z",
-  "model": "<configured-model>",
-  "conversation": [
+  "created_at": 1795983757,
+  "selected_model": "<provider>/<model>",
+  "working_directory": "/path/to/project",
+  "history": [
     {
       "role": "user",
       "content": "Hello"
@@ -245,12 +255,15 @@ $registry->register_tool(CLIO::Tools::TerminalOperations->new());
       "content": "Hi! How can I help?"
     }
   ],
-  "state": {
-    "tool_results": {...},
-    "metadata": {...}
-  }
+  "stm": [],
+  "yarn": {},
+  "billing": {},
+  "context_stats": []
 }
 ```
+
+The session id is the file name (`<session-uuid>.json`), not a field inside
+the file.
 
 **Session Lifecycle:**
 ```text
@@ -382,12 +395,12 @@ sub route_operation {
 - status, log, diff, branch, commit, push, pull, blame, stash, tag, worktree
 
 **TerminalOperations** (`lib/CLIO/Tools/TerminalOperations.pm`)
-- execute_command (with ESC interrupt and process group isolation)
-- validate_command
+- exec (with ESC interrupt and process group isolation)
+- validate
 
 **MemoryOperations** (`lib/CLIO/Tools/MemoryOperations.pm`)
 - store, retrieve, search, list, delete
-- recall_sessions, add_discovery, add_solution, add_pattern
+- recall_sessions, add_discovery, add_solution, add_pattern, add_corroboration
 - update_ltm, prune_ltm, ltm_stats
 
 **TodoList** (`lib/CLIO/Tools/TodoList.pm`)
@@ -397,14 +410,14 @@ sub route_operation {
 - fetch_url, search_web
 
 **CodeIntelligence** (`lib/CLIO/Tools/CodeIntelligence.pm`)
-- list_usages, search_history
+- list_usages, outline, search_history
 
 **Interact** (`lib/CLIO/Tools/Interact.pm`)
 - request_input (collaboration checkpoints)
 
 **SubAgentOperations** (`lib/CLIO/Tools/SubAgentOperations.pm`)
 - spawn, list, status, wait, kill, killall
-- inbox, acknowledge, history, send, broadcast
+- inbox, acknowledge, history, send, broadcast, report
 
 **RemoteExecution** (`lib/CLIO/Tools/RemoteExecution.pm`)
 - execute_remote, execute_parallel, prepare_remote
@@ -412,6 +425,12 @@ sub route_operation {
 
 **ApplyPatch** (`lib/CLIO/Tools/ApplyPatch.pm`)
 - apply_patch (diff-based file editing)
+
+**SkillOperations** (`lib/CLIO/Tools/SkillOperations.pm`)
+- list, load, create (registered when `auto_discover_skills` is on)
+
+**BusOperations** (`lib/CLIO/Tools/BusOperations.pm`)
+- send, inbox, acknowledge, history, status, peers (registered when `bus_connect` is on)
 
 **MCPBridge** (`lib/CLIO/Tools/MCPBridge.pm`)
 - Bridge to MCP tool servers
@@ -434,22 +453,18 @@ my $safe_path = File::Spec->canonpath($path);
 
 ### Command Injection Prevention
 
-Terminal operations should validate inputs (currently basic implementation).
-
-**Future improvement:**
-```perl
-# Whitelist-based validation
-# Input sanitization
-# Use IPC::Run instead of system() when available
-```
+`TerminalOperations` classifies every command with
+`CLIO::Security::CommandAnalyzer` (risk categories: network, credential
+access, system destructive) and asks for approval on high-risk commands.
+Commands run in their own process group with an idle timeout.
 
 ### API Token Security
 
-Tokens stored in environment variables, never in code or sessions.
+Tokens live in the config directory, not in code or session files:
 
-```perl
-$ENV{GITHUB_COPILOT_TOKEN}  # Not stored in session files
-```
+- `~/.clio/config.json` - `api_keys` (one per provider)
+- `~/.clio/github_tokens.json` - GitHub Copilot OAuth tokens (chmod 0600)
+- `CLIO_API_KEY` - environment fallback for CI and remote execution
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -457,31 +472,33 @@ $ENV{GITHUB_COPILOT_TOKEN}  # Not stored in session files
 
 ### Environment Variables
 
-**Primary configuration method:**
 ```bash
-GITHUB_COPILOT_TOKEN  # AI provider token (default)
-OPENAI_API_KEY        # OpenAI provider
-DEEPSEEK_API_KEY      # DeepSeek provider
-CLIO_SESSION_DIR      # Custom session directory
-CLIO_MODEL            # Model selection
-CLIO_LOG_LEVEL        # Debug level (automatically set by --debug flag)
+CLIO_API_KEY          # Credential fallback when the provider has no key configured
+CLIO_CONFIG_DIR       # Config directory (default ~/.clio)
+CLIO_HOME             # Alternative base/config directory
+CLIO_LOG_LEVEL        # Log level (set by --debug)
+CLIO_SESSION_DIR      # Session directory (used by skill_operations)
+ANTHROPIC_API_KEY     # Anthropic credential (Anthropic provider only)
 ```
 
 ### Configuration File
 
-**Optional YAML config** (`~/.clio/config.yaml`):
-```yaml
-ai_provider: github_copilot
-model: <model-name>
-session:
-  directory: ~/.clio/projects/<uuid>/sessions
-logging:
-  level: info
+`~/.clio/config.json` (JSON; written by `/api set` and `/config set`):
+
+```json
+{
+  "provider": "github_copilot",
+  "model": "github_copilot/gpt-4.1",
+  "api_keys": { "openai": "sk-..." },
+  "working_directory": "/path/to/project",
+  "style": "dark",
+  "theme": "default"
+}
 ```
 
 **Precedence:** Environment variables > Config file > Defaults
 
-**Note:** Use `/api list` to see available providers and `/api help` for configuration guidance. Model availability depends on the selected provider.
+**Note:** Use `/api providers` to see available providers and `/api help` for configuration guidance. Model availability depends on the selected provider.
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -490,20 +507,20 @@ logging:
 ### Adding Tools
 
 1. Create `lib/CLIO/Tools/NewTool.pm` extending `Tool.pm`
-2. Implement `route_operation()` method
-3. Register in `Registry.pm`
+2. Declare the operations in `dispatch_table()`, `operation_contract()` and `operation_summaries()`
+3. Add the tool's spec to `CLIO::Tools::Registry` (`standard_tool_specs` or `conditional_tool_specs`)
 
 ### Adding AI Providers
 
-1. Create `lib/CLIO/Core/Providers/NewProvider.pm`
-2. Implement `send_request()` and `parse_response()`
-3. Add detection logic in `APIManager.pm`
+1. Add the entry to `%PROVIDERS` in `lib/CLIO/Providers.pm`
+2. Set `third_party_gateway`, `reasoning_schema`, and `max_context_tokens`
+3. Add the provider row to `docs/PROVIDERS.md`
 
 ### Adding UI Themes
 
-1. Define color scheme in `Theme.pm`
-2. Add templates for output formats
-3. Switch via configuration
+1. Define color scheme in `themes/` (`.theme`)
+2. Add a color style in `styles/` (`.style`)
+3. Switch via `/theme` or `/style`
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -533,36 +550,6 @@ while (my $chunk = read_stream()) {
 - JSON files (human-readable but compact)
 - Optional compression for large sessions
 - Periodic cleanup of old sessions
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-## Implemented Features
-
-The following were previously listed as future enhancements but are now implemented:
-
-1. **Plugin System** - Implemented via PluginManager.pm and PluginBridge.pm
-2. **Protocol Layer** - Not implemented. The tool architecture in `lib/CLIO/Tools/` is the active layer. `CLIO::Protocols::Puppeteer` is a helper class for multi-project coordination, not a protocol.
-3. **Multi-Session** - Managed via Session/Manager.pm with session locking
-4. **MCP Integration** - Model Context Protocol support via lib/CLIO/MCP/
-
-## Extension Points
-
-### Adding Tools
-
-1. Create `lib/CLIO/Tools/NewTool.pm` extending `Tool.pm`
-2. Implement `route_operation()` method
-3. Register in `Registry.pm`
-
-### Adding AI Providers
-
-1. Add provider configuration in `lib/CLIO/Providers.pm`
-2. Implement provider-specific handling in `APIManager.pm` if needed
-
-### Adding UI Themes
-
-1. Define color scheme in `Theme.pm`
-2. Add templates for output formats
-3. Switch via `/theme` command
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -613,4 +600,3 @@ flowchart TD
 **For more information:**
 - [DEVELOPER_GUIDE.md](../DEVELOPER_GUIDE.md) - How to extend CLIO
 - [TOOLS.md](TOOLS.md) - Complete tool reference
-- [PROTOCOLS.md](PROTOCOLS.md) - Protocol specifications

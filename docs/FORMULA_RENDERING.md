@@ -5,7 +5,7 @@
 
 ## Overview
 
-CLIO now renders LaTeX mathematical formulas with Unicode symbol conversion, making mathematical content readable in the terminal. Both inline and display-level formulas are supported.
+CLIO renders LaTeX mathematical formulas with Unicode symbol conversion, making mathematical content readable in the terminal. Both inline and display-level formulas are supported.
 
 ## Features
 

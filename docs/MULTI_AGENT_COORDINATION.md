@@ -13,6 +13,13 @@ CLIO supports parallel multi-agent collaboration where multiple AI agents work o
 
 All three levels share the same coordination infrastructure: broker messaging, file/git locking, status relay, and host protocol events.
 
+For a peer AI outside this hierarchy - another CLIO instance, or a different
+assistant altogether - there is a separate mechanism: the inter-agent bus,
+described in [BUS.md](BUS.md). A bus peer is not a sub-agent: the broker
+(the Unix socket above) coordinates the agents you spawn, while the bus
+carries messages between independent participants over HTTP. Its tool is
+`bus_operations`; `agent_operations` does not address peers.
+
 ---
 
 ## Architecture
@@ -270,8 +277,8 @@ while the broker still holds it unread.
 
 - Agent spawns, executes single task, exits
 - Uses `exec` to replace process with full CLIO
-- Default model: `gpt-4.1` (via GitHub Copilot) or `minimax-m2.7` (via MiniMax)
-- Iteration limit: 75 (non-interactive default)
+- Default model: the parent session's current model (override with `--model`)
+- Iteration limit: 200 (`DEFAULT_MAX_ITERATIONS` for a non-interactive run)
 - Good for: Independent parallel tasks
 
 ### Persistent Mode
@@ -580,7 +587,12 @@ Sub-agents have certain tools blocked to prevent coordination issues:
 | Tool | Reason |
 |------|--------|
 | `remote_execution` | Cannot spawn work on remote systems (prevents complexity) |
-| `/subagent spawn` | Cannot spawn additional sub-agents (prevents fork bombs) |
+| `agent_operations` | Cannot spawn additional sub-agents or address agents (prevents fork bombs) |
+| `bus_operations` | Sub-agents are not on the inter-agent bus |
+
+The restriction is the `subagent_blocked` flag on the tool's entry in
+`CLIO::Tools::Registry::conditional_tool_specs` - the whole tool is left out
+of a sub-agent session, so its callables are not advertised.
 
 ### Coordination-Required Tools
 
@@ -732,7 +744,11 @@ All messages are newline-delimited JSON:
 |----------|---------|
 | `CLIO_HOST_PROTOCOL` | Enables OSC event emission (set by host app) |
 | `CLIO_PUPPETEER` | Set on child agents to indicate delegated context |
-| `CLIO_PARENT_SESSION` | Session ID of the spawning parent |
+| `CLIO_PUPPETEER_PROJECT` | The child's project name (from `working_dir`) |
+| `CLIO_BROKER_SESSION` | The broker session id the agent belongs to |
+| `CLIO_BROKER_AGENT_ID` | The agent's broker id |
+| `CLIO_AGENT_ID` / `CLIO_SESSION_ID` | Corroboration identity for LTM entries |
+| `IS_SUBAGENT` | Set to 1 on a spawned agent |
 
 ### Dependencies
 
@@ -754,7 +770,7 @@ All messages are newline-delimited JSON:
 ### Security
 
 - Unix sockets (local-only, no network exposure)
-- File permissions (0777 - writable by same user)
+- Socket directory and socket are `0700` (owner only)
 - Process isolation (fork-based agents)
 - No sensitive data in messages
 - **Authorization relay** for security prompts (see below)
@@ -845,10 +861,8 @@ sequenceDiagram
 
 - [FEATURES.md](FEATURES.md) - Feature overview (sections 11, 16, 21)
 - [ARCHITECTURE.md](ARCHITECTURE.md) - System architecture
+- [BUS.md](BUS.md) - The inter-agent bus (peers that are not sub-agents)
 - [REMOTE_EXECUTION.md](REMOTE_EXECUTION.md) - Remote agent execution
 - [USER_GUIDE.md](USER_GUIDE.md) - User documentation
 - [AGENTS.md](../AGENTS.md) - Development reference
 
----
-
-*Last updated: 2026-04-14*

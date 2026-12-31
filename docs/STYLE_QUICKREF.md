@@ -125,7 +125,7 @@ normal=@WHITE@
 muted=@DIM@@WHITE@
 ```
 
-## Available Styles (25)
+## Available Styles (26)
 
 **Modern:** console, default, greyscale, light, dark, slate, solarized-dark, 
 solarized-light, nord, dracula
@@ -134,6 +134,8 @@ solarized-light, nord, dracula
 green-screen, photon, retro-rainbow, vt100
 
 **Flair/Nature:** monokai, synthwave, cyberpunk, matrix, ocean, forest
+
+**Novelty:** hotdog-stand
 
 ## Theme Templates
 
@@ -148,5 +150,5 @@ Templates are rendered at display time with style token substitution.
 ## More Info
 
 Full guide: `docs/STYLE_GUIDE.md`
-Schema: `scratch/style_schema_v2.txt`
+Style format and catalog: `styles/README.md`
 Examples: `styles/` directory

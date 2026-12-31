@@ -204,7 +204,10 @@ clio/
           SubAgentOperations.pm # Multi-agent
           RemoteExecution.pm    # Remote SSH execution
           ApplyPatch.pm         # Patch application
+          SkillOperations.pm    # Skill catalog and loading
+          BusOperations.pm      # Inter-agent bus
           MCPBridge.pm          # MCP tool bridge
+          PluginBridge.pm       # Plugin tool bridge
       UI/                   # User interface
           Chat.pm           # Chat interface
           Markdown.pm       # Markdown renderer
@@ -239,6 +242,7 @@ clio/
           FileVault.pm      # Targeted file backup for undo
           Export.pm         # Session export to HTML
           Lock.pm           # Session locking
+          Maintenance.pm    # Session retention and pruning
       Coordination/         # Multi-agent coordination
           Broker.pm         # Coordination server (auto-exits after 5 min idle)
           Client.pm         # Broker connection API
@@ -251,6 +255,9 @@ clio/
           PathAuthorizer.pm # File access control
           SecretRedactor.pm # PII/secret redaction
           InvisibleCharFilter.pm  # Invisible Unicode character defense
+          Consent.pm        # Interactive consent prompts
+          GrantStore.pm     # Persistent approval grants
+          SandboxPath.pm    # Sandbox path resolution
       Memory/               # Context/memory
           ShortTerm.pm      # Conversation context
           LongTerm.pm       # Persistent memory
@@ -285,6 +292,16 @@ clio/
           AnthropicXMLParser.pm  # XML-format tool call parser
           YAML.pm           # Lightweight YAML parser
           ConfigPath.pm     # Config path resolution
+          AtomicWrite.pm    # Atomic file writes
+          DisplayWidth.pm   # Terminal display width
+          RateLimit.pm      # Rate limit helpers
+          ShellSyntax.pm    # Shell syntax parsing
+          Curl.pm           # curl transport wrapper
+          Proxy.pm          # Proxy environment handling
+          UUID.pm           # UUID generation
+          ImageAttachment.pm  ImageDisplay.pm
+          CABundle.pm       # CA bundle resolution
+          Temp.pm           # Temporary path helpers
       Spec/                 # OpenSpec integration
           Manager.pm        # Spec lifecycle management
       Test/                 # Testing utilities
@@ -292,7 +309,7 @@ clio/
       Compat/               # Compatibility layers
           HTTP.pm  Terminal.pm
   docs/                     # User documentation
-  styles/                   # Color style files (25 styles, not themes)
+  styles/                   # Color style files (26 styles, not themes)
   tests/                    # Test suites
   # Sessions are stored in ~/.clio/projects/<uuid>/sessions/
 ```
@@ -512,34 +529,30 @@ sub handle_operation2 {
 
 **2. Register the Tool**
 
-Edit `lib/CLIO/Tools/Registry.pm`:
+The tool surface is data-driven: `WorkflowOrchestrator::_register_default_tools` registers the specs that `CLIO::Tools::Registry` publishes, and `Registry::get_tool_definitions` turns the same specs into the definitions the model sees.
+
+Add the module to `standard_tool_specs` in `lib/CLIO/Tools/Registry.pm`:
 
 ```perl
-use CLIO::Tools::MyNewTool;
+sub standard_tool_specs {
+    return [
+        { name => 'file_operations',     module => 'CLIO::Tools::FileOperations' },
+        # ... existing tools ...
+        { name => 'my_new_tool',         module => 'CLIO::Tools::MyNewTool' },
+    ];
+}
 ```
 
-Tool registration in WorkflowOrchestrator is data-driven. Add your tool to the `@tool_defs` array in `_register_default_tools()`:
+Tools in that list are registered for every session and are subject to `--enable`/`--disable` filtering.
 
-```perl
-# In WorkflowOrchestrator::_register_default_tools()
-my @tool_defs = (
-    # ... existing tools ...
-    {
-        name  => 'my_new_tool',
-        class => 'CLIO::Tools::MyNewTool',
-        args  => { debug => $self->{debug} },
-    },
-);
-```
-
-Tools listed here are automatically subject to `--enable`/`--disable` filtering. If a tool should only register when a specific config key is set (like `enable_remote` for RemoteExecution), add a `config_gate` key:
+A tool that registers only when a config key is set lives in `conditional_tool_specs` instead:
 
 ```perl
 {
-    name        => 'my_new_tool',
-    class       => 'CLIO::Tools::MyNewTool',
-    args        => { debug => $self->{debug} },
-    config_gate => 'enable_my_tool',  # only registers if this config key is truthy
+    name             => 'my_new_tool',
+    module           => 'CLIO::Tools::MyNewTool',
+    config_key       => 'enable_my_tool',  # registered only when this config key is truthy
+    subagent_blocked => 1,                 # optional: omit in sub-agent sessions
 },
 ```
 

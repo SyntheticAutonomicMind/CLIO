@@ -973,7 +973,7 @@ No API key needed - connects to `http://localhost:8080` by default.
 
 **Custom Port:**
 ```bash
-/api set api_base http://localhost:9000/v1/chat/completions
+/api set base http://localhost:9000/v1/chat/completions
 ```
 
 ---
@@ -1135,15 +1135,16 @@ Curl `--max-time` timeouts (returned as HTTP 599) are classified as `connection_
 
 ### Environment Variables
 
-You can also configure CLIO via environment variables:
+The provider and model come from the config (`/api set provider`,
+`/api set model`). The one credential variable CLIO reads is `CLIO_API_KEY`:
+it supplies the key when the selected provider has none configured (CI runs,
+remote execution). `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` and the
+Anthropic workload-identity variables are read only for the Anthropic
+provider - see [Anthropic](#anthropic) above.
 
 ```bash
-export CLIO_PROVIDER=openai
 export CLIO_API_KEY=sk-...
-export CLIO_MODEL=model-name
 ```
-
-Configuration precedence: `/api set` commands > environment variables > defaults
 
 ---
 

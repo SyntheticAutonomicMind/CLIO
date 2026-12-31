@@ -66,6 +66,7 @@ MCP servers are configured in `~/.clio/config.json` under the `mcp` key:
 | `enabled` | Boolean | Set to `false` to disable without removing config |
 | `environment` | Object | Extra environment variables (local servers only) |
 | `timeout` | Number | Connection/request timeout in seconds (default: 30) |
+| `auth` | Object | OAuth 2.0 config: `{ "type": "oauth", "authorization_url", "token_url", "client_id", ... }` |
 
 ### Example: Local Server
 
@@ -260,7 +261,8 @@ CLIO supports OAuth 2.0 with PKCE for MCP servers that require authentication:
     "protected-server": {
       "type": "remote",
       "url": "https://mcp.example.com/api",
-      "oauth": {
+      "auth": {
+        "type": "oauth",
         "authorization_url": "https://auth.example.com/authorize",
         "token_url": "https://auth.example.com/token",
         "client_id": "your-client-id",

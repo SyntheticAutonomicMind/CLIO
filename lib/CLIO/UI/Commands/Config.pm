@@ -532,6 +532,15 @@ sub _config_key_specs {
             type => 'count', group => 'network', label => 'Stall timeout',
             desc => 'Seconds a stalled transfer may idle (0 = disabled)',
         },
+        anthropic_auth_style => {
+            type => 'enum', group => 'network', label => 'Anthropic auth style',
+            desc => 'How the Anthropic credential is sent: auto, bearer, or x-api-key',
+            values => [qw(auto bearer x-api-key)],
+        },
+        anthropic_version => {
+            type => 'string', group => 'network', label => 'Anthropic API version',
+            desc => 'anthropic-version header for Anthropic endpoints (YYYY-MM-DD; empty uses the per-host default)',
+        },
         enable_subagents => {
             type => 'bool', group => 'tools', label => 'Sub-agents',
             desc => 'Expose the agent tool for spawning sub-agents',

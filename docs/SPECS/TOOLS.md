@@ -18,11 +18,13 @@ CLIO provides comprehensive tooling across multiple categories. Every tool opera
 4. [memory_operations](#memory_operations) - 13 operations (session + LTM)
 5. [todo_operations](#todo_operations) - 4 operations (CRUD)
 6. [web_operations](#web_operations) - 2 operations
-7. [code_intelligence](#code_intelligence) - 2 operations
+7. [code_intelligence](#code_intelligence) - 3 operations
 8. [interact](#interact) - 1 operation
-9. [agent_operations](#agent_operations) - 11 operations
+9. [agent_operations](#agent_operations) - 12 operations
 10. [remote_execution](#remote_execution) - 7 operations
 11. [apply_patch](#apply_patch) - 1 operation
+12. [bus_operations](#bus_operations) - 6 operations (conditional)
+13. [skill_operations](#skill_operations) - 3 operations (conditional)
 
 ## Calling convention
 
@@ -379,6 +381,38 @@ Check whether a known file matches a pattern:
 | `history` | View all messages | None |
 | `send` | Send message to agent | `agent_id` (required), `message` (required) |
 | `broadcast` | Send message to all agents | `message` (required) |
+| `report` | Send a status report to the coordinator | `agent_id` (required) |
+
+---
+
+## bus_operations
+
+**Tool:** `bus_operations` (registered only when `bus_connect` is on)
+
+The inter-agent bus. A peer on the bus is not a sub-agent: use the bus callables for it, not `agent_operations`.
+
+| Operation | Description | Required Parameters |
+|-----------|-------------|---------------------|
+| `send` | Send a message to a peer | `peer` (required), `text` (required); optional `kind`, `in_reply_to`, `thread` |
+| `inbox` | Read recent inbound peer messages | `limit` (optional) |
+| `acknowledge` | Send a short ack to the peer for one message | `id` (required) |
+| `history` | Show recent bus traffic, both directions | `peer`, `limit` (optional) |
+| `status` | Show the bus state: identity, peers, traffic | None |
+| `peers` | List configured peers | None |
+
+See [BUS.md](../BUS.md) for the envelope, the HTTP-inbox protocol and the `/bus` command.
+
+---
+
+## skill_operations
+
+**Tool:** `skill_operations` (registered only when `auto_discover_skills` is on)
+
+| Operation | Description | Required Parameters |
+|-----------|-------------|---------------------|
+| `list` | List installed skills | None |
+| `load` | Return the full prompt template for one skill | `name` (required) |
+| `create` | Write a new markdown skill | `name`, `description`, `content` (required); optional `scope` |
 
 ---
 
@@ -431,6 +465,5 @@ Check whether a known file matches a pattern:
 ## See Also
 
 - [Architecture Spec](ARCHITECTURE.md) - Architecture specifications
-- [Protocols Spec](PROTOCOLS.md) - Protocol specifications
 - [Developer Guide](../DEVELOPER_GUIDE.md) - Development standards
 
