@@ -181,9 +181,9 @@ Anthropic, OpenAI, etc.) survives across multi-turn workflows.
         │ ContextBuilder           │
         │ LTM usage block          │
         │ todos                    │
-        │ history (recent/anchor)  │
+        │ history (recent turns)   │
         │ tool results             │
-        │ current user input        │
+        │ current user input       │
         └────────────┬─────────────┘
                      │
                      ▼
@@ -207,7 +207,7 @@ Three concepts, explicitly distinguished:
 3. **Dynamic Projection** — everything that changes per request: LTM usage
    block (via `MessageHistory::messages_to_prose_dynamic`), todos,
    selected history, tool results, current user input, ContextBuilder
-   anchor/recent selection. Delivered as user-context appended to the
+   recent-turn selection. Delivered as user-context appended to the
    current user message or as trailing system messages — never in the
    system prompt.
 
@@ -501,8 +501,8 @@ CLIO has no other protocol modules. The tool architecture in `lib/CLIO/Tools/` i
 graph TD
     A["1. User Input (Chat.pm)<br/>User: 'Please read config.py and explain what it does'"] --> B
     B["2. AI Processing (APIManager -> AI Provider)<br/>- Load system prompt (PromptManager)<br/>- Inject custom instructions (.clio/instructions.md)<br/>- Send to GitHub Copilot/OpenAI/etc.<br/>- Get response with tool calls"] --> C
-    C["3. Tool Selection (ToolCallExtractor)<br/>- AI might request: 'FILE_OPERATION: read config.py'<br/>- Parse and validate tool call"] --> D
-    D["4. Tool Execution (ToolExecutor)<br/>- Invoke FileOperations.pm:read('config.py')<br/>- Tool performs operation on real filesystem<br/>- Return results"] --> E
+    C["3. Tool Call Resolution<br/>- Providers return native tool calls on the response<br/>- Text-only models fall back to ToolCallExtractor, which<br/>  reads tool_call JSON, bracket tool+operation form,<br/>  CALL syntax, DSML, or JSON code blocks, then resolves<br/>  the callable against the registry<br/>- Example: a bracket line naming file_operations and<br/>  write_file, followed by a JSON argument object"] --> D
+    D["4. Tool Execution (ToolExecutor)<br/>- Invoke the read_file callable with path config.py<br/>- Tool performs operation on real filesystem<br/>- Return results"] --> E
     E["5. Response Processing<br/>- Build response with tool results<br/>- Stream back to AI for analysis/explanation<br/>- Or display results to user"] --> F
     F["6. Display (Markdown.pm + Theme.pm)<br/>- Convert markdown formatting to ANSI<br/>- Apply theme colors<br/>- Stream to terminal"] --> G
     G[User sees response]
