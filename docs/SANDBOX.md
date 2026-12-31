@@ -13,7 +13,7 @@ control:
 |------|------|------------------------|----------|
 | **Soft sandbox** | `--sandbox` | CLIO's own path checks and tool gates | yes |
 | **OS sandbox** | `--sandbox-os` | bubblewrap (Linux) or `sandbox-exec` (macOS) around the whole process | no |
-| **Container** | `clio-container` | Docker: only the project is mounted | yes, with Docker |
+| **Container** | `clio-container` | Docker: the project plus a CLIO auth volume are mounted | yes, with Docker |
 
 `clio-sandbox` is a launcher for `--sandbox-os` with per-project state; it is
 not a fourth layer.
@@ -49,12 +49,16 @@ refuses the tools that cannot be contained by a path check.
 | `code_intelligence` | Refused entirely |
 | MCP tools | Refused entirely |
 | Plugin tools | Refused entirely |
+| `bus_operations` | Refused when registered (see note) |
 | `memory_operations`, `todo_operations`, `interact` | Unaffected |
 
 Tools that the sandbox refuses are not registered, so they do not appear in
 the tool list the model is shown. The model is told the boundary in the
 `## Sandbox` section of the system prompt rather than discovering it by
-failing.
+failing. `bus_operations` is the one exception to "not registered": it is
+registered whenever the session has joined the bus, independent of sandbox
+mode, and then refuses every call at runtime ("The --sandbox flag blocks all
+bus operations").
 
 ### Path resolution
 
@@ -143,11 +147,13 @@ Allowed as data under `strict`:
 - The project directory and the config directory
 - The CLIO checkout the process is running from
 - `/usr`, `/bin`, `/sbin`, `/System`, `/Library`, `/dev`, `/private/tmp`,
-  the timezone database, `/opt/homebrew`, the Xcode or Command Line Tools
-  directory (Apple's `/usr/bin/git` is a shim that loads through xcrun), and
-  the interpreter's `@INC` roots
-- The TLS trust store and the name-resolution files: `/private/etc/ssl`,
-  `/private/etc/hosts`, `/private/etc/resolv.conf`, `/private/etc/localtime`,
+  `/private/var/select`, the timezone database, `/opt/homebrew`, `/nix`, the
+  Xcode or Command Line Tools directory (Apple's `/usr/bin/git` is a shim that
+  loads through xcrun), and the interpreter's `@INC` roots
+- The TLS trust store (`/private/etc/ssl`, `/etc/ssl`) and the terminal
+  capability database (`/private/etc/terminfo`, `/etc/terminfo`)
+- The name-resolution and timezone files: `/private/etc/hosts`,
+  `/private/etc/resolv.conf`, `/private/etc/localtime`,
   `/private/etc/protocols`, `/private/etc/services`
 
 Denied under `strict`:
@@ -205,8 +211,10 @@ silently dropped.
   their author identity
 - `/tmp` is a private tmpfs; `/proc` and `/dev` are minimal
 - The child starts with a cleared environment: `TERM`, locale, colour,
-  `XDG_*`, and `CLIO_*` variables (including provider API keys) are passed
-  explicitly
+  `XDG_*`, and `CLIO_*` variables are passed explicitly. A provider key
+  survives only if it is a `CLIO_*` name such as `CLIO_API_KEY`; a
+  provider-specific name like `ANTHROPIC_API_KEY` is cleared and does not
+  reach the sandboxed process
 
 **macOS (sandbox-exec)**
 
@@ -273,6 +281,9 @@ Still refused, because the OS layer does not narrow them:
 - MCP and plugin tools - they spawn external processes whose confinement this
   layer does not assert
 - `code_intelligence` - whole-tool block; use `grep_search` and `read_file`
+- `bus_operations` - the bus is a peer channel, not a filesystem path; the
+  runtime refusal under `--sandbox` still applies, because `--sandbox-os`
+  implies `--sandbox`
 
 ### Informational commands
 
@@ -369,7 +380,8 @@ CLIO_SANDBOX_DRY_RUN=1 ./clio-sandbox ~/project
 ## Container Sandbox (`clio-container`)
 
 For complete filesystem isolation, `clio-container` runs CLIO in Docker with
-the project as the only mount.
+the project mounted at `/workspace`. A second volume holds CLIO's auth state
+(provider configuration) at `/root/.clio` so it persists across runs.
 
 ### Requirements
 
@@ -403,7 +415,7 @@ OS boundary, so the agent may run commands and apply patches inside it.
 
 | Property | Status |
 |----------|--------|
-| Filesystem access | Limited to the mounted project directory |
+| Filesystem access | Limited to the mounted project directory and the auth volume |
 | Write tools | Enabled inside the container |
 | Sandbox mode | Enabled |
 | Container capabilities | All dropped |
