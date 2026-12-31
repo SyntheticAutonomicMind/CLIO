@@ -25,3 +25,4 @@ description: "Common anti-patterns to avoid in CLIO development"
 | Log operational noise at INFO | Demote to `log_debug` |
 | Provide useless stats to the model | Include only actionable work product |
 | Leak framework narration to the model | Inject work product only |
+| Hardcode a model name in a comment, doc, or test | Use a placeholder; keep only provider-required identifiers and the `heuristics.json` family patterns |

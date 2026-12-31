@@ -1036,9 +1036,8 @@ is accepted. CLIO maps its own settings onto that scale:
 
 For gufo, CLIO does not send `temperature`, `top_p` or `top_k` unless you set
 them - the server picks per-mode sampling presets and an explicit request value
-overrides them. Effort is part of the rendered prompt for Qwen, DeepSeek,
-Inkling and NemoChonk, so changing it mid-conversation invalidates the server's
-prompt cache.
+overrides them. Effort is part of the rendered prompt on some model families,
+so changing it mid-conversation invalidates the server's prompt cache.
 
 ---
 

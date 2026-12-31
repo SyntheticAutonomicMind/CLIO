@@ -181,10 +181,10 @@ subtest 'heuristics cover gufo models' => sub {
         'Qwen3.6-35B-A3B',
         'Qwen4 35B-A3B',
         'DeepSeek V4.1 Flash',
-        'Inkling 2 Mini',
-        'NemoChonk-Nano-95B-A7B-Abliterated',
-        'Laguna S 2.1',
-        'Loom package',
+        'Qwen3.5-72B',
+        'DeepSeek V3.2',
+        'Kimi-K2-Instruct',
+        'MiniMax-M4',
     );
     plan tests => scalar(@models);
 

@@ -714,45 +714,6 @@
       }
     },
     {
-      "name": "nemochonk",
-      "pattern": "nemochonk",
-      "priority": 85,
-      "capabilities": {
-        "context_window": 131072,
-        "max_output_tokens": 16384,
-        "supports_tools": 1,
-        "supports_streaming": 1,
-        "supports_vision": 0,
-        "supports_reasoning": 1
-      }
-    },
-    {
-      "name": "inkling",
-      "pattern": "inkling",
-      "priority": 85,
-      "capabilities": {
-        "context_window": 131072,
-        "max_output_tokens": 16384,
-        "supports_tools": 1,
-        "supports_streaming": 1,
-        "supports_vision": 0,
-        "supports_reasoning": 1
-      }
-    },
-    {
-      "name": "loom",
-      "pattern": "\\bloom\\b",
-      "priority": 85,
-      "capabilities": {
-        "context_window": 131072,
-        "max_output_tokens": 16384,
-        "supports_tools": 1,
-        "supports_streaming": 1,
-        "supports_vision": 0,
-        "supports_reasoning": 1
-      }
-    },
-    {
       "name": "qwen-2.5",
       "pattern": "qwen.*2[._]5",
       "priority": 95,

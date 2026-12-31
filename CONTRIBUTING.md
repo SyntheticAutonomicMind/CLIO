@@ -68,6 +68,7 @@ CLIO follows **The Unbroken Method** for human-AI collaboration. Key principles:
 - **CLIO::Util::JSON** instead of `JSON::PP` or `JSON::XS` directly
 - **CLIO::Core::Logger** for debug output (never bare `print STDERR`)
 - **Carp `croak`** for errors (never bare `die`)
+- **No model identity in the tree.** A model name does not belong in code, comments, docs, tests, or commit messages. Allowed: provider-required identifiers (a provider's default model, an example a user must type to reach an endpoint) and the family patterns in `lib/CLIO/Core/model-data/heuristics.json`.
 
 ### Commit Messages
 
