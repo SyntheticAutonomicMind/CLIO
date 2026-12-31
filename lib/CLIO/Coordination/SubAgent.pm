@@ -29,6 +29,56 @@ sub _parse_model_provider {
     return (undef, $model);
 }
 
+=head2 _resolve_child_provider($model, $inherited_provider, $config)
+
+Decide which provider the sub-agent should be configured with, given the model
+id it inherited and the provider the parent session was running on.
+
+The model id's first path segment is only treated as a provider when it names
+a BUILT-IN provider. Custom provider aliases (nimo, flip, trillian - stored in
+Config's custom_providers, each with a base_provider) are not in that registry,
+so an id like "nimo/local_model" parses as un-prefixed. Without the inherited
+provider, the child keeps the parent's DISK provider and sends a model id that
+provider does not serve.
+
+Precedence:
+  1. A built-in provider prefix on the model id wins (it is explicit).
+  2. Otherwise, an inherited provider that is a known built-in OR a known
+     custom alias is adopted.
+  3. Otherwise undef - the caller leaves the provider untouched.
+
+Arguments:
+  $model              - Model id string (e.g. "nimo/local_model")
+  $inherited_provider - Parent session's active provider (may be undef)
+  $config             - CLIO::Core::Config instance (for custom_providers)
+
+Returns:
+  Provider name to configure, or undef to leave the existing provider.
+
+=cut
+
+sub _resolve_child_provider {
+    my ($model, $inherited_provider, $config) = @_;
+
+    # 1. Built-in prefix on the model id is authoritative.
+    my ($model_provider) = _parse_model_provider($model);
+    return $model_provider if $model_provider;
+
+    # 2. Fall back to the parent's provider, but only if it is real. An
+    #    unvalidated set_provider silently no-ops, so guard here to keep the
+    #    log line honest about what was actually applied.
+    return undef unless defined $inherited_provider && length $inherited_provider;
+
+    require CLIO::Providers;
+    return $inherited_provider if CLIO::Providers::provider_exists($inherited_provider);
+
+    my $custom = $config && $config->can('get') ? ($config->get('custom_providers') || {}) : {};
+    return $inherited_provider if exists $custom->{$inherited_provider};
+
+    # 3. Unknown provider - leave the child's provider as-is.
+    return undef;
+}
+
 
 =head2 log_path_for($agent_id)
 
@@ -294,18 +344,27 @@ sub _run_agent_loop {
     # Without this, get_current_model() reads the main session's model from
     # Config, causing all sub-agents to use the parent's model regardless of
     # what was specified at spawn time.
-    my ($model_provider, $model_name) = _parse_model_provider($model);
-    if ($model_provider) {
-        # Model has explicit provider prefix (e.g., "minimax/MiniMax-M3")
-        # Use set_provider to properly configure api_base, api_key, and model
-        $config->set_provider($model_provider);
+    #
+    # The prefix is checked against the built-in registry, which does not
+    # include custom provider aliases (nimo, flip, trillian). An inherited id
+    # like "nimo/local_model" therefore parses as un-prefixed, and setting the
+    # model alone would leave the child on the parent's DISK provider with a
+    # model id that provider does not serve. The parent's active provider is
+    # passed in explicitly to cover that case.
+    my $apply_provider = _resolve_child_provider($model, $options{provider}, $config);
+    if ($apply_provider) {
+        # set_provider configures api_base, api_key, and model together.
+        $config->set_provider($apply_provider);
         $config->set('model', $model, 1);  # Set full model with prefix
-    } else {
+    }
+    else {
         # No provider prefix - just set the model on the existing provider
         $config->set('model', $model, 1);
     }
     
-    log_debug('SubAgent', "Agent $agent_id configured: model=$model provider=" . ($model_provider // $config->get('provider')));
+    log_debug('SubAgent', "Agent $agent_id configured: model=$model provider="
+        . $config->get('provider')
+        . (defined $options{provider} ? " (inherited=$options{provider})" : ''));
     
     # Propagate model routing configuration from the parent session.
     # Without this, the sub-agent gets a fresh Config with empty candidates,

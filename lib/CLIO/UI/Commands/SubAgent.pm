@@ -148,11 +148,15 @@ sub cmd_spawn {
     
     # Parse options (--model, --persistent, --dir, etc)
     my $model;  # default: inherit current session model
+    my $provider;  # default: inherit current session provider
     my $persistent = 0;  # default to oneshot mode
     my $working_dir;  # default: inherit parent's working directory
     
     if ($task =~ s/\s*--model\s+(\S+)\s*/ /) {
         $model = $1;
+    }
+    if ($task =~ s/\s*--provider\s+(\S+)\s*/ /) {
+        $provider = $1;
     }
     if ($task =~ s/\s*--persistent\s*/ /) {
         $persistent = 1;
@@ -222,6 +226,15 @@ sub cmd_spawn {
             return "ERROR: No model specified and could not determine current session model. Use --model <name>.";
         }
     }
+
+    # Inherit the provider the same way: it is what tells the child which
+    # endpoint a model id belongs to when that id's prefix is a custom alias
+    # rather than a built-in provider name.
+    unless ($provider) {
+        my $api = $self->{chat} && $self->{chat}{ai_agent} && $self->{chat}{ai_agent}{api};
+        $provider = $api->get_current_provider()
+            if $api && $api->can('get_current_provider');
+    }
     
     # Clean up extra whitespace
     $task =~ s/^\s+|\s+$//g;
@@ -235,6 +248,7 @@ sub cmd_spawn {
         persistent => $persistent,
         debug => $self->{debug},
     );
+    push @spawn_opts, provider => $provider if defined $provider && length $provider;
     push @spawn_opts, working_dir => $working_dir if $working_dir;
     push @spawn_opts, preloaded_skills => \@preloaded_skills if @preloaded_skills;
     
@@ -988,6 +1002,7 @@ sub cmd_help {
         { header => 'LIFECYCLE', rows => [
             ['/subagent spawn <task>',          'Spawn new sub-agent with task', 35],
             ['  --model <model>',                'Specify AI model (default: current session model)', 35],
+            ['  --provider <provider>',          'Specify provider (default: current session provider)', 35],
             ['  --persistent',                   'Keep agent alive for multiple tasks', 35],
             ['/subagent list',                   'List all sub-agents and their status', 35],
             ['/subagent status <id>',            'Show detailed agent status', 35],

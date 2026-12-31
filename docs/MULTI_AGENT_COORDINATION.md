@@ -278,6 +278,10 @@ while the broker still holds it unread.
 - Agent spawns, executes single task, exits
 - Uses `exec` to replace process with full CLIO
 - Default model: the parent session's current model (override with `--model`)
+- Default provider: the parent session's current provider (override with `--provider`).
+  The provider travels with the model because a custom alias such as
+  `nimo/local_model` does not name a built-in provider, so the model id alone
+  is not enough to reconstruct the parent's endpoint.
 - Iteration limit: 200 (`DEFAULT_MAX_ITERATIONS` for a non-interactive run)
 - Good for: Independent parallel tasks
 

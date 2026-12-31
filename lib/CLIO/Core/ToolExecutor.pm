@@ -386,6 +386,15 @@ sub execute_tool {
         $current_model = $self->{api_manager}->get_current_model();
     }
 
+    # Provider travels with the model. A model id alone is not enough to
+    # reproduce the parent's endpoint: custom provider aliases (nimo, flip,
+    # trillian) are not in the built-in registry, so a child that parses
+    # "nimo/local_model" cannot tell that "nimo" names a provider at all.
+    my $current_provider;
+    if ($self->{api_manager} && $self->{api_manager}->can('get_current_provider')) {
+        $current_provider = $self->{api_manager}->get_current_provider();
+    }
+
     # Protect against SIGPIPE from broken broker socket connections during tool execution
     # This prevents crashes when the broker process dies or network fails mid-tool
     local $SIG{PIPE} = 'IGNORE';
@@ -400,6 +409,7 @@ sub execute_tool {
         file_vault => $self->{file_vault},  # FileVault for undo tracking
         vault_turn_id => $self->{vault_turn_id},  # Current turn ID for vault
         current_model => $current_model,  # Current session model for sub-agents
+        current_provider => $current_provider,  # Current session provider (incl. custom aliases)
         api_manager => $self->{api_manager},  # For model capabilities (dynamic chunk sizing)
     });
     

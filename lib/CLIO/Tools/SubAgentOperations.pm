@@ -413,6 +413,16 @@ sub spawn {
     
     # Use explicitly requested model, or inherit the current session model
     my $model = $params->{model} || ($context && $context->{current_model}) || ($context && $context->{api_manager} && $context->{api_manager}->can('get_current_model') && $context->{api_manager}->get_current_model()) || 'unknown';
+
+    # The provider travels with the model so the child lands on the parent's
+    # endpoint. Needed because a model id's first path segment is only
+    # recognised as a provider if it is a BUILT-IN name: sessions running on a
+    # custom alias (nimo, flip, trillian) produce ids like "nimo/local_model"
+    # that the child would otherwise misread and route to the wrong API.
+    my $provider = ($context && $context->{current_provider})
+        || ($context && $context->{api_manager}
+            && $context->{api_manager}->can('get_current_provider')
+            && $context->{api_manager}->get_current_provider());
     my $persistent = $params->{persistent} ? 1 : 0;
     my $working_dir = $params->{working_dir};
 
@@ -446,6 +456,10 @@ sub spawn {
     $args .= " --persistent" if $persistent;
     $args .= qq{ --dir "$working_dir"} if $working_dir;
     $args .= qq{ --skills "${\(join(',', @preloaded_skills))}"} if @preloaded_skills;
+    # Always passed: the child gives a recognised model prefix precedence, so
+    # this only takes effect when the model id does not name a built-in
+    # provider itself.
+    $args .= " --provider $provider" if $provider;
     
     # Extract model routing config from the parent context so it can be
     # passed through cmd_spawn -> spawn_agent -> _run_agent_loop.
