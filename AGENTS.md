@@ -464,13 +464,22 @@ command_label (cyan), command_value (white).
 
 ## Anti-Patterns (What NOT To Do)
 
-This project's anti-pattern catalog is maintained as a reusable skill. Load it on demand:
+| Anti-Pattern | What To Do |
+|--------------|------------|
+| Label a bug "out of scope" | Fix bugs you find |
+| Assume code behavior | Read the code, investigate first |
+| Create duplicate utility code | Search the codebase for an existing implementation first |
+| Commit without testing | Test syntax, run integration tests |
+| Create giant modules (>1000 lines) | Split into focused, cohesive modules |
+| Skip collaboration checkpoints | Use interact at key decision points |
+| Technical jargon in action_desc | User-focused descriptions |
+| Negative framing in messages | State what IS true and what to do |
+| Changelog-style comments in code | Write comments for the current state - git history holds the why; never narrate what changed or what was removed |
+| Test names narrate history | Assert current behavior - state what IS true; git history is the place for "we used to do X" |
+| Leak framework narration to the model | Inject work product only; never explain the mechanism |
+| Name a model in the tree | Use a placeholder; keep only provider-required identifiers and the `heuristics.json` family patterns |
 
-```
-skill_load(name: "anti-patterns")
-```
-
-In short: fix bugs you find (never "out of scope"), read code before changing it, test before committing, use `log_debug()` not `print STDERR`, never leave TODO/FIXME comments, write comments and tests about the current state rather than narrating history, and never name a model in the tree. The full table lives in `skills/anti-patterns.md`.
+Rules stated elsewhere in this file: `perl -c` before commit and no TODO/FIXME (Pre-Commit Checklist), `croak` not `die` (Module Template), logging levels and `log_debug` over `log_warning` (Logging levels), `scratch/` for working docs (directory table).
 
 ---
 

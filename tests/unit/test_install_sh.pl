@@ -457,7 +457,7 @@ print "\n--- real install.sh copies skills/ ---\n";
                        "real install.sh: repo skills/ installed to target");
 
                     # Verify actual shipped skill files are present
-                    my @expected_skills = qw(init.md design.md review.md test.md fix.md doc.md explain.md design-review.md init-with-prd.md session-handoff.md anti-patterns.md);
+                    my @expected_skills = qw(init.md design.md review.md test.md fix.md doc.md explain.md design-review.md init-with-prd.md session-handoff.md);
                     my $found = 0;
                     for my $skill (@expected_skills) {
                         if (-f "$real_target/skills/$skill") {
@@ -465,7 +465,7 @@ print "\n--- real install.sh copies skills/ ---\n";
                         }
                     }
                     ok($found >= 8,
-                       "real install.sh: $found/11 expected system skill files installed (need >=8)");
+                       "real install.sh: $found/10 expected system skill files installed (need >=8)");
                     # Verify templates subdirectory
                     ok(-d "$real_target/skills/templates",
                        "real install.sh: skills/templates/ installed");
