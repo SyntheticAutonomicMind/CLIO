@@ -33,6 +33,7 @@ use FindBin qw($RealBin);
 use lib "$RealBin/../../lib";
 
 use File::Find;
+use Digest::SHA qw(sha256_hex);
 
 my $ROOT = "$RealBin/../..";
 
@@ -53,10 +54,12 @@ my @ALLOWED_FILES = (
     qr{tests/unit/test_no_model_data_in_source\.pl\z},
 );
 
-my @DENIED = (
-    'abliterated',
-    'nemochonk',
-    'inkling',
+# SHA-256 of each denied term, lowercased. Stored hashed so this file does not
+# carry the terms themselves.
+my @DENIED_SHA256 = qw(
+    3348922e905fd78df57a52469b7bd6d29b7186c1fc75dd33b8f2aafa3ed78dc5
+    4189155503b27fd564f426821298d02436330c26fda3769e4672de9a177ee3ca
+    538c89ff59cdcfdf7e9fa084154cb243b59578c788e8cb76d734174bcc50d946
 );
 
 # ---------------------------------------------------------------------------
@@ -88,20 +91,25 @@ my @scanned = sort grep {
 
 my @violations;
 
+my %denied = map { $_ => 1 } @DENIED_SHA256;
+
 for my $file (@scanned) {
     open my $fh, '<:encoding(UTF-8)', $file or next;
     my $line_no = 0;
     while (my $line = <$fh>) {
         $line_no++;
-        for my $term (@DENIED) {
-            if ($line =~ /\Q$term\E/i) {
-                push @violations, {
-                    file => $file,
-                    line => $line_no,
-                    term => $term,
-                    text => $line,
-                };
-            }
+        while ($line =~ /([A-Za-z][A-Za-z0-9_]{2,})/g) {
+            my $tok = lc $1;
+            my $sha = sha256_hex($tok);
+            next unless $denied{$sha};
+
+            push @violations, {
+                file => $file,
+                line => $line_no,
+                sha  => substr($sha, 0, 8),
+                text => $line,
+            };
+            last;
         }
     }
     close $fh;
@@ -110,7 +118,7 @@ for my $file (@scanned) {
 # ---------------------------------------------------------------------------
 
 print "Scanned ", scalar(@scanned), " of ", scalar(@files), " files\n";
-print "Denied terms: ", join(', ', @DENIED), "\n";
+print "Denied terms: ", scalar(@DENIED_SHA256), "\n";
 
 my $count = scalar @violations;
 print "Denied terms found: $count\n";
@@ -122,7 +130,7 @@ if ($count) {
         my $text = $v->{text} // '';
         chomp $text;
         $text = substr($text, 0, 120) . '...' if length($text) > 120;
-        print "  NOT OK - $path:$v->{line} [$v->{term}]\n";
+        print "  NOT OK - $path:$v->{line} [sha $v->{sha}]\n";
         print "           $text\n";
     }
     exit 1;

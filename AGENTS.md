@@ -470,7 +470,7 @@ This project's anti-pattern catalog is maintained as a reusable skill. Load it o
 skill_load(name: "anti-patterns")
 ```
 
-In short: fix bugs you find (never "out of scope"), read code before changing it, test before committing, use `log_debug()` not `print STDERR`, and never leave TODO/FIXME comments. The full table lives in `skills/anti-patterns.md`.
+In short: fix bugs you find (never "out of scope"), read code before changing it, test before committing, use `log_debug()` not `print STDERR`, never leave TODO/FIXME comments, write comments and tests about the current state rather than narrating history, and never name a model in the tree. The full table lives in `skills/anti-patterns.md`.
 
 ---
 
