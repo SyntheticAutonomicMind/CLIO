@@ -15,6 +15,10 @@
 #   - Truncated DSML block (stream ended mid-block)
 #   - Prose before/after DSML is preserved in cleaned_content
 #   - Plain XML <invoke> format still works (no DSML markers)
+#   - Plain XML <tool_call> tag format, including the guard that rejects
+#     blocks without a "name" key
+#   - Plain XML <tool_call> tag format, including the guard that rejects
+#     blocks without a "name" key
 #   - Existing CLIO [tool op] format still works
 #   - Empty and whitespace-only inputs return format=none
 #   - Unicode parameter values decode correctly
@@ -278,6 +282,73 @@ my $extractor = CLIO::Core::ToolCallExtractor->new(debug => 0);
     is(scalar @{$r->{tool_calls}}, 1, 'Bad JSON value: still extracts tool call');
     is(decode_json($r->{tool_calls}[0]{function}{arguments})->{k}, 'not-valid-json{',
         'Bad JSON value: kept as raw string (defensive fallback)');
+}
+
+# =============================================================================
+# 13. Plain XML <tool_call> tag format
+# =============================================================================
+#
+# This format had no coverage, which is how its bug stayed invisible: the guard
+# that looks for the "name" key was written as /\b"name"\s*:/. A word boundary
+# needs a word character on exactly one side of the position, and in JSON the
+# character before the quote is '{' or ',' - neither is one. So the guard never
+# matched, every well-formed block was skipped as "content without name key",
+# and the extractor returned format=xml with zero tool calls. A model emitting
+# this format had its tool call silently dropped.
+{
+    my $input = qq{<tool_call>\n{"name": "read_file", "arguments": {"path": "config.py"}}\n</tool_call>\n};
+    my $r = $extractor->extract($input);
+    is($r->{format}, 'xml', 'XML tool_call: format=xml');
+    is(scalar @{$r->{tool_calls}}, 1, 'XML tool_call: parses 1 tool call');
+    is($r->{tool_calls}[0]{function}{name}, 'read_file', 'XML tool_call: tool name extracted');
+    is(decode_json($r->{tool_calls}[0]{function}{arguments})->{path}, 'config.py',
+        'XML tool_call: arguments decoded');
+    ok(defined $r->{tool_calls}[0]{id}, 'XML tool_call: an id is generated');
+}
+
+# The "name" key is not required to come first - the guard searches the block.
+{
+    my $input = qq{<tool_call>\n{"arguments": {"path": "p"}, "name": "read_file"}\n</tool_call>\n};
+    my $r = $extractor->extract($input);
+    is(scalar @{$r->{tool_calls}}, 1, 'XML tool_call: name key after arguments still parses');
+}
+
+# The guard still rejects what it was written to reject: prose, and objects
+# that carry no name.
+{
+    my $r = $extractor->extract(qq{<tool_call>\njust prose about the tag\n</tool_call>\n});
+    is(scalar @{$r->{tool_calls}}, 0, 'XML tool_call: non-JSON block is skipped');
+
+    $r = $extractor->extract(qq{<tool_call>\n{"key": "value"}\n</tool_call>\n});
+    is(scalar @{$r->{tool_calls}}, 0, 'XML tool_call: object without a name key is skipped');
+}
+
+# The block is removed from cleaned_content so the user does not see the markup.
+{
+    my $input = qq{Reading the file now.\n<tool_call>\n{"name": "read_file"}\n</tool_call>\n};
+    my $r = $extractor->extract($input);
+    unlike($r->{cleaned_content}, qr/<tool_call>/, 'XML tool_call: markup stripped from cleaned_content');
+    like($r->{cleaned_content}, qr/Reading the file now/, 'XML tool_call: surrounding prose preserved');
+}
+
+# known_tools filtering. The filter is inert in production today because
+# WorkflowOrchestrator passes $self->{tools}, which nothing assigns, so the list
+# arrives empty. It is exercised here directly, and both hash shapes the loop
+# accepts are covered.
+{
+    my $filtered = CLIO::Core::ToolCallExtractor->new(
+        debug       => 0,
+        known_tools => [{ function => { name => 'read_file' } }, { name => 'file_operations' }],
+    );
+
+    my $r = $filtered->extract(qq{<tool_call>\n{"name": "read_file"}\n</tool_call>\n});
+    is(scalar @{$r->{tool_calls}}, 1, 'XML tool_call: a known tool passes the filter');
+
+    $r = $filtered->extract(qq{<tool_call>\n{"name": "file_operations"}\n</tool_call>\n});
+    is(scalar @{$r->{tool_calls}}, 1, 'XML tool_call: the flat {name} shape is also accepted');
+
+    $r = $filtered->extract(qq{<tool_call>\n{"name": "no_such_tool"}\n</tool_call>\n});
+    is(scalar @{$r->{tool_calls}}, 0, 'XML tool_call: an unknown tool is rejected');
 }
 
 done_testing();

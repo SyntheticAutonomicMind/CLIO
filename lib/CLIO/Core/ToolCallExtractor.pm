@@ -222,7 +222,10 @@ sub _extract_xml_format {
             log_debug('ToolCallExtractor', "Skipping non-JSON content in tool_call block");
             next;
         }
-        if ($json_str !~ /\b"name"\s*:/) {
+        # No \b before the quote: a word boundary needs a word character on
+        # exactly one side, and in JSON the character preceding "name" is '{'
+        # or ','. With \b the guard matches nothing and every block is skipped.
+        if ($json_str !~ /"name"\s*:/) {
             log_debug('ToolCallExtractor', "Skipping content without name key in tool_call block");
             next;
         }
@@ -257,8 +260,8 @@ sub _extract_xml_format {
                 my $name = $data->{name};
                 my $is_known = 0;
                 for my $kt (@{$self->{known_tools}}) {
-                    if ($kt->{name} eq $name) { $is_known = 1; last; }
-                    if ($kt->{function}{name} eq $name) { $is_known = 1; last; }
+                    if (($kt->{name} // '') eq $name) { $is_known = 1; last; }
+                    if (($kt->{function}{name} // '') eq $name) { $is_known = 1; last; }
                 }
                 unless ($is_known) {
                     log_debug('ToolCallExtractor',
