@@ -34,8 +34,8 @@ AI doesn't hallucinate system state - it uses **real tools** to interact with th
 
 **Benefits:**
 - Accurate file contents (read_file tool)
-- Actual command output (execute_command tool)
-- Real git status (git_status tool)
+- Actual command output (terminal_operations tool)
+- Real git status (version_control tool)
 - Verifiable operations (action descriptions)
 
 ### 3. Action Transparency
@@ -45,8 +45,8 @@ Every tool operation shows **exactly what it's doing** via action descriptions.
 **Example:**
 ```bash
 SYSTEM: [file_operations] - Reading ./src/main.c (247 lines)
-SYSTEM: [git] - Executing git status in ./
-SYSTEM: [terminal] - Executing: perl -c lib/Module.pm
+SYSTEM: [version_control] - Executing git status in ./
+SYSTEM: [terminal_operations] - Executing: perl -c lib/Module.pm
 ```
 
 **Rationale:** Users should always know what CLIO is reading, writing, or executing.

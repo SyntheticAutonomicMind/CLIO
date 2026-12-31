@@ -70,7 +70,7 @@ authority - read them, do not infer from the module name.
 | `lib/CLIO/Test/` | Test infrastructure (MockAPI) |
 | `lib/CLIO/Tools/` | AI-callable tools (15 modules) + 2 infrastructure files (Registry.pm, Tool.pm) |
 | `lib/CLIO/UI/` | Terminal UI (Chat, Markdown, Theme, Commands, SessionReplay, Multiplexer) |
-| `lib/CLIO/UI/Commands/` | Slash command handlers (22 command modules + Base.pm + 3 API sub-command modules) |
+| `lib/CLIO/UI/Commands/` | Slash command handlers (23 command modules + Base.pm + 3 API sub-command modules) |
 | `lib/CLIO/UI/Multiplexer/` | Terminal multiplexer support |
 | `lib/CLIO/Session/` | Session management (Manager, State, FileVault, Lock, Export, Maintenance, TodoStore, ToolResultStore) |
 | `lib/CLIO/Memory/` | Context/memory system (YaRN, TokenEstimator, ShortTerm, LongTerm) |
@@ -228,7 +228,7 @@ If the system handles the condition (retry, reroute, fallback), use `log_debug`,
 | `CLIO::Tools::` | AI-callable tools (15) | FileOperations, VersionControl, TerminalOperations, MemoryOperations, Interact, ApplyPatch, CodeIntelligence, RemoteExecution, SubAgentOperations, TodoList, WebOperations, SkillOperations, BusOperations, MCPBridge, PluginBridge |
 | `CLIO::Tools::` | Tool infrastructure | Registry (tool registration/lookup), Tool (base class for operation-based tools) |
 | `CLIO::UI::` | Terminal interface | Chat, Markdown, Theme, ANSI, CommandHandler, DiffRenderer, Display, HostProtocol, Multiplexer, PaginationManager, ProgressSpinner, SessionReplay, Spinners, StreamingController, Terminal, ToolOutputFormatter |
-| `CLIO::UI::Commands::` | Slash command handlers | AI, API, Billing, Config, Context, Device, File, Git, Log, Memory, Mux, Profile, Project, Prompt, Session, Skills, Spec, Stats, SubAgent, System, Todo, Update |
+| `CLIO::UI::Commands::` | Slash command handlers | AI, API, Billing, Bus, Config, Context, Device, File, Git, Log, Memory, Mux, Profile, Project, Prompt, Session, Skills, Spec, Stats, SubAgent, System, Todo, Update |
 | `CLIO::Session::` | Session management | Manager, State, FileVault, Lock, Export, Maintenance, TodoStore, ToolResultStore |
 | `CLIO::Memory::` | Context/memory | ShortTerm, LongTerm, YaRN, TokenEstimator |
 | `CLIO::Providers::` | Provider registry + native providers | 25 providers in `Providers.pm`: GitHub Copilot, OpenAI, Anthropic, Google, DeepSeek, llama.cpp, gufo, LM Studio, Ollama Cloud, OpenRouter, Vercel AI Gateway, OrcaRouter, KiloCode, Opper, Charm Hyper, Cheaper Inference, cheapaimodel, Standard Compute, MartLLM, Synap by Linkrra, MiniMax, MiniMax Token Plan, Z.A.I (Chat), Z.A.I (Coding), NVIDIA NIM |
