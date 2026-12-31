@@ -22,15 +22,26 @@ use lib "$FindBin::RealBin/../../lib";
 use Test::More;
 use CLIO::Security::PathAuthorizer;
 use File::Temp qw(tempdir);
+use Cwd qw(realpath);
 
 my $workdir = tempdir(CLEANUP => 1);
 my $outside = tempdir(CLEANUP => 1);
+
+# The authorizer reports resolved paths, and on macOS the temp directory lives
+# under /var, which is a symlink to /private/var. Comparing the guard's output
+# against the lexical string tempdir() returned would fail for reasons that
+# have nothing to do with authorization.
+my $outside_real = realpath($outside) // $outside;
 
 # Everything starts clean.
 CLIO::Security::PathAuthorizer::reset_path_grants();
 
 sub authorizer {
-    return CLIO::Security::PathAuthorizer->new(debug => 0);
+    # auto_allow_paths is disabled so these tests keep exercising the grant
+    # store. On Linux the temp directories below live under /tmp, which the
+    # default list would auto-allow, and the prompts these tests assert on
+    # would never happen. tests/unit/test_auto_allow_paths.pl covers the list.
+    return CLIO::Security::PathAuthorizer->new(debug => 0, auto_allow_paths => '');
 }
 
 # ── A path inside the session needs no approval ──────────────────────────────
@@ -72,7 +83,7 @@ sub authorizer {
     is($result->{status}, 'allowed', 'approved write outside the session is allowed');
     is($result->{granted}, 'once', 'grant recorded as one-time');
     is($prompted, 1, 'the user was prompted exactly once');
-    is($seen_path, $target, 'the prompt was given the resolved path');
+    is($seen_path, $outside_real . '/new_file.txt', 'the prompt was given the resolved path');
 
     # The one-time grant is consumed by the next check.
     my $second = $pa->checkPathAuthorization(
@@ -123,7 +134,7 @@ sub authorizer {
     );
     is($first->{status}, 'allowed', 'allowing the directory permits the write');
     is($first->{granted}, 'all', 'grant recorded as a directory approval');
-    is($first->{scope}, $outside, 'the grant is scoped to the parent directory');
+    is($first->{scope}, $outside_real, 'the grant is scoped to the parent directory');
 
     my $second = $pa->authorize_or_prompt(
         path              => "$outside/b.txt",

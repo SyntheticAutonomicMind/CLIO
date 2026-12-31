@@ -563,6 +563,7 @@ sub _check_write_authorization {
         conversation_id => $session_id,
         operation => "file_operations.$operation",
         is_user_initiated => 0,
+        config => $context->{config},
         prompt => sub {
             my %details = @_;
             return CLIO::Security::PathAuthorizer::prompt_for_path_authorization(

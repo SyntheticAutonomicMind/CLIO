@@ -13,7 +13,11 @@ use Cwd;
 # Test PathAuthorizer
 say "=== Testing CLIO::Security::PathAuthorizer ===\n";
 
-my $authorizer = CLIO::Security::PathAuthorizer->new(debug => 1);
+# The auto-allow list is disabled here on purpose. This file exercises the
+# session-directory boundary and the grant store, and on Linux the temp
+# directories it builds live under /tmp, which the default list would
+# auto-allow. tests/unit/test_auto_allow_paths.pl covers the list itself.
+my $authorizer = CLIO::Security::PathAuthorizer->new(debug => 1, auto_allow_paths => '');
 
 my $tests_passed = 0;
 my $tests_total = 0;
@@ -81,10 +85,14 @@ if ($result->{status} eq 'allowed' && $result->{reason} =~ /inside working direc
 say "";
 
 # Test 4: Outside working directory (requires authorization)
+#
+# Uses a second tempdir rather than /tmp: /tmp is auto-allowed by default
+# (auto_allow_paths), so it no longer demonstrates the outside case.
+my $outside_dir = tempdir(CLEANUP => 1);
 $tests_total++;
 say "Test 4: Path outside working directory";
 $result = $authorizer->checkPathAuthorization(
-    path => '/tmp/outside.txt',
+    path => "$outside_dir/outside.txt",
     working_directory => $working_dir,
     conversation_id => 'test_conv',
     operation => 'file_operations.create_file',

@@ -156,14 +156,47 @@ because the values are already gone.
 
 **Module:** `lib/CLIO/Security/PathAuthorizer.pm`
 
-Tracks which filesystem paths the agent has been authorized to access. When
-the agent tries to read/write files outside the session directory, the path
-is checked against authorization rules.
+Decides whether a **write** to a path outside the session directory needs the
+user's approval. Reads are not gated: the agent may open any file the operating
+system lets it open, and only writes prompt. In sandbox mode the separate
+containment check in `lib/CLIO/Security/SandboxPath.pm` runs first and blocks
+anything outside the project outright, so this layer decides the non-sandbox
+case.
 
 **Behavior:**
-- Files in the project directory: auto-authorized
-- Files outside the project: requires user permission (via `interact`)
-- In sandbox mode: all access outside project directory is blocked
+- Writes inside the session directory: auto-authorized
+- Writes inside an auto-allowed directory (see below): auto-authorized
+- Writes anywhere else: requires user permission, asked through `interact`
+- In sandbox mode: all writes outside the project directory are blocked
+
+### Auto-allowed directories
+
+`auto_allow_paths` is a comma-separated list of directories whose writes need no
+approval. The default is `/tmp`.
+
+Scratch space belongs in `/tmp`, and prompting for every throwaway script, temp
+output file, and nested subdirectory there turned routine work into an approval
+queue. Every program writes to `/tmp` without asking, and CLIO now matches that
+expectation. Set it to an empty string to require approval for `/tmp` again:
+
+```
+/config set auto_allow_paths /tmp,/var/tmp,/mnt/scratch
+```
+
+The comparison happens on **resolved** paths, which is what keeps the list from
+becoming a hole:
+
+- A symlink planted inside `/tmp` that points elsewhere still prompts. A link at
+  `/tmp/build` aimed at `/etc` resolves to `/private/etc`, which is not under
+  `/tmp`, so a write through it is judged on where it actually lands.
+- A directory called `/tmp-cache` is not covered by `/tmp`. Matching is a real
+  directory boundary, not a string prefix.
+- On macOS `/tmp` is a symlink to `/private/tmp`, and both the configured entry
+  and the write target are resolved before they are compared, so the entry works
+  despite the difference.
+
+The list is consulted before the grant store, so an allowlisted write never
+consumes a one-time approval the user saved for a different path.
 
 ---
 

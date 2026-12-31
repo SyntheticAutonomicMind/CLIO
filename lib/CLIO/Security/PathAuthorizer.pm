@@ -9,6 +9,7 @@ use utf8;
 use CLIO::Core::Logger qw(log_debug log_warning);
 use File::Spec;
 use Cwd qw(abs_path realpath);
+use Scalar::Util qw(blessed);
 use CLIO::Util::PathResolver qw(expand_tilde);
 
 =head1 NAME
@@ -31,10 +32,23 @@ Based on SAM's MCPAuthorizationGuard and AuthorizationManager patterns.
 
 **AUTHORIZATION POLICY:**
 - Operations INSIDE working directory (session dir): AUTO-APPROVED
-- Operations OUTSIDE working directory: REQUIRE user authorization
+- Operations inside an auto-allowed directory: AUTO-APPROVED
+- Operations OUTSIDE both: REQUIRE user authorization
 
 This provides a secure sandbox model where agents have full control within
 their designated workspace but must ask permission for operations outside that scope.
+
+Only writes are gated. A read is permitted wherever the operating system permits
+it; this guard decides whether a write outside the session needs to be approved.
+In sandbox mode the containment check in L<CLIO::Security::SandboxPath> runs
+first and blocks writes outside the project outright, so what is decided here is
+the non-sandbox case.
+
+**Auto-allowed directories:**
+C<auto_allow_paths> names directories whose writes need no approval, /tmp by
+default. Entries and targets are compared resolved, so a symlink planted in /tmp
+that points elsewhere is judged on where the write actually lands rather than on
+the directory the path was typed under. See L</auto_allow_directories>.
 
 **Grant Types:**
 - One-time: Authorization consumed after first use (default)
@@ -50,13 +64,28 @@ their designated workspace but must ask permission for operations outside that s
 use CLIO::Security::GrantStore;
 use CLIO::Security::Consent;
 
+# Writes into these directories need no approval. The default exists because
+# /tmp is where every program puts scratch files, and requiring a prompt for
+# each one turned routine work into an approval queue. The list is read from
+# the `auto_allow_paths` configuration key at check time rather than cached
+# here, so `/config set auto_allow_paths` takes effect without rebuilding the
+# tools that hold an authorizer.
+use constant DEFAULT_AUTO_ALLOW_PATHS => '/tmp';
+
 sub new {
     my ($class, %opts) = @_;
-    
+
     my $self = {
         debug => $opts{debug} || 0,
+        # Instance override for the auto-allow list, used when the check is
+        # made without a config object. Tests need this: on Linux the temp
+        # directories they build live under /tmp, so the default list would
+        # auto-allow the very paths they expect to be prompted for.
+        (defined $opts{auto_allow_paths}
+            ? (auto_allow_paths => $opts{auto_allow_paths})
+            : ()),
     };
-    
+
     return bless $self, $class;
 }
 
@@ -127,7 +156,18 @@ sub checkPathAuthorization {
             reason => 'Path is inside working directory',
         };
     }
-    
+
+    # Scratch directories are allowed without a prompt. Checked before the
+    # grant lookup so an allowlisted write never consumes a one-time grant the
+    # user saved for a different path.
+    if (my $allowed_in = $self->_auto_allow_match($normalized_path, $args{config})) {
+        log_debug('PathAuthorizer', "Operation allowed - inside auto-allow path $allowed_in");
+        return {
+            status => 'allowed',
+            reason => "Path is inside the auto-allowed directory '$allowed_in'",
+        };
+    }
+
     # Path is outside working directory - check if authorized
     if ($conversation_id && $self->isAuthorized($conversation_id, $operation, $normalized_path)) {
         log_debug('PathAuthorizer', "Operation allowed - previously authorized");
@@ -189,11 +229,12 @@ sub resolvePath {
     my ($volume, $directories, undef) = File::Spec->splitpath($path, 1);
     my @components = grep { length } File::Spec->splitdir($directories);
     my $root = length $volume ? File::Spec->catdir($volume) : '/';
+    my $absolute = ($path =~ m{^/}) || length($volume) > 1;
 
     my @tail;
     while (1) {
         my $candidate = @components
-            ? File::Spec->catpath($volume, File::Spec->catdir(@components), '')
+            ? _catdir_absolute($absolute, $volume, @components)
             : $root;
         if (-e $candidate) {
             my $base = realpath($candidate) || $candidate;
@@ -243,9 +284,119 @@ sub _normalize_components {
         push @out, $part;
     }
 
+    # The leading separator has to be re-attached by hand. splitdir() returns
+    # an empty first component for an absolute path and the grep above drops
+    # it, while catdir() only puts the separator back when it is given two or
+    # more components: catdir('etc') is 'etc'. Without the root marker a
+    # one-component absolute path ('/tmp', '/etc') comes back relative, and
+    # the caller's realpath() then resolves it against the current directory,
+    # so '/etc' judged from inside the session reported the session's own
+    # ./etc and needed no approval at all.
     return @out
-        ? File::Spec->catpath($volume, File::Spec->catdir(@out), '')
+        ? _catdir_absolute($absolute, $volume, @out)
         : (length $volume ? File::Spec->catdir($volume) : '/');
+}
+
+=head2 _catdir_absolute (Internal)
+
+Join directory components and rebuild the path, keeping an absolute path
+absolute however many components are left.
+
+C<File::Spec-E<gt>catdir> re-attaches the leading separator only when it is
+given two or more components, so a caller that has stripped the root marker
+must put it back itself: C<catdir('tmp')> is C<tmp>, not C</tmp>. Prepending
+the empty component that C<splitdir> reports for an absolute path does that
+for one component and for many.
+
+Do not call directly.
+
+=cut
+
+sub _catdir_absolute {
+    my ($absolute, $volume, @parts) = @_;
+    return File::Spec->catpath(
+        $volume,
+        $absolute ? File::Spec->catdir('', @parts) : File::Spec->catdir(@parts),
+        '');
+}
+
+=head2 auto_allow_directories
+
+Parse the auto-allow list into resolved directories.
+
+Arguments:
+- $config: the CLIO::Core::Config object (optional). When it is absent, or the
+  key is unset, L</DEFAULT_AUTO_ALLOW_PATHS> applies. An explicitly empty value
+  means "no auto-allow directories" and is honoured rather than replaced by the
+  default, so C</config set auto_allow_paths ''> turns the feature off.
+
+Returns: list of hashrefs with the C<configured> spelling and the C<resolved>
+absolute path, in configured order.
+
+Entries are resolved with L</resolvePath> so a configured C</tmp> is compared
+against a target that function resolved too: on macOS C</tmp> is a symlink to
+C</private/tmp>, and matching a lexical entry against a resolved target would
+silently never match.
+
+=cut
+
+sub auto_allow_directories {
+    my ($self, $config) = @_;
+
+    # Precedence: the instance override, then the configuration object, then
+    # the built-in default. The instance wins over config so that a unit test
+    # cannot be changed by whatever the developer running it has in
+    # config.json - the override is the more specific statement.
+    my $raw = $self->{auto_allow_paths};
+    if (!defined $raw && blessed($config) && $config->can('get')) {
+        $raw = $config->get('auto_allow_paths');
+    }
+    $raw = DEFAULT_AUTO_ALLOW_PATHS unless defined $raw;
+
+    my @entries = grep { length } map { s/^\s+|\s+$//gr } split(/,/, $raw);
+
+    my (@dirs, %seen);
+    for my $entry (@entries) {
+        my $resolved = $self->resolvePath($entry, undef);
+        next unless defined $resolved && length $resolved;
+        next if $seen{$resolved}++;
+        push @dirs, { configured => $entry, resolved => $resolved };
+    }
+
+    return @dirs;
+}
+
+=head2 _auto_allow_match (Internal)
+
+Return the auto-allow directory containing C<$normalized_path>, if any.
+
+Arguments:
+- $normalized_path: an already-resolved absolute path
+- $config: the CLIO::Core::Config object (optional)
+
+Returns: the configured spelling of the matching directory, or undef.
+
+Containment uses L<CLIO::Security::SandboxPath/path_within>, so the boundary
+rule - exact match or a real directory prefix, never C</tmp-other> matching
+C</tmp> - is the one the sandbox guard already applies. Matching resolved paths
+is also what keeps the list honest: a symlink planted at C</tmp/whatever> that
+points into C</etc> resolves outside C</tmp> and still requires approval.
+
+Do not call directly.
+
+=cut
+
+sub _auto_allow_match {
+    my ($self, $normalized_path, $config) = @_;
+
+    require CLIO::Security::SandboxPath;
+
+    for my $dir ($self->auto_allow_directories($config)) {
+        return $dir->{configured}
+            if CLIO::Security::SandboxPath::path_within($normalized_path, $dir->{resolved});
+    }
+
+    return undef;
 }
 
 =head2 grantAuthorization

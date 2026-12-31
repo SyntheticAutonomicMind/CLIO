@@ -1007,6 +1007,7 @@ sub _enforce_write_paths {
             conversation_id   => $session_id,
             operation         => 'terminal_operations.write',
             is_user_initiated => 0,
+            config            => $context->{config},
             prompt            => sub {
                 my %details = @_;
                 return CLIO::Security::PathAuthorizer::prompt_for_path_authorization(

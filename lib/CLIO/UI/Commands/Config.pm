@@ -496,6 +496,10 @@ sub _config_key_specs {
             values => [qw(strict relaxed)],
             desc => 'Invisible-character filter: strict warns, relaxed filters silently',
         },
+        auto_allow_paths => {
+            type => 'string', group => 'security', label => 'Auto-allowed paths',
+            desc => 'Comma-separated directories writable without a prompt (default /tmp; empty disables)',
+        },
         http_proxy => {
             type => 'string', group => 'network', label => 'HTTP proxy',
             desc => 'Proxy URL for API and web requests (empty string to clear)',

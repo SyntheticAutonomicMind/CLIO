@@ -77,13 +77,18 @@ use CLIO::Tools::TerminalOperations;
 
 # ── Enforcement at strict level ───────────────────────────────────────────
 {
-    # Config stub: only security_level and sandbox are consulted here.
+    # Config stub: security_level, sandbox and auto_allow_paths are consulted.
+    # auto_allow_paths is emptied so this file keeps testing session-directory
+    # containment: on Linux the temp directory below lives under /tmp, which the
+    # default allow list would permit, and the refusal asserted here would not
+    # happen. tests/unit/test_auto_allow_paths.pl covers the list itself.
     package FakeConfig;
     sub new { my ($class, %a) = @_; return bless { %a }, $class }
     sub get {
         my ($self, $key) = @_;
         return $self->{security_level} if $key eq 'security_level';
         return $self->{sandbox}        if $key eq 'sandbox';
+        return ''                      if $key eq 'auto_allow_paths';
         return undef;
     }
     package main;
