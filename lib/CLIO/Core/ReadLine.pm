@@ -222,6 +222,11 @@ sub new {
         # is not always at the top of the terminal — previous chat output
         # fills most of the screen.
         base_cursor_row => 0,
+        # Whether base_cursor_row is a real measurement. Set when the DSR
+        # query at readline() start returned a reply. When it is 0 the
+        # absolute row is unknown and cross-row cursor movement must stay
+        # relative — an unanswered probe means "unknown", not "row 0".
+        base_cursor_known => 0,
         # Key queue: characters intercepted during DSR cursor-position query
         # that are not part of the DSR response. They are re-injected into the
         # readline loop on the next iteration. See _query_cursor_pos.
@@ -391,9 +396,12 @@ Query the terminal for the current cursor position using the DSR
 with C<ESC[row;colR> on stdin.
 
 This is used at readline() start to record C<base_cursor_row> — the
-physical terminal row where the input area begins. Without this, the
-cursor-tracking code assumes the input starts at row 0, which is only
-true when the prompt is at the top of a blank terminal.
+physical terminal row where the input area begins. Without it the
+row is unknown; it is not safe to assume the input starts at row 0,
+which is only true when the prompt is at the top of a blank terminal.
+On success C<base_cursor_known> is set to 1; on any failure (not a
+TTY, the mode change did not take effect, no way to send the query,
+timeout) it is 0 and the returned row is a default, not a measurement.
 
 Any non-DSR characters that arrive during the query (e.g. user typed a
 key, or an SSH echo) are saved to C<_key_queue> and re-injected into
@@ -406,6 +414,11 @@ query fails (not a TTY, timeout).
 
 sub _query_cursor_pos {
     my ($self, %opts) = @_;
+
+    # The base row is unknown until a reply proves otherwise. Every
+    # failure path below returns the (0, 1) default, which must not be
+    # mistaken for a measured row 0.
+    $self->{base_cursor_known} = 0;
 
     # Only meaningful on a real TTY
     return (0, 1) unless -t STDIN;
@@ -591,6 +604,7 @@ sub _query_cursor_pos {
 
     if ($parsed) {
         log_debug('ReadLine', "DSR cursor pos: row=$parsed->[0] col=$parsed->[1]");
+        $self->{base_cursor_known} = 1;
         return @$parsed;
     }
 
@@ -604,7 +618,19 @@ Recompute all derived geometry state from the current input and prompt:
 display_lines, scroll_offset, last_cursor_input_row. This is the
 single place where derived geometry is updated, ensuring consistency.
 
-scroll_offset = max(0, display_lines - (term_height - base_cursor_row))
+scroll_offset is the number of input rows the terminal has scrolled
+off the top. The terminal scrolls when a newline is written at the
+bottom row, and it cannot un-scroll — the rows are gone from the
+screen. So scroll_offset is a high-water mark for the readline() call:
+
+    scroll_offset = max(previous, display_lines - (term_height - base))
+
+Recomputing it downward would claim the input sits higher on the
+screen than it does, and every cursor coordinate derived from it would
+be wrong for the rest of the line. It is reset to 0 at the start of
+each readline() call, where the DSR query re-measures the real
+position.
+
 The cursor's input row is derived from the cursor position via
 _cursor_at_codepoint (called by the caller as needed).
 
@@ -619,7 +645,8 @@ sub _refresh_geometry {
     $self->{display_lines} = $display_lines;
     my $base_row = $self->{base_cursor_row} || 0;
     my $available_height = $term_height - $base_row;
-    $self->{scroll_offset} = _max(0, $display_lines - $available_height);
+    my $needed = _max(0, $display_lines - $available_height);
+    $self->{scroll_offset} = _max($self->{scroll_offset} || 0, $needed);
     my ($cursor_input_row, $cursor_col, $cursor_input_pending) = $self->_cursor_at_codepoint($input, $cursor_pos, $prompt);
     $self->{last_cursor_input_row} = $cursor_input_row;
     $self->{last_cursor_input_col} = $cursor_col;
@@ -765,9 +792,12 @@ sub _input_row_to_screen_row {
 =head2 _compute_display_lines
 
 Compute the number of terminal rows that prompt + input text occupies,
-accounting for terminal autowrap when the content ends exactly at the
-last column: a character placed in the final column wraps the cursor
-to the next row, so the content occupies one extra row.
+using the same deferred-autowrap model as C<_cursor_at_codepoint>.
+
+When the content ends exactly at the last column the cursor stays on
+that row in a pending-wrap state — the terminal has not wrapped yet. The
+content therefore occupies ceil(total/width) rows, not one more. The
+pending row only materialises when the next character is written.
 
 Arguments:
 - $total_disp: Total display columns of prompt + input (ANSI-stripped).
@@ -780,8 +810,7 @@ sub _compute_display_lines {
     my ($self, $total_disp) = @_;
     return 1 unless $total_disp > 0;
     my $term_width = $self->_get_term_width();
-    return int(($total_disp - 1) / $term_width) + 1
-         + (($total_disp % $term_width == 0) ? 1 : 0);
+    return int(($total_disp - 1) / $term_width) + 1;
 }
 
 =head2 _emit_text
@@ -1001,7 +1030,15 @@ sub redraw_line {
     if ($rows_to_top > 0) {
         print "\e[${rows_to_top}A";
     }
-    $lines_to_handle += $pending ? 1 : 0;
+    # The wrap row the pending-resolution space lands on is only an EXTRA
+    # row when it lies below the input area. When the cursor was in
+    # pending-wrap on an interior row (the input continues on the next
+    # row), that row is already one of the input's rows and is cleared by
+    # the normal walk. Counting it twice makes the walk run one row past
+    # the bottom of the input, which scrolls the screen and erases the
+    # line above the prompt.
+    my $extra_pending_row = ($pending && $old_cursor_input_row + 1 >= $old_display_lines) ? 1 : 0;
+    $lines_to_handle += $extra_pending_row;
 
     # --- Step 2: Clear + reprint all lines (walk down) ---
     # Per-line \e[K clears the current line only — never wipes content
@@ -1299,6 +1336,13 @@ sub readline {
     # Set terminal to raw mode
     ReadMode('raw');
 
+    # Leave application cursor-key mode so the terminal sends CSI
+    # sequences (ESC [ A) rather than SS3 (ESC O A). Both are handled,
+    # but CSI is the form every other part of this editor expects, and a
+    # terminal left in DECCKM by a previous program (tmux, an editor, an
+    # ssh session) would otherwise force the SS3 path for the whole line.
+    print "\e[?1l";
+
     # Enable bracketed paste mode so pasted text is inserted literally
     # without interpreting escape sequences.
     print "\e[?2004h";
@@ -1521,6 +1565,16 @@ sub readline {
                 last unless defined $next;
                 $seq .= $next;
 
+                # SS3 sequences (ESC O <final>): the 'O' is part of the
+                # introducer, not the final byte. Terminating on it would
+                # leave the final byte ('A' for Up, 'H' for Home, ...) in
+                # the input stream, where it is inserted as literal text.
+                # Terminals send these in application cursor-key mode
+                # (DECCKM), which tmux and some ssh setups enable.
+                if (length($seq) == 2 && $next eq 'O') {
+                    next;
+                }
+
                 if ($next =~ /[A-Za-z~]/ || ord($next) == 0x7F) {
                     last;
                 }
@@ -1595,6 +1649,9 @@ sub readline {
             print "\e[2J\e[H";
             $self->{scroll_offset} = 0;
             $self->{base_cursor_row} = 0;
+            # The screen was just cleared and the cursor homed: row 0 is
+            # a measured position here, not a default.
+            $self->{base_cursor_known} = 1;
             $self->{display_lines} = 1;
             $self->{last_cursor_input_row} = 0;
             $self->{last_cursor_input_col} = 1;
@@ -1829,7 +1886,51 @@ sub _read_bracketed_paste {
     }
 
     $pasted = _strip_ansi($pasted);
+    $pasted = $self->_normalize_paste($pasted);
+
     return $pasted;
+}
+
+=head2 _normalize_paste
+
+Normalize pasted text for the single-line editor.
+
+The editor treats every character as one column (C<display_width> and
+C<_cursor_at_codepoint> both do), so a newline would count as one column
+while the terminal moves to column 0 of the next row. Collapse line
+breaks to spaces so the layout model matches what the terminal renders.
+
+Arguments: $text (string)
+Returns: the text with line breaks replaced by spaces
+
+=cut
+
+sub _normalize_paste {
+    my ($self, $text) = @_;
+    return '' unless defined $text;
+    $text =~ s/\r\n/ /g;
+    $text =~ s/[\r\n]/ /g;
+    return $text;
+}
+
+=head2 _read_bracketed_paste_from
+
+Extract and normalize a bracketed paste from a complete byte string.
+Used by tests to exercise the paste normalization without reading from
+STDIN.
+
+Arguments: $bytes (string) - a full ESC[200~ ... ESC[201~ buffer
+Returns: the pasted text, normalized
+
+=cut
+
+sub _read_bracketed_paste_from {
+    my ($self, $bytes) = @_;
+    return '' unless defined $bytes;
+    $bytes =~ s/^\e\[200~//;
+    $bytes =~ s/\e\[201~\z//;
+    $bytes = _strip_ansi($bytes);
+    return $self->_normalize_paste($bytes);
 }
 
 =head2 handle_escape_sequence
@@ -1896,6 +1997,46 @@ sub handle_escape_sequence {
         return;
     }
 
+    # SS3 sequences: ESC O A/B/C/D (application cursor-key mode arrows),
+    # ESC O H/F (application-mode Home/End). Terminals send these when
+    # DECCKM is set, which tmux and some ssh setups enable. A terminal is
+    # in one mode at a time, so ESC O x and ESC [ x never arrive for the
+    # same key — handling both covers either mode.
+    if ($seq =~ /^\eO([ABCDHF])$/) {
+        my $key = $1;
+
+        if ($key eq 'A') {
+            $self->history_prev($input_ref, $cursor_pos_ref, $prompt);
+        } elsif ($key eq 'B') {
+            $self->history_next($input_ref, $cursor_pos_ref, $prompt);
+        } elsif ($key eq 'C') {
+            if ($$cursor_pos_ref < length($$input_ref)) {
+                my $old_pos = $$cursor_pos_ref;
+                $$cursor_pos_ref = _grapheme_boundary_after($$input_ref, $$cursor_pos_ref);
+                if ($$cursor_pos_ref != $old_pos) {
+                    $self->reposition_cursor(\$old_pos, $cursor_pos_ref, $input_ref, $prompt);
+                }
+            }
+        } elsif ($key eq 'D') {
+            if ($$cursor_pos_ref > 0) {
+                my $old_pos = $$cursor_pos_ref;
+                $$cursor_pos_ref = _grapheme_boundary_before($$input_ref, $$cursor_pos_ref);
+                if ($$cursor_pos_ref != $old_pos) {
+                    $self->reposition_cursor(\$old_pos, $cursor_pos_ref, $input_ref, $prompt);
+                }
+            }
+        } elsif ($key eq 'H') {
+            my $old_pos = $$cursor_pos_ref;
+            $$cursor_pos_ref = 0;
+            $self->reposition_cursor(\$old_pos, $cursor_pos_ref, $input_ref, $prompt);
+        } elsif ($key eq 'F') {
+            my $old_pos = $$cursor_pos_ref;
+            $$cursor_pos_ref = length($$input_ref);
+            $self->reposition_cursor(\$old_pos, $cursor_pos_ref, $input_ref, $prompt);
+        }
+        return;
+    }
+
     # Modified arrow keys: ESC [ 1 ; MOD C/D
     if ($seq =~ /^\e\[1;([2-8])([ABCD])/) {
         my ($modifier, $dir) = ($1, $2);
@@ -1948,16 +2089,18 @@ sub handle_escape_sequence {
         return;
     }
 
-    # Home key: ESC[H, ESC[1~, ESCOH
-    if ($seq =~ /^\e\[H$/ || $seq =~ /^\e\[1~$/ || $seq =~ /^\eOH$/) {
+    # Home key: ESC[H, ESC[1~
+    # (ESC O H is handled in the SS3 block above.)
+    if ($seq =~ /^\e\[H$/ || $seq =~ /^\e\[1~$/) {
         my $old_pos = $$cursor_pos_ref;
         $$cursor_pos_ref = 0;
         $self->reposition_cursor(\$old_pos, $cursor_pos_ref, $input_ref, $prompt);
         return;
     }
 
-    # End key: ESC[F, ESC[4~, ESCOF
-    if ($seq =~ /^\e\[F$/ || $seq =~ /^\e\[4~$/ || $seq =~ /^\eOF$/) {
+    # End key: ESC[F, ESC[4~
+    # (ESC O F is handled in the SS3 block above.)
+    if ($seq =~ /^\e\[F$/ || $seq =~ /^\e\[4~$/) {
         my $old_pos = $$cursor_pos_ref;
         $$cursor_pos_ref = length($$input_ref);
         $self->reposition_cursor(\$old_pos, $cursor_pos_ref, $input_ref, $prompt);
@@ -2103,7 +2246,17 @@ sub reposition_cursor {
         }
         $self->_emit_text($pending_char);
         print "\r";
-        $old_row += 1;   # cursor wrapped to the next row
+        if ($old_row >= $self->_get_term_height() - 1) {
+            # The cursor sat on the bottom screen row, so the wrap the
+            # character triggered also scrolled the terminal: the whole
+            # input area moved up one row. Record that scroll or every
+            # row computed below is one too low.
+            $self->{scroll_offset} = ($self->{scroll_offset} || 0) + 1;
+            $old_row = $self->_input_row_to_screen_row($old_input_row + 1);
+            $new_row = $self->_input_row_to_screen_row($new_input_row);
+        } else {
+            $old_row += 1;   # cursor wrapped to the next row
+        }
         $old_col = 1;    # cursor at col 0 (0-indexed) = col 1 (1-indexed)
     }
 
@@ -2133,7 +2286,25 @@ sub reposition_cursor {
         # so the cursor is in a clean state. Absolute positioning
         # (ESC[row;colH) does not trigger deferred autowrap, so it is
         # safe on all terminal types.
-        print "\e[" . ($new_row + 1) . ";" . $new_col . "H";
+        #
+        # Absolute positioning needs the true screen row, which requires
+        # base_cursor_row to be a measurement from the DSR probe. When the
+        # probe went unanswered the base row is unknown, and an absolute
+        # row would send the cursor to the top of the screen. Move
+        # relatively in that case — the row delta does not depend on the
+        # base.
+        if ($self->{base_cursor_known}) {
+            print "\e[" . ($new_row + 1) . ";" . $new_col . "H";
+        } else {
+            print "\r";
+            my $row_delta = $new_row - $old_row;
+            if ($row_delta > 0) {
+                print "\e[${row_delta}B";
+            } elsif ($row_delta < 0) {
+                print "\e[" . (-$row_delta) . "A";
+            }
+            print "\e[" . ($new_col - 1) . "C" if $new_col > 1;
+        }
     }
 
     # Set new pending-wrap state: position the VT cursor at the last

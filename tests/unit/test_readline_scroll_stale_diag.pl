@@ -1,7 +1,14 @@
 #!/usr/bin/perl
-# Regression test: scroll_offset is derived from content, never accumulates.
-# Verifies that scroll_offset is correctly 0 when input shrinks below
-# the terminal height, and that it does not retain stale values.
+# Regression test: scroll_offset is a high-water mark for a readline call.
+#
+# The terminal scrolls when a newline is written at the bottom row and it
+# cannot un-scroll: the rows are gone. So when the input shrinks, the rows
+# already scrolled stay scrolled and scroll_offset must not fall back to
+# the "fits on screen" value. A downward recompute put every derived
+# cursor row above the line the user is editing.
+#
+# scroll_offset is reset to 0 at the start of each readline() call, where
+# the DSR query re-measures the real position.
 #
 # Also verifies that SIGWINCH invalidates BOTH width and height caches.
 
@@ -25,10 +32,11 @@ my ($cols, $rows) = (20, 5);
 my $prompt = '> ';
 my $max_row = $rows - 1;
 
-# --- Test 1: scroll_offset is derived, not accumulated ---
+# --- Test 1: scroll_offset is a high-water mark within a readline call ---
 # Terminal: 20 cols x 5 rows. Prompt: "> " (2 cols).
-# Type 100 chars (display_lines=6, scroll_offset should be 1).
-# Then shrink to 80 chars (display_lines=5, scroll_offset should be 0).
+# Type 100 chars (display_lines=6, scroll_offset=1), then shrink to
+# 80 chars. The terminal has already scrolled one row and cannot undo
+# that, so scroll_offset stays 1 until the next readline() call.
 {
     my $input = 'a' x 100;
     my $rl = CLIO::Core::ReadLine->new(prompt => $prompt);
@@ -49,27 +57,34 @@ my $max_row = $rows - 1;
     is($rl->{scroll_offset}, 1,
        "after 100 chars: scroll_offset=1 (6 rows - 5 terminal rows)");
 
-    # Now shrink to 80 chars and recompute scroll_offset
+    # Shrink to 80 chars: the content now fits, but the scroll already
+    # happened. scroll_offset holds at the high-water mark.
     $input = 'a' x 80;
     my $dl_80 = $rl->_compute_display_lines(2 + 80);
-    $rl->{scroll_offset} = _max(0, $dl_80 - $rl->_get_term_height());
+    $rl->_refresh_geometry($input, 80, $prompt);
 
-    is($rl->{scroll_offset}, 0,
-       "after shrink to 80 chars: scroll_offset=0 (5 rows = 5 terminal rows)");
+    is($dl_80, 5, "80 chars: display_lines=5 (fits in the 5-row terminal)");
+    is($rl->{scroll_offset}, 1,
+       "after shrink to 80 chars: scroll_offset stays 1 (terminal cannot un-scroll)");
 
-    # Verify _refresh_geometry also computes correct scroll_offset
+    # _refresh_geometry never lowers scroll_offset mid-call.
     my $rl2 = CLIO::Core::ReadLine->new(prompt => $prompt);
-    $rl2->{scroll_offset} = 5;  # Deliberately stale
+    $rl2->{scroll_offset} = 0;
     $input = 'a' x 80;
     $rl2->_refresh_geometry($input, 80, $prompt);
     is($rl2->{scroll_offset}, 0,
-       "_refresh_geometry: scroll_offset=0 for 80 chars (stale 5 overwritten)");
+       "_refresh_geometry: scroll_offset=0 for 80 chars on a fresh line");
 
-    # Now 100 chars via _refresh_geometry
     $input = 'a' x 100;
     $rl2->_refresh_geometry($input, 100, $prompt);
     is($rl2->{scroll_offset}, 1,
        "_refresh_geometry: scroll_offset=1 for 100 chars");
+
+    # A fresh readline() resets scroll_offset, since the DSR query
+    # re-measures where the input area actually starts.
+    $rl2->_refresh_geometry($input, 80, $prompt);
+    is($rl2->{scroll_offset}, 1,
+       "_refresh_geometry: scroll_offset does not fall back on shrink");
 }
 
 # --- Test 2: _input_row_to_screen_row with no overflow ---

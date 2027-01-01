@@ -440,10 +440,18 @@ use Test::More;
     $rl->_refresh_geometry($input, 100, '> ');
     is($rl->{scroll_offset}, 1, "refresh_geometry(100 chars): scroll_offset=1");
 
-    # 80 chars on 20x5 terminal: 5 rows, scroll_offset should be 0
+    # 80 chars: 5 rows, fits — but the terminal has already scrolled and
+    # cannot un-scroll, so scroll_offset holds at the high-water mark.
     $input = 'a' x 80;
     $rl->_refresh_geometry($input, 80, '> ');
-    is($rl->{scroll_offset}, 0, "refresh_geometry(80 chars): scroll_offset=0");
+    is($rl->{scroll_offset}, 1,
+       "refresh_geometry(80 chars): scroll_offset stays 1 (scroll is not reversible)");
+
+    # A fresh readline starts at scroll_offset 0.
+    my $rl_fresh = CLIO::Core::ReadLine->new(prompt => '> ');
+    $rl_fresh->_refresh_geometry($input, 80, '> ');
+    is($rl_fresh->{scroll_offset}, 0,
+       "refresh_geometry(80 chars on a fresh line): scroll_offset=0");
 
     # 200 chars on 20x5 terminal: 11 rows, scroll_offset should be 6
     $input = 'a' x 200;
