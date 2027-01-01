@@ -147,10 +147,14 @@ subtest '_provider_add accepts key and base as separate args' => sub {
     no strict 'refs';
     *{$api . '::_get_auth_helper'} = sub { MockAuthHelper->new() };
 
-    # /api provider add myllm llamo.cpp sk-key-123 http://my.llm/v1
+    # /api provider add myllm llama.cpp sk-key-123 http://my.llm/v1
+    # A local-inference base URL is normalized the way /api set base
+    # normalizes it, so a /v1 ending gains the chat completions path and
+    # the stored value is the endpoint CLIO will actually request.
     $api->_provider_add('myllm', 'llama.cpp', 'sk-key-123', 'http://my.llm/v1');
 
-    is($config->get_provider_base('myllm'), 'http://my.llm/v1', 'explicit api_base stored');
+    is($config->get_provider_base('myllm'), 'http://my.llm/v1/chat/completions',
+        'explicit api_base stored, normalized for a local-inference provider');
     is($config->get_provider_key('myllm'), 'sk-key-123', 'explicit api_key stored');
 };
 

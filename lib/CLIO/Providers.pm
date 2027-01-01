@@ -934,6 +934,46 @@ sub get_provider {
     return \%provider;
 }
 
+=head2 get_provider_resolved($name, $config)
+
+Get a provider definition for a built-in provider OR a custom provider
+alias.
+
+Custom aliases (registered with C</api provider add>) reuse their base
+provider's definition - flags, endpoint shape, auth requirement - while
+supplying their own name, endpoint and credential. A lookup that goes
+straight to C<get_provider> returns undef for an alias, and every flag
+derived from it then reads as absent: a local-inference alias looks like
+it needs an API key, and a Copilot alias loses token recovery.
+
+Use this wherever a provider name may have come from user configuration
+(a model prefix, a C<provider> setting, a session override). Use
+C<get_provider> only when the name is known to be a registry id.
+
+Arguments:
+  $name   - Provider name (built-in or custom alias)
+  $config - Optional CLIO::Core::Config instance. Without it, a Config
+            is loaded to resolve the alias. Pass one when the caller
+            already holds it - the alias table lives in that config, and
+            a fresh instance reads a different store in tests.
+
+Returns: Hashref provider definition, or undef if the name is unknown.
+
+=cut
+
+sub get_provider_resolved {
+    my ($name, $config) = @_;
+    return undef unless defined $name && length($name);
+
+    my $direct = get_provider($name);
+    return $direct if $direct;
+
+    my $base = resolve_custom_provider($name, $config);
+    return undef unless defined $base && $base ne $name;
+
+    return get_provider($base);
+}
+
 =head2 list_providers
 
 =head2 list_providers
@@ -1254,8 +1294,8 @@ Returns: 1 if the provider's server supports /props, 0 otherwise.
 =cut
 
 sub exposes_props {
-    my ($provider_name) = @_;
-    my $p = get_provider($provider_name);
+    my ($provider_name, $config) = @_;
+    my $p = get_provider_resolved($provider_name, $config);
     return 0 unless $p;
     return $p->{exposes_props} ? 1 : 0;
 }
@@ -1364,8 +1404,8 @@ Returns: string with the fetcher suffix, or undef if no fetcher
 =cut
 
 sub capability_fetcher {
-    my ($provider_name) = @_;
-    my $p = get_provider($provider_name);
+    my ($provider_name, $config) = @_;
+    my $p = get_provider_resolved($provider_name, $config);
     return undef unless $p;
     return $p->{capability_fetcher};
 }
@@ -1389,8 +1429,8 @@ Returns: 'adaptive' | 'enabled' | 'effort' | undef.
 =cut
 
 sub default_reasoning_mode {
-    my ($provider_name) = @_;
-    my $p = get_provider($provider_name);
+    my ($provider_name, $config) = @_;
+    my $p = get_provider_resolved($provider_name, $config);
     return undef unless $p;
     return $p->{default_reasoning_mode};
 }
@@ -1420,8 +1460,8 @@ Returns: handler suffix string, or undef if no quota API.
 =cut
 
 sub quota_handler {
-    my ($provider_name) = @_;
-    my $p = get_provider($provider_name);
+    my ($provider_name, $config) = @_;
+    my $p = get_provider_resolved($provider_name, $config);
     return undef unless $p;
     return undef unless $p->{has_quota_api};
     return $p->{quota_handler};
@@ -1454,8 +1494,8 @@ Returns:
 =cut
 
 sub supports_cache_control {
-    my ($provider_name) = @_;
-    my $p = get_provider($provider_name);
+    my ($provider_name, $config) = @_;
+    my $p = get_provider_resolved($provider_name, $config);
     return 0 unless $p;
     return $p->{supports_cache_control} ? 1 : 0;
 }

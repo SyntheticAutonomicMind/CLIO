@@ -71,8 +71,8 @@ my @cases = (
     ['llama.cpp', 'http://nimo:9090',   'http://nimo:9090/v1/chat/completions', 'appended /v1/chat/completions'],
     ['llama.cpp', 'http://nimo:9090/',  'http://nimo:9090/v1/chat/completions', 'appended /v1/chat/completions'],
     ['llama.cpp', 'http://localhost:8080', 'http://localhost:8080/v1/chat/completions', 'appended /v1/chat/completions'],
-    ['llama.cpp', 'http://nimo:9090/v1',     'http://nimo:9090/chat/completions',  'appended /chat/completions to existing /v1'],
-    ['llama.cpp', 'http://nimo:9090/v1/',    'http://nimo:9090/chat/completions',  'appended /chat/completions to existing /v1'],
+    ['llama.cpp', 'http://nimo:9090/v1',     'http://nimo:9090/v1/chat/completions',  'appended /chat/completions to existing /v1'],
+    ['llama.cpp', 'http://nimo:9090/v1/',    'http://nimo:9090/v1/chat/completions',  'appended /chat/completions to existing /v1'],
     ['llama.cpp', 'http://nimo:9090/v1/chat/completions', 'http://nimo:9090/v1/chat/completions', undef],
     ['llama.cpp', 'http://nimo:9090/v1/chat/completions/', 'http://nimo:9090/v1/chat/completions/', undef],
 

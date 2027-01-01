@@ -44,7 +44,10 @@ sub _get_mcm_capabilities {
     my $lacks_metadata = 0;
     eval { require CLIO::Providers; };
     if (!$@) {
-        my $pdef = CLIO::Providers::get_provider($provider_name);
+        # Resolve custom aliases: an alias of DeepSeek/NVIDIA/MiniMax has
+        # the same IDs-only listing as its base provider and needs the same
+        # capability fallback.
+        my $pdef = CLIO::Providers::get_provider_resolved($provider_name, $self->{config});
         $lacks_metadata = 1 if $pdef && $pdef->{lacks_models_metadata};
     }
     return undef unless $lacks_metadata;
@@ -155,6 +158,21 @@ sub handle_models {
         else { 1; }
     } @args;
 
+    # Optional provider filter: /api models <provider>. The argument is a
+    # provider name (built-in id or custom alias); anything else is an
+    # error rather than being ignored. Before this, positional arguments
+    # were dropped on the floor, so "/api models openrouter" printed every
+    # provider's models and looked like it worked.
+    my $filter_provider;
+    if (@args) {
+        $args[0] =~ s/^\s+|\s+$//g;
+        $filter_provider = lc($args[0]);
+        if (@args > 1) {
+            $self->display_error_message("Usage: /api models [provider] [--refresh] [--capabilities]");
+            return;
+        }
+    }
+
     my @all_models;
 
     require CLIO::Providers;
@@ -179,6 +197,17 @@ sub handle_models {
             next unless $def;
             push @entries, [$name, $def];
         }
+    }
+
+    if (defined $filter_provider) {
+        my @matched = grep { $_->[0] eq $filter_provider } @entries;
+        unless (@matched) {
+            $self->display_error_message("Unknown provider: $filter_provider");
+            my @names = map { $_->[0] } @entries;
+            $self->display_system_message("Available: " . join(', ', sort @names));
+            return;
+        }
+        @entries = @matched;
     }
 
     for my $entry (@entries) {
@@ -232,7 +261,11 @@ sub handle_models {
     }
 
     unless (@all_models) {
-        $self->display_error_message("No models available from any configured provider");
+        if (defined $filter_provider) {
+            $self->display_error_message("No models available from provider '$filter_provider'");
+        } else {
+            $self->display_error_message("No models available from any configured provider");
+        }
         $self->display_system_message("Configure a provider with: /api set provider <name>");
         return;
     }
@@ -453,7 +486,14 @@ sub _fetch_provider_models {
             $models_url = "$1/v1/models";
         }
 
-        return [] unless $models_url && ($api_key || $provider_def->{public_models});
+        # A provider that declares requires_auth => 'none' serves its
+        # listing without a credential (llama.cpp, LM Studio and their
+        # custom aliases). Requiring a key here meant every keyless local
+        # provider was skipped: handle_models admitted it (the auth check
+        # above accepts 'none') and then the fetch returned nothing, so
+        # the provider's models were missing from /api models.
+        my $needs_key = ($provider_def->{requires_auth} // '') ne 'none';
+        return [] unless $models_url && ($api_key || $provider_def->{public_models} || !$needs_key);
 
         eval {
             require CLIO::Compat::HTTP;
@@ -521,7 +561,11 @@ sub _display_multi_provider_models {
    $self->{chat}->{pager}->enable();
 
    my @lines;
-   my $total_count = scalar @$all_models;
+   # Count the rows that will actually be rendered. The header used to count
+   # the raw list, so the total disagreed with the rows on screen whenever a
+   # provider returned embedding or router entries that the per-section
+   # filter drops further down.
+   my (@sections, $total_count, $rendered_providers);
 
    # Calculate dynamic model column width based on terminal width
    # Leave space for other columns: 2 spaces + 6 (Ctx) + 1 space + 6 (Out) + 2 spaces + 5 (Cap) + buffer = ~25 chars
@@ -530,11 +574,6 @@ sub _display_multi_provider_models {
    # Ensure reasonable bounds
    $max_id_width = 20 if $max_id_width < 20;
    $max_id_width = 50 if $max_id_width > 50;
-
-   push @lines, "";
-   push @lines, box_char("hhorizontal") x $available_width;
-   push @lines, $self->colorize("AVAILABLE MODELS", 'DATA') . " (" . scalar(@provider_order) . " providers, $total_count models)";
-   push @lines, box_char("hhorizontal") x $available_width;
 
    for my $provider_name (@provider_order) {
        my $models = $by_provider{$provider_name};
@@ -559,6 +598,20 @@ sub _display_multi_provider_models {
        }
 
        my $count = scalar @unique;
+       $total_count += $count;
+       push @sections, [$provider_name, $display_name, \@unique];
+   }
+   $rendered_providers = scalar @sections;
+
+   push @lines, "";
+   push @lines, box_char("hhorizontal") x $available_width;
+   push @lines, $self->colorize("AVAILABLE MODELS", 'DATA')
+       . " ($rendered_providers " . ($rendered_providers == 1 ? 'provider' : 'providers')
+       . ", $total_count " . ($total_count == 1 ? 'model' : 'models') . ")";
+   push @lines, box_char("hhorizontal") x $available_width;
+
+   for my $section (@sections) {
+       my ($provider_name, $display_name, $unique) = @$section;
 
        push @lines, "";
        push @lines, $self->colorize("$display_name ($provider_name)", 'THEME');
@@ -570,7 +623,7 @@ sub _display_multi_provider_models {
            'DIM'
        );
 
-       for my $model (@unique) {
+       for my $model (@$unique) {
            my $line = $self->_format_model_line($model, $provider_name, $max_id_width);
            push @lines, $line;
        }
@@ -578,7 +631,9 @@ sub _display_multi_provider_models {
 
    push @lines, "";
    push @lines, box_char("hhorizontal") x $available_width;
-   push @lines, sprintf("Total: %d models across %d providers", $total_count, scalar(@provider_order));
+   push @lines, sprintf("Total: %d %s across %d %s",
+       $total_count, ($total_count == 1 ? 'model' : 'models'),
+       $rendered_providers, ($rendered_providers == 1 ? 'provider' : 'providers'));
    push @lines, "";
    push @lines, $self->colorize("Usage: /api set model <provider>/<model>", 'SYSTEM');
    push @lines, $self->colorize("  e.g.: /api set model github_copilot/gpt-4.1", 'SYSTEM');

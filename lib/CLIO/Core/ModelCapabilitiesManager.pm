@@ -2125,14 +2125,54 @@ sub _fetch_llama_cpp_capabilities {
         return undef;
     }
 
-    # Extract metadata from /v1/models meta object
-    # meta.n_ctx = runtime context window (--ctx-size at startup)
-    # meta.n_ctx_train = model's training context window
-    # meta.n_params = parameter count
-    # meta.size = model file size
-    # meta.n_vocab = vocabulary size
+    # Extract metadata from /v1/models meta object.
+    # llama.cpp puts the context in meta:
+    #   meta.n_ctx       = runtime context window (--ctx-size at startup)
+    #   meta.n_ctx_train = model's training context window
+    #   meta.n_params    = parameter count
+    #   meta.size        = model file size
+    #   meta.n_vocab     = vocabulary size
+    # Other llama.cpp-compatible servers (for example gufo) publish the same
+    # facts at the top level instead: context_length / max_model_len for
+    # the window, architecture.input_modalities for vision, and a
+    # reasoning object for thinking. Read both shapes so a server that
+    # reports the window is not treated as unknown (which leaves the
+    # session on DEFAULT_LOCAL_CONTEXT_WINDOW and trims its conversation
+    # to 64K regardless of what the server can hold).
     my $meta = ref($model_info->{meta}) eq 'HASH' ? $model_info->{meta} : {};
-    my $context_window = $meta->{n_ctx} || $meta->{n_ctx_train};
+    my $arch = ref($model_info->{architecture}) eq 'HASH' ? $model_info->{architecture} : {};
+    my $context_window = $model_info->{context_length}
+                      || $model_info->{max_model_len}
+                      || $model_info->{context_window}
+                      || $model_info->{max_input_tokens}
+                      || $meta->{n_ctx}
+                      || $meta->{n_ctx_train};
+
+    # Server-reported capabilities. Both are definitive when present: the
+    # server answers for the model it actually has loaded.
+    my $server_vision;
+    my $modalities = $arch->{input_modalities} || $model_info->{input_modalities};
+    if (ref($modalities) eq 'ARRAY') {
+        $server_vision = (grep { /image|vision/i } @$modalities) ? 1 : 0;
+    }
+    elsif (defined $model_info->{vision}) {
+        $server_vision = $model_info->{vision} ? 1 : 0;
+    }
+    elsif (defined $model_info->{supports_vision}) {
+        $server_vision = $model_info->{supports_vision} ? 1 : 0;
+    }
+
+    # A reasoning object (or its boolean shorthand) means the loaded model
+    # thinks. When the server makes no statement about reasoning at all the
+    # field stays undef so the family heuristics get to answer.
+    my $server_reasoning;
+    if (ref($model_info->{reasoning}) eq 'HASH') {
+        $server_reasoning = $model_info->{reasoning}{thinks} ? 1 : 0
+            if defined $model_info->{reasoning}{thinks};
+    }
+    elsif (defined $model_info->{reasoning}) {
+        $server_reasoning = $model_info->{reasoning} ? 1 : 0;
+    }
 
     # Query /props for runtime n_ctx override, modalities, chat_template_caps
     my $props_data = $self->_query_llama_props_data($api_base);
@@ -2156,8 +2196,8 @@ sub _fetch_llama_cpp_capabilities {
         max_output_tokens     => undef,  # Set from heuristics below
         supports_tools        => undef,  # Set from /props or heuristics
         supports_streaming    => 1,
-        supports_vision       => undef,  # Set from /props or heuristics
-        supports_reasoning    => undef,  # Set from heuristics below
+        supports_vision       => $server_vision,       # undef unless server said
+        supports_reasoning    => $server_reasoning,    # undef unless server said
         embeddings_dimension  => $meta->{n_vocab},
         architecture          => 'llama',
         quantization          => undef,

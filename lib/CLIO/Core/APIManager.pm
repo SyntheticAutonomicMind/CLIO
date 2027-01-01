@@ -862,7 +862,7 @@ sub _attempt_token_recovery {
     if (!$is_copilot_provider) {
         my $provider = $self->_effective_provider();
         require CLIO::Providers;
-        my $pdef = CLIO::Providers::get_provider($provider);
+        my $pdef = CLIO::Providers::get_provider_resolved($provider, $self->{config});
         $is_copilot_provider = 1 if $pdef && $pdef->{requires_auth} && $pdef->{requires_auth} eq 'copilot';
     }
     
@@ -1122,7 +1122,7 @@ sub _get_api_key {
     # Also check by provider name (handles custom api_base proxies)
     if (!$is_copilot_provider && $provider) {
         require CLIO::Providers;
-        my $pdef = CLIO::Providers::get_provider($provider);
+        my $pdef = CLIO::Providers::get_provider_resolved($provider, $self->{config});
         $is_copilot_provider = 1 if $pdef && $pdef->{requires_auth} && $pdef->{requires_auth} eq 'copilot';
     }
     
@@ -1189,7 +1189,7 @@ sub _get_api_key {
     # No API key available - only warn if provider actually requires one
     if ($provider) {
         require CLIO::Providers;
-        my $provider_def = CLIO::Providers::get_provider($provider);
+        my $provider_def = CLIO::Providers::get_provider_resolved($provider, $self->{config});
         if ($provider_def && (!$provider_def->{requires_auth} || $provider_def->{requires_auth} eq 'none')) {
             log_debug('APIManager', "No API key set (provider '$provider' does not require auth)");
             return '';
@@ -1247,6 +1247,94 @@ sub _resolve_model_placeholder {
     my ($self, $placeholder) = @_;
     
     return $placeholder unless $placeholder;
+    
+    require CLIO::Providers;
+    my $placeholder_def = CLIO::Providers::get_provider_resolved($placeholder, $self->{config});
+    return $placeholder unless $placeholder_def;
+    
+    $self->{_model_placeholder_cache} ||= {};
+    return $self->{_model_placeholder_cache}{$placeholder}
+        if exists $self->{_model_placeholder_cache}{$placeholder};
+    
+    my $provider_def = $placeholder_def;
+    my $api_base = $provider_def->{api_base};
+    
+    if ($self->{config}) {
+        my $stored_base = $self->{config}->get_provider_base($placeholder);
+        $api_base = $stored_base if $stored_base;
+    }
+    
+    my ($api_type, $models_url) = $self->_detect_api_type_and_url($api_base);
+    unless ($models_url) {
+        log_debug('APIManager', "Cannot resolve model for $placeholder: no models endpoint");
+        return $placeholder;
+    }
+    
+   my $needs_auth = $provider_def->{requires_auth} && $provider_def->{requires_auth} ne 'none';
+    my $api_key = $needs_auth ? $self->_get_api_key() : '';
+   unless (!$needs_auth || $api_key) {
+        return $placeholder;
+    }
+    
+    my $ua = $self->_create_http_client(timeout => 10);
+    my %headers = ('Authorization' => "Bearer $api_key");
+    if ($api_type eq 'github_copilot') {
+        %headers = (
+            'Authorization'                => "Bearer $api_key",
+            'Editor-Version'               => COPILOT_EDITOR_VERSION,
+            'Editor-Plugin-Version'        => COPILOT_PLUGIN_VERSION,
+            'Copilot-Language-Server-Version' => COPILOT_LS_VERSION,
+            'X-GitHub-Api-Version'         => COPILOT_API_VERSION,
+            'X-Request-Id'                 => uuid_v4(),
+            'User-Agent'                   => 'CLIO/2.0.0',
+            'OpenAI-Intent'                => 'model-access',
+            'X-Interaction-Type'           => 'model-access',
+            'X-Agent-Task-Id'              => uuid_v4(),
+            'VScode-SessionId'             => $self->{_copilot_session_id},
+            'VScode-MachineId'             => $self->{_copilot_machine_id},
+            'Openai-Organization'          => 'github-copilot',
+        );
+    }
+    
+    if ($api_type eq 'google') {
+        $models_url .= "?key=$api_key";
+        delete $headers{'Authorization'};
+    }
+    
+    my $resp = eval { $ua->get($models_url, headers => \%headers) };
+    unless ($resp && $resp->is_success) {
+        log_debug('APIManager', "Model discovery failed for placeholder '$placeholder' ($models_url): "
+            . ($@ ? "eval: $@" : ($resp ? $resp->status_line : 'no response')));
+        return $placeholder;
+    }
+    
+    my $data = safe_decode_json($resp->decoded_content);
+    return $placeholder if $@ || !$data;
+    
+    my @model_ids;
+    if ($api_type eq 'google' && $data->{models}) {
+        @model_ids = map { (my $n = ($_->{name} || '')) =~ s{^models/}{}; $n } @{$data->{models}};
+    } elsif ($data->{data}) {
+        @model_ids = map { $_->{id} || () } @{$data->{data}};
+    }
+    
+    for my $id (@model_ids) {
+        next if $id =~ m{^/} || $id =~ m{\.gguf$}i;
+        my $resolved = "$placeholder/$id";
+        log_debug('APIManager', "Resolved model $placeholder -> $resolved");
+        return $self->{_model_placeholder_cache}{$placeholder} = $resolved;
+    }
+    
+    if (@model_ids) {
+        my $id = $model_ids[0];
+        $id =~ s{.*/}{};
+        $id =~ s{\.gguf$}{}i;
+        my $resolved = "$placeholder/$id";
+        return $self->{_model_placeholder_cache}{$placeholder} = $resolved;
+    }
+    
+    return $placeholder;
+}
 
 # Cycle to the next model in the routing candidates list.
 # Used by model routing: when an API error occurs, this switches to the
@@ -1426,93 +1514,6 @@ sub get_role_candidates {
     require CLIO::Core::RouteManager;
     my $rm = CLIO::Core::RouteManager->new();
     return $rm->get_route_candidates($route_cfg, $role);
-}
-    
-    require CLIO::Providers;
-    return $placeholder unless CLIO::Providers::provider_exists($placeholder);
-    
-    $self->{_model_placeholder_cache} ||= {};
-    return $self->{_model_placeholder_cache}{$placeholder}
-        if exists $self->{_model_placeholder_cache}{$placeholder};
-    
-    my $provider_def = CLIO::Providers::get_provider($placeholder);
-    my $api_base = $provider_def->{api_base};
-    
-    if ($self->{config}) {
-        my $stored_base = $self->{config}->get_provider_base($placeholder);
-        $api_base = $stored_base if $stored_base;
-    }
-    
-    my ($api_type, $models_url) = $self->_detect_api_type_and_url($api_base);
-    unless ($models_url) {
-        log_debug('APIManager', "Cannot resolve model for $placeholder: no models endpoint");
-        return $placeholder;
-    }
-    
-   my $needs_auth = $provider_def->{requires_auth} && $provider_def->{requires_auth} ne 'none';
-    my $api_key = $needs_auth ? $self->_get_api_key() : '';
-   unless (!$needs_auth || $api_key) {
-        return $placeholder;
-    }
-    
-    my $ua = $self->_create_http_client(timeout => 10);
-    my %headers = ('Authorization' => "Bearer $api_key");
-    if ($api_type eq 'github_copilot') {
-        %headers = (
-            'Authorization'                => "Bearer $api_key",
-            'Editor-Version'               => COPILOT_EDITOR_VERSION,
-            'Editor-Plugin-Version'        => COPILOT_PLUGIN_VERSION,
-            'Copilot-Language-Server-Version' => COPILOT_LS_VERSION,
-            'X-GitHub-Api-Version'         => COPILOT_API_VERSION,
-            'X-Request-Id'                 => uuid_v4(),
-            'User-Agent'                   => 'CLIO/2.0.0',
-            'OpenAI-Intent'                => 'model-access',
-            'X-Interaction-Type'           => 'model-access',
-            'X-Agent-Task-Id'              => uuid_v4(),
-            'VScode-SessionId'             => $self->{_copilot_session_id},
-            'VScode-MachineId'             => $self->{_copilot_machine_id},
-            'Openai-Organization'          => 'github-copilot',
-        );
-    }
-    
-    if ($api_type eq 'google') {
-        $models_url .= "?key=$api_key";
-        delete $headers{'Authorization'};
-    }
-    
-    my $resp = eval { $ua->get($models_url, headers => \%headers) };
-    unless ($resp && $resp->is_success) {
-        log_debug('APIManager', "Model discovery failed for placeholder '$placeholder' ($models_url): "
-            . ($@ ? "eval: $@" : ($resp ? $resp->status_line : 'no response')));
-        return $placeholder;
-    }
-    
-    my $data = safe_decode_json($resp->decoded_content);
-    return $placeholder if $@ || !$data;
-    
-    my @model_ids;
-    if ($api_type eq 'google' && $data->{models}) {
-        @model_ids = map { (my $n = ($_->{name} || '')) =~ s{^models/}{}; $n } @{$data->{models}};
-    } elsif ($data->{data}) {
-        @model_ids = map { $_->{id} || () } @{$data->{data}};
-    }
-    
-    for my $id (@model_ids) {
-        next if $id =~ m{^/} || $id =~ m{\.gguf$}i;
-        my $resolved = "$placeholder/$id";
-        log_debug('APIManager', "Resolved model $placeholder -> $resolved");
-        return $self->{_model_placeholder_cache}{$placeholder} = $resolved;
-    }
-    
-    if (@model_ids) {
-        my $id = $model_ids[0];
-        $id =~ s{.*/}{};
-        $id =~ s{\.gguf$}{}i;
-        my $resolved = "$placeholder/$id";
-        return $self->{_model_placeholder_cache}{$placeholder} = $resolved;
-    }
-    
-    return $placeholder;
 }
 
 # Get current provider - reads from Config (PUBLIC method)
@@ -2389,7 +2390,7 @@ sub get_model_capabilities {
                 $api_base = $stored_base;
             } else {
                 require CLIO::Providers;
-                my $provider_def = CLIO::Providers::get_provider($target_provider);
+                my $provider_def = CLIO::Providers::get_provider_resolved($target_provider, $self->{config});
                 $api_base = $provider_def ? $provider_def->{api_base} : $self->_effective_api_base();
             }
         }
@@ -2494,7 +2495,8 @@ sub get_model_capabilities {
                 };
                 $self->{_model_capabilities_cache} ||= {};
                 $self->{_model_capabilities_cache}{$model} = $n;
-                log_debug('APIManager', "MCM capability for $model: ctx=$caps->{context_window}, tools=$caps->{supports_tools}");
+                log_debug('APIManager', "MCM capability for $model: ctx=" . ($caps->{context_window} // 'undef')
+                    . ", tools=" . ($caps->{supports_tools} // 'undef'));
                 return $self->_caps_with_overrides($n, $model);
             }
             return undef;
@@ -3137,7 +3139,7 @@ sub _model_uses_responses_api {
     my $provider = $self->_effective_provider();
     return 0 unless $provider;
     require CLIO::Providers;
-    my $pdef = CLIO::Providers::get_provider($provider);
+    my $pdef = CLIO::Providers::get_provider_resolved($provider, $self->{config});
     return 0 unless $pdef && $pdef->{requires_auth} && $pdef->{requires_auth} eq 'copilot';
     
     # Cache the result per model to avoid repeated API lookups
@@ -4285,7 +4287,7 @@ sub _prepare_api_request {
     my $requires_key = 1;
     if ($effective_provider) {
         require CLIO::Providers;
-        my $pdef = CLIO::Providers::get_provider($effective_provider);
+        my $pdef = CLIO::Providers::get_provider_resolved($effective_provider, $self->{config});
         $requires_key = 0
             if $pdef && defined $pdef->{requires_auth} && $pdef->{requires_auth} eq 'none';
     }

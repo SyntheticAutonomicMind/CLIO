@@ -15,6 +15,13 @@ use CLIO::Providers qw(provider_exists);
 use CLIO::Util::DisplayWidth qw(pad_to display_width);
 use CLIO::Core::APISettings;
 
+# Single source for the /api provider add syntax. It appeared in four
+# places (this module's help, the /api help table, the custom-provider
+# listing footer, and the POD) with four different argument lists, and
+# the footer named only [api-key] while the command actually accepts a
+# base URL as well. Keep one string and reference it everywhere.
+our $PROVIDER_ADD_USAGE = '/api provider add <name> <base> [key|url]';
+
 =head1 NAME
 
 CLIO::UI::Commands::API::Config - API configuration and settings commands
@@ -1054,9 +1061,13 @@ sub _normalize_local_inference_url {
     # Already a chat completions URL - leave alone.
     return ($url, undef) if $url =~ m{/chat/completions/?$};
 
-    # Bare /v1 or /v1/ - append chat/completions.
+    # Bare /v1 or /v1/ - append chat/completions, keeping the version
+    # segment. The rewrite used to replace "/v1" with "/chat/completions",
+    # producing http://host/chat/completions, which 404s on every
+    # llama.cpp-compatible server (the chat endpoint lives under /v1).
     if ($url =~ m{/v1/?$}) {
-        (my $rewritten = $url) =~ s{/v1/?$}{/chat/completions};
+        (my $rewritten = $url) =~ s{/+$}{};
+        $rewritten .= '/chat/completions';
         return ($rewritten, "Normalized: appended /chat/completions to existing /v1");
     }
 
@@ -3101,7 +3112,7 @@ sub display_providers {
             $self->writeline("  " . $auth_status . $self->colorize($padded_name, 'USER') . ' ' . (' ' x $name_w) . ' ' . $self->colorize("alias for $base", 'DIM') . $marker, markdown => 0);
         }
         $self->writeline("", markdown => 0);
-        $self->display_system_message("Add: /api provider add <name> <base-provider> [api-key]");
+        $self->display_system_message("Add: $PROVIDER_ADD_USAGE");
     }
 }
 
@@ -3109,7 +3120,17 @@ sub _show_provider_details {
     my ($self, $name) = @_;
 
     require CLIO::Providers;
+    # Resolve custom aliases so /api providers <alias> shows the alias's
+    # own endpoint and credential state rather than "Unknown provider".
+    my $is_alias = 0;
     my $provider = CLIO::Providers::get_provider($name);
+    if (!$provider) {
+        my $base = CLIO::Providers::resolve_custom_provider($name, $self->{config});
+        if (defined $base && $base ne $name) {
+            $provider = CLIO::Providers::get_provider($base);
+            $is_alias = 1;
+        }
+    }
 
     unless ($provider) {
         $self->display_error_message("Unknown provider: $name");
@@ -3117,11 +3138,19 @@ sub _show_provider_details {
         return;
     }
 
-    $self->display_command_header("Provider: " . ($provider->{name} || $name));
+    # An alias has its own endpoint and key, so report those instead of the
+    # base provider's defaults.
+    my $stored_base = $self->{config} ? $self->{config}->get_provider_base($name) : undef;
+    my $api_base = $stored_base || $provider->{api_base} || 'N/A';
+    my $display_name = $is_alias
+        ? "$name (alias for $provider->{name})"
+        : ($provider->{name} || $name);
+
+    $self->display_command_header("Provider: " . $display_name);
 
     $self->display_section_header("INFO");
-    $self->display_key_value("Name",     $provider->{name}     || $name,      16);
-    $self->display_key_value("API Base", $provider->{api_base} || 'N/A',      16);
+    $self->display_key_value("Name",     $display_name, 16);
+    $self->display_key_value("API Base", $api_base,      16);
     $self->display_key_value("Default Model", $provider->{model} || 'N/A', 16);
 
     my $auth_req = $self->_format_auth_requirement($provider);
@@ -3132,14 +3161,25 @@ sub _show_provider_details {
     $self->display_section_header("SETUP");
     $self->writeline("  " . $self->colorize("/api set provider $name", 'USER'), markdown => 0);
 
-    if ($provider->{auth} && $provider->{auth}{type} eq 'oauth_device') {
-        $self->writeline("  " . $self->colorize("/api login", 'USER'), markdown => 0);
-    } elsif ($provider->{auth} && $provider->{auth}{type} eq 'api_key') {
-        $self->writeline("  " . $self->colorize("/api set key <your-api-key>", 'USER'), markdown => 0);
-        if ($provider->{auth}{url}) {
-            $self->writeline("", markdown => 0);
-            $self->writeline("  Get your key: " . $self->colorize($provider->{auth}{url}, 'THEME'), markdown => 0);
+    my $req = $provider->{requires_auth} // '';
+    if ($req eq 'none') {
+        # Local-inference providers and their aliases need no credential.
+        $self->writeline("  " . $self->colorize("No API key needed", 'DIM'), markdown => 0);
+        if ($is_alias) {
+            $self->writeline("  "
+                . $self->colorize("/api set base <url>", 'USER')
+                . "  " . ($stored_base ? "(configured)" : "(none set)")
+                . " or " . $self->colorize("/api set key <value>", 'USER'),
+                markdown => 0);
         }
+    } elsif ($req eq 'copilot') {
+        $self->writeline("  " . $self->colorize("/api login", 'USER'), markdown => 0);
+    } else {
+        my $has_key = $self->{config} ? $self->{config}->get_provider_key($name) : undef;
+        $self->writeline("  "
+            . $self->colorize("/api set key <your-api-key>", 'USER')
+            . ($has_key ? "  (configured)" : "  (not set)"),
+            markdown => 0);
     }
 
     if ($provider->{notes}) {
@@ -3350,15 +3390,15 @@ type (e.g., two Anthropic accounts). Each custom provider stores its own
 API key and optional base URL override.
 
 Examples:
-    /api provider add <name> <base-provider>               Register a custom provider
-    /api provider add <name> <base-provider> <api-key>     ...with an API key
-    /api provider add <name> <base-provider> <api-base>    ...with a custom base URL
+    $PROVIDER_ADD_USAGE                          Register a custom provider
     /api provider add <name> <base-provider> <api-key> <api-base>  ...with both
-    /api provider list                                     List all custom providers
-    /api provider remove <name>                            Remove a custom provider
+    /api provider list                           List all custom providers
+    /api provider remove <name>                  Remove a custom provider
 
 The API key and base URL may be passed in either order; a value starting
-with a URL scheme (http:// or https://) is detected automatically.
+with a URL scheme (http:// or https://) is detected automatically. A base
+URL for a local-inference provider is normalized exactly as
+/api set base normalizes it, so a bare host gets /v1/chat/completions.
 
 =cut
 
@@ -3370,10 +3410,10 @@ sub handle_provider {
     unless ($sub) {
         $self->display_error_message("Usage: /api provider <add|list|remove> [args...]");
         $self->writeline("", markdown => 0);
-        $self->writeline("  /api provider add <name> <base-provider> [api-key | base-url | both]", markdown => 0);
+        $self->writeline("  $PROVIDER_ADD_USAGE", markdown => 0);
         $self->writeline("    Register a custom provider alias, e.g.:", markdown => 0);
         $self->writeline("    /api provider add anthropic_test anthropic sk-ant-api-...", markdown => 0);
-        $self->writeline("    /api provider add nimo llamo.cpp http://nimo:9090/v1/chat/completions", markdown => 0);
+        $self->writeline("    /api provider add nimo llama.cpp http://nimo:9090", markdown => 0);
         $self->writeline("  /api provider list", markdown => 0);
         $self->writeline("    List all custom providers", markdown => 0);
         $self->writeline("  /api provider remove <name>", markdown => 0);
@@ -3411,7 +3451,7 @@ sub _provider_list {
         $self->display_command_header("CUSTOM PROVIDERS");
         $self->writeline("No custom providers configured.", markdown => 0);
         $self->writeline("", markdown => 0);
-        $self->display_system_message("Add one: /api provider add <name> <base-provider> [api-key]");
+        $self->display_system_message("Add one: $PROVIDER_ADD_USAGE");
         return;
     }
 
@@ -3430,6 +3470,8 @@ sub _provider_list {
         }
         $self->writeline("", markdown => 0);
     }
+
+    $self->display_system_message("Add: $PROVIDER_ADD_USAGE");
 }
 
 sub _provider_add {
@@ -3440,9 +3482,9 @@ sub _provider_add {
     # Parse trailing args order-independently: any value matching a URL
     # scheme is treated as api_base, everything else as api_key. This lets
     # users pass them in either order:
-    #   /api provider add nimo llamo.cpp http://nimo:9090/v1/chat/completions
-    #   /api provider add nimo llamo.cpp <key> http://nimo:9090/v1/chat/completions
-    #   /api provider add nimo llamo.cpp http://nimo:9090/v1/chat/completions <key>
+    #   /api provider add nimo llama.cpp http://nimo:9090/v1/chat/completions
+    #   /api provider add nimo llama.cpp <key> http://nimo:9090/v1/chat/completions
+    #   /api provider add nimo llama.cpp http://nimo:9090/v1/chat/completions <key>
     my ($api_key, $api_base);
     for my $val (@rest) {
         next unless defined $val && length($val);
@@ -3454,9 +3496,9 @@ sub _provider_add {
     }
 
     unless ($name && $base_provider) {
-        $self->display_error_message("Usage: /api provider add <name> <base-provider> [api-key | api-base | both]");
+        $self->display_error_message("Usage: $PROVIDER_ADD_USAGE");
         $self->writeline("", markdown => 0);
-        $self->display_system_message("Example: /api provider add nimo llamo.cpp http://nimo:9090/v1/chat/completions");
+        $self->display_system_message("Example: /api provider add nimo llama.cpp http://nimo:9090/v1/chat/completions");
         $self->display_system_message("Example: /api provider add anthropic_test anthropic sk-ant-api-... https://api.anthropic.com");
         return;
     }
@@ -3470,6 +3512,30 @@ sub _provider_add {
         $self->display_error_message("Unknown base provider: $base_provider");
         my @providers = CLIO::Providers::list_providers();
         $self->display_system_message("Available providers: " . join(', ', @providers));
+        return;
+    }
+
+    # Normalize the base URL for local inference providers, the same way
+    # /api set base does. Without this an alias registered with a bare host
+    # (http://localhost:8000) stores the host verbatim and every request
+    # 404s, because llama.cpp and LM Studio serve the chat endpoint at
+    # /v1/chat/completions and the provider declares no path suffix.
+    if ($api_base) {
+        my ($normalized, $note) = $self->_normalize_local_inference_url($api_base, $base_provider);
+        if ($note) {
+            $api_base = $normalized;
+            $self->display_system_message($note);
+        }
+    }
+
+    # A non-URL argument is an API key. Reject one that looks like a
+    # host:port (a base URL typed without its scheme), so a mistyped
+    # endpoint is not stored as a credential - the provider would then
+    # appear to have a key and every request would send a hostname in the
+    # Authorization header.
+    if (defined $api_key && $api_key =~ m{^[A-Za-z0-9._-]+:\d+(?:/|\z)}) {
+        $self->display_error_message("'$api_key' looks like a host:port, not an API key");
+        $self->display_system_message("Pass a base URL with a scheme: http://$api_key");
         return;
     }
 
@@ -3524,6 +3590,12 @@ sub _provider_remove {
         return;
     }
 
+    # Capture whether this was the active provider BEFORE removing it.
+    # remove_custom_provider clears the provider setting itself, so reading
+    # it afterwards always reported "not current" and the reset message
+    # never ran - the user was left with no provider configured at all.
+    my $was_current = (($self->{config}->get('provider') // '') eq $name) ? 1 : 0;
+
     # Clean up stored credentials
     my $api_keys = $self->{config}{config}{api_keys} // {};
     my $had_key = exists $api_keys->{$name};
@@ -3537,12 +3609,15 @@ sub _provider_remove {
         $self->display_system_message("No stored credentials or base found for '$name'");
     }
 
-    # If the removed provider is the current one, reset to openai
-    my $current = $self->{config}->get('provider');
-    if ($current && $current eq $name) {
-        $self->{config}->set_provider('openai');
+    if ($was_current) {
+        # remove_custom_provider has already cleared the provider setting.
+        # Do not silently pick a different provider here: the user's key
+        # was for the alias, so any replacement would be unconfigured and
+        # the next request would fail with a missing-API-key error that
+        # points nowhere near this command.
         $self->{config}->save();
-        $self->display_system_message("Switched to default provider 'openai' (was current)");
+        $self->display_system_message("'$name' was the active provider - no provider is selected now");
+        $self->display_system_message("Pick one with: /api set provider <name>");
     }
 }
 
